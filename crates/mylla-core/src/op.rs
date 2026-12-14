@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     chunk::{ChunkList, Content},
     id::{DeviceId, FolderId, Hash, OpId, VersionId},
+    member::MemberSet,
     path::RelPath,
 };
 
@@ -234,11 +235,27 @@ pub struct Header {
 
 /// An op as it is stored and sent. The bytes are kept as they came, since the id and the signature
 /// cover exactly these.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedOp {
     pub body: Bytes,
     /// Ed25519, by the writer, of the op's id.
+    #[serde(with = "signature")]
     pub sig: [u8; 64],
+}
+
+/// A signature as two halves, since serde knows arrays of at most 32.
+mod signature {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(sig: &[u8; 64], to: S) -> Result<S::Ok, S::Error> {
+        let (halves, _) = sig.as_chunks::<32>();
+        [halves[0], halves[1]].serialize(to)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<[u8; 64], D::Error> {
+        let halves = <[[u8; 32]; 2]>::deserialize(from)?;
+        Ok(halves.as_flattened().try_into().expect("two halves"))
+    }
 }
 
 impl SignedOp {
@@ -360,9 +377,13 @@ impl fmt::Debug for DeviceKey {
     }
 }
 
-/// Where a device keeps the ops of a folder. Synchronous on purpose.
+/// Where a device keeps the members and the ops of a folder. Synchronous on purpose.
 pub trait OpStore {
     type Error;
+
+    /// Adds what `members` knows to what is stored. Call this before adding ops that were accepted
+    /// because of these members.
+    fn add_members(&mut self, members: &MemberSet) -> Result<(), Self::Error>;
 
     /// Adds all of the ops or none. Returns when they would survive a power cut. Only then may a
     /// peer see them (decision D8). An op that is already there is left alone. An op that builds on
@@ -372,18 +393,6 @@ pub trait OpStore {
     /// longer of use: it would take them for duplicates when they come again, and they would never
     /// be stored. Throw it away and make a new one from the store.
     fn append(&mut self, ops: &[SignedOp]) -> Result<(), Self::Error>;
-
-    /// All ops, in the order they were added.
-    fn all(&self) -> Result<Vec<SignedOp>, Self::Error>;
-
-    /// The first `limit` ops by `writer` with a number above `after`, lowest first. If the log has
-    /// forked, there can be a few more: all ops with the last number.
-    fn range(
-        &self,
-        writer: DeviceId,
-        after: u64,
-        limit: usize,
-    ) -> Result<Vec<SignedOp>, Self::Error>;
 }
 
 impl VersionId {

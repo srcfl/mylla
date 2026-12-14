@@ -190,7 +190,7 @@ fn a_hole_in_the_log_is_an_error() {
     index.append(&ops).unwrap();
     drop(index);
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute("DELETE FROM ops WHERE seq = 1", []).unwrap();
+    db.execute("DELETE FROM ops WHERE n = 1", []).unwrap();
     drop(db);
     let error = Index::open(&path).unwrap().load().err().unwrap();
     assert!(
@@ -237,31 +237,21 @@ fn a_changed_op_is_an_error() {
     assert!(matches!(index.load(), Err(IndexError::BadOp(_))));
 }
 
+/// After a restored backup. Both branches stay (decision D8).
 #[test]
-fn a_range_of_a_log() {
+fn a_forked_log_is_kept() {
     let (_dir, _, mut index) = create();
     let mut state = index.load().unwrap();
-    let mut ops: Vec<_> = (0..5)
-        .map(|i| write(&mut state, &key(0), "a.md", &i.to_string()))
-        .collect();
-    // A second op number 3, after a restored backup.
-    let mut restored = FolderState::new(genesis());
-    for op in &ops[..2] {
-        restored.admit(op.clone());
-    }
+    let mut restored = index.load().unwrap();
+    let ops = ["1", "2"].map(|text| write(&mut state, &key(0), "a.md", text));
     let fork = write(&mut restored, &key(0), "a.md", "fork");
     index.append(&ops).unwrap();
     index.append(std::slice::from_ref(&fork)).unwrap();
-    ops.insert(3, fork);
 
-    let range = |after, limit| index.range(key(0).id(), after, limit).unwrap();
-    assert_eq!(range(0, 100), ops);
-    assert_eq!(range(1, 1), ops[1..2]);
-    assert_eq!(range(2, 1), ops[2..4], "both ops number 3");
-    assert_eq!(range(3, 2), ops[4..]);
-    assert_eq!(range(5, 10), []);
-    assert_eq!(range(u64::MAX, usize::MAX), []);
-    assert_eq!(index.range(key(1).id(), 0, 10).unwrap(), []);
+    state.admit(fork);
+    let after = index.load().unwrap();
+    assert_eq!(after.frontier()[&key(0).id()].len(), 2);
+    assert_eq!(after.digest(), state.digest());
 }
 
 #[test]

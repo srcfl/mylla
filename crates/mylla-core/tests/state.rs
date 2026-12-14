@@ -10,7 +10,8 @@ use mylla_core::{
     member::{MemberSet, Role},
     op::{Op, OpError, OpKind, SignedOp, Tip},
     state::{
-        Admit, Changes, DraftError, DropReason, FolderState, HeldReason, MAX_HELD, MAX_STRANGERS,
+        Admit, Changes, DraftError, DropReason, FolderState, HeldReason, MAX_HELD,
+        MAX_HELD_PER_PEER, MAX_STRANGERS,
     },
 };
 use proptest::prelude::*;
@@ -659,6 +660,276 @@ fn strangers_get_a_part_of_the_queue() {
 
     assert_eq!(a.add_members(writers(2)).ops, ops);
     applied(a.admit(one_too_many));
+}
+
+/// One peer that sends ops which fit nowhere must not take the room of the others.
+#[test]
+fn each_peer_gets_a_part_of_the_queue() {
+    let mut writer = Device::new(1, &writers(3));
+    writer.write(put("a.md", "not sent"));
+    let ops: Vec<_> = (0..=MAX_HELD_PER_PEER)
+        .map(|i| writer.write(put("a.md", &i.to_string())))
+        .collect();
+    let (one_too_many, ops) = ops.split_last().unwrap();
+    let [greedy, other] = [1, 2].map(|n| key(n).id());
+
+    let mut a = state(&writers(3));
+    for op in ops {
+        assert!(matches!(a.admit_from(greedy, op.clone()), Admit::Held(_)));
+    }
+    let full = Admit::Dropped(DropReason::QueueFull);
+    assert_eq!(a.admit_from(greedy, one_too_many.clone()), full);
+    // It still knows the ones that wait.
+    assert!(matches!(
+        a.admit_from(greedy, ops[7].clone()),
+        Admit::Held(_)
+    ));
+    assert!(matches!(
+        a.admit_from(other, one_too_many.clone()),
+        Admit::Held(_)
+    ));
+}
+
+/// What a peer lacks, worked out from the last ops that it has.
+mod lacking {
+    use super::*;
+
+    fn tips(ops: &[&SignedOp]) -> Vec<Tip> {
+        ops.iter().map(|op| tip(op)).collect()
+    }
+
+    fn ids(ops: &[&SignedOp]) -> Option<Vec<OpId>> {
+        let mut ids: Vec<_> = ops.iter().map(|op| op.id()).collect();
+        ids.sort();
+        Some(ids)
+    }
+
+    fn lacking(state: &FolderState, theirs: &[&SignedOp]) -> Option<Vec<OpId>> {
+        let mut ids = state.lacking(key(0).id(), &tips(theirs))?;
+        ids.sort();
+        Some(ids)
+    }
+
+    #[test]
+    fn a_log_that_goes_on_from_theirs() {
+        let mut a = Device::new(0, &writers(1));
+        let ops = ["1", "2", "3"].map(|text| a.write(put("a.md", text)));
+        let [one, two, three] = &ops;
+        assert_eq!(lacking(&a.state, &[]), ids(&[one, two, three]));
+        assert_eq!(lacking(&a.state, &[one]), ids(&[two, three]));
+        assert_eq!(lacking(&a.state, &[three]), ids(&[]));
+        assert_eq!(a.state.lacking(key(1).id(), &[]), Some(vec![]));
+    }
+
+    /// Either their log goes on from ours, or it has forked. They can tell, and will send their ops.
+    #[test]
+    fn a_peer_that_is_ahead() {
+        let mut a = Device::new(0, &writers(1));
+        let ops = ["1", "2", "3"].map(|text| a.write(put("a.md", text)));
+        let mut behind = Device::new(0, &writers(1));
+        assert_eq!(lacking(&behind.state, &[&ops[0]]), None);
+        behind.take(&ops[..2]);
+        assert_eq!(lacking(&behind.state, &[&ops[2]]), None);
+        behind.take(&ops[2..]);
+        assert_eq!(lacking(&behind.state, &[&ops[2]]), ids(&[]));
+    }
+
+    #[test]
+    fn a_fork() {
+        let mut a = Device::new(0, &writers(1));
+        let first = a.write(put("a.md", "1"));
+        let mut b = Device::new(0, &writers(1));
+        b.take([&first]);
+        let by_a = ["2", "3"].map(|text| a.write(put("a.md", text)));
+        let by_b = b.write(put("a.md", "x"));
+
+        // B has op number 2, and A has another op with that number. So A knows, and sends its log.
+        assert_eq!(
+            lacking(&a.state, &[&by_b]),
+            ids(&[&first, &by_a[0], &by_a[1]])
+        );
+        // B cannot know yet. When it has the ops of A, it can.
+        assert_eq!(lacking(&b.state, &[&by_a[1]]), None);
+        b.take(&by_a);
+        assert_eq!(lacking(&b.state, &[&by_a[1]]), ids(&[&first, &by_b]));
+        assert_eq!(lacking(&b.state, &[&by_b, &by_a[1]]), ids(&[]));
+    }
+
+    /// Both logs have forked, and the branches build on each other. Each side has sent all that it
+    /// can, and waits for something that only the other one can name.
+    #[test]
+    fn a_fork_can_be_seen_from_ops_that_wait() {
+        let mut a = Device::new(0, &writers(2));
+        let first = a.write(put("a.md", "1"));
+        let mut b = Device::new(0, &writers(2));
+        b.take([&first]);
+        let by_b = b.write(put("a.md", "x"));
+        let mut other = Device::new(1, &writers(2));
+        let unknown = other.write(put("a.md", "not sent"));
+        a.take([&unknown]);
+        let by_a = ["2", "3"].map(|text| a.write(put("a.md", text)));
+
+        assert_eq!(lacking(&b.state, &[&by_a[1]]), None);
+        b.take(&by_a);
+        assert_eq!(b.state.held(), 2);
+        assert_eq!(lacking(&b.state, &[&by_a[1]]), ids(&[&by_b]));
+    }
+}
+
+/// A device that may not write any more could still fill our disk.
+mod late_ops {
+    use super::*;
+
+    /// Device 1 has written `ops`, the last of which does not count, and device 2 has built on them.
+    struct Late {
+        a: FolderState,
+        ops: [SignedOp; 2],
+        by_other: SignedOp,
+    }
+
+    fn late() -> Late {
+        let mut device = Device::new(1, &writers(3));
+        let ops = ["1", "2"].map(|text| device.write(put("a.md", text)));
+        let mut other = Device::new(2, &writers(3));
+        other.take(&ops);
+        let by_other = other.write(put("a.md", "3"));
+        let mut members = writers(3);
+        members.bind(key(1).id(), member(1, Role::Reader(None)));
+        Late {
+            a: state(&members),
+            ops,
+            by_other,
+        }
+    }
+
+    #[test]
+    fn from_the_device_itself_are_set_aside() {
+        let Late { mut a, ops, .. } = late();
+        let is_late = Admit::Held(HeldReason::Late(key(1).id()));
+        assert_eq!(a.admit_from(key(1).id(), ops[0].clone()), is_late);
+        // Someone else took it when it was in time, as far as they knew.
+        assert_eq!(
+            applied(a.admit_from(key(2).id(), ops[0].clone())).ops,
+            ops[..1]
+        );
+        assert_eq!(a.held(), 0);
+    }
+
+    /// What it wrote in time counts, and nobody else may have it yet.
+    #[test]
+    fn are_those_after_the_last_one_that_counts() {
+        let mut device = Device::new(1, &writers(2));
+        let ops = ["1", "2", "3"].map(|text| device.write(put("a.md", text)));
+        let mut members = writers(2);
+        members.bind(key(1).id(), member(1, Role::Reader(Some(tip(&ops[1])))));
+        let mut a = state(&members);
+        for op in &ops[..2] {
+            applied(a.admit_from(key(1).id(), op.clone()));
+        }
+        let is_late = Admit::Held(HeldReason::Late(key(1).id()));
+        assert_eq!(a.admit_from(key(1).id(), ops[2].clone()), is_late);
+    }
+
+    /// Only one branch counts. A device could make any number of others.
+    #[test]
+    fn are_those_on_another_branch() {
+        let mut device = Device::new(1, &writers(2));
+        let first = device.write(put("a.md", "1"));
+        let mut branches = ["x", "y"].map(|text| {
+            let mut restored = Device::new(1, &writers(2));
+            restored.take([&first]);
+            [(); 3].map(|()| restored.write(put("a.md", text)))
+        });
+        branches.sort_by_key(|ops| tip(&ops[2]));
+        let [counts, other] = branches;
+        let reader = |last| {
+            let mut members = writers(2);
+            members.bind(key(1).id(), member(1, Role::Reader(Some(last))));
+            members
+        };
+
+        let mut a = state(&reader(tip(&counts[2])));
+        let ops = [&first].into_iter().chain(&other).chain(&counts);
+        for op in ops.clone() {
+            a.admit_from(key(1).id(), op.clone());
+        }
+        for op in &counts {
+            assert!(a.op(&op.id()).is_some());
+        }
+        assert_eq!(a.heads(&path("a.md")).len(), 1);
+
+        // It heard of another last op before.
+        let mut b = state(&reader(tip(&other[2])));
+        for op in ops {
+            b.admit_from(key(1).id(), op.clone());
+        }
+        assert!(b.op(&counts[2].id()).is_none());
+        let stored = b.add_members(reader(tip(&counts[2]))).ops;
+        assert_eq!(stored, counts);
+        assert_eq!(b.heads(&path("a.md")), a.heads(&path("a.md")));
+    }
+
+    /// The device can be the only one left that has the op of another one.
+    #[test]
+    fn are_taken_when_another_op_builds_on_them() {
+        for order in orders(3) {
+            let Late {
+                mut a,
+                ops,
+                by_other,
+            } = late();
+            let all = [&ops[0], &ops[1], &by_other];
+            let mut stored = Vec::new();
+            for i in order {
+                let admit = a.admit_from(key(1).id(), all[i].clone());
+                if let Admit::Applied(changes) = admit {
+                    stored.extend(changes.ops);
+                }
+            }
+            assert_eq!(stored, all.map(Clone::clone));
+            assert_eq!(a.held(), 0);
+        }
+    }
+
+    /// One of the ops that it builds on is still missing. The other one is needed all the same.
+    #[test]
+    fn are_stored_even_if_the_other_op_still_waits() {
+        let mut device = Device::new(1, &writers(4));
+        let late = device.write(put("a.md", "1"));
+        let mut third = Device::new(3, &writers(4));
+        let missing = third.write(put("a.md", "2"));
+        let mut other = Device::new(2, &writers(4));
+        other.take([&late, &missing]);
+        let op = other.write(merge("a.md", "3"));
+        let mut members = writers(4);
+        members.bind(key(1).id(), member(1, Role::Reader(None)));
+
+        let mut a = state(&members);
+        let mut stored = Vec::new();
+        for op in [&late, &op, &missing] {
+            if let Admit::Applied(changes) = a.admit_from(key(1).id(), op.clone()) {
+                stored.extend(changes.ops);
+            }
+        }
+        assert_eq!(a.held(), 0);
+        assert_eq!(stored.len(), 3);
+        let mut again = state(&members);
+        stored
+            .into_iter()
+            .for_each(|op| drop(applied(again.admit(op))));
+        assert_eq!(again.digest(), a.digest());
+    }
+}
+
+/// Ops are kept in memory as they were read. What is sent has to be what was signed.
+#[test]
+fn an_op_comes_out_as_it_went_in() {
+    let mut a = Device::new(0, &writers(1));
+    let ops = [a.write(put("a.md", "1")), a.write(delete("a.md"))];
+    for op in ops {
+        assert_eq!(a.state.signed(&op.id()), Some(op));
+    }
+    assert_eq!(a.state.signed(&OpId(Hash::of(b"x"))), None);
 }
 
 #[test]

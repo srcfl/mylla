@@ -6,7 +6,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
 };
 
 use crate::{
@@ -24,6 +24,9 @@ pub const MAX_HELD: usize = 4096;
 /// How many of these may be by devices that are not bound. Anyone can make keys, so the rest of the
 /// queue is for the members.
 pub const MAX_STRANGERS: usize = MAX_HELD / 2;
+
+/// How many of these may come from one peer, so that a broken one leaves room for the others.
+pub const MAX_HELD_PER_PEER: usize = MAX_HELD / 4;
 
 /// What one path held at some point: content, or a deletion.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +46,7 @@ pub struct Version {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admit {
+    /// The op was applied, or it has shown that another one is needed, and that one was applied.
     Applied(Changes),
     Duplicate,
     /// Waits in memory for something that may still come (decision D14).
@@ -60,6 +64,9 @@ pub enum HeldReason {
     Unbound(DeviceId),
     /// The op builds on one that we do not have.
     Missing(OpId),
+    /// The op came from its writer, after the last one that counts. It is only needed if another op
+    /// builds on it. Without this, a reader could fill our disk.
+    Late(DeviceId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +143,9 @@ pub struct FolderState {
     pub(crate) paths: BTreeMap<RelPath, PathState>,
     /// The ops that do not count, since their device could no longer write.
     void: BTreeSet<OpId>,
-    held: BTreeMap<HeldReason, BTreeMap<OpId, Pending>>,
+    held: BTreeMap<OpId, (HeldReason, Pending)>,
+    /// The ids in `held`, by reason.
+    waiting: BTreeMap<HeldReason, BTreeSet<OpId>>,
     /// The last op of a writer that was dropped, so that this device knows that its own log is
     /// longer than what it has. Not part of the state that peers agree on.
     dropped: BTreeMap<DeviceId, Tip>,
@@ -144,6 +153,7 @@ pub struct FolderState {
 
 struct KnownOp {
     op: Op,
+    sig: [u8; 64],
     /// The versions it made, in the order of [`OpKind::results`].
     made: Vec<VersionId>,
 }
@@ -166,7 +176,9 @@ pub(crate) struct PathState {
 struct Pending {
     id: OpId,
     op: Op,
-    signed: SignedOp,
+    sig: [u8; 64],
+    /// The peer that sent it.
+    from: Option<DeviceId>,
 }
 
 enum Refused {
@@ -192,6 +204,7 @@ impl FolderState {
             paths: BTreeMap::new(),
             void: BTreeSet::new(),
             held: BTreeMap::new(),
+            waiting: BTreeMap::new(),
             dropped: BTreeMap::new(),
         }
     }
@@ -214,17 +227,32 @@ impl FolderState {
         }
         let bound = |reason: &HeldReason| match reason {
             HeldReason::Unbound(device) => self.members.get(*device).is_some(),
-            HeldReason::Missing(_) => false,
+            HeldReason::Missing(_) | HeldReason::Late(_) => false,
         };
-        let reasons: Vec<_> = self.held.keys().copied().filter(bound).collect();
+        let reasons: Vec<_> = self.waiting.keys().copied().filter(bound).collect();
         let ready = reasons.iter().flat_map(|reason| self.release(reason));
-        let ready = ready.collect();
+        let mut ready: VecDeque<_> = ready.collect();
+        // The last op that counts may be another one now.
+        let late = self.held.iter().filter(|(id, (reason, pending))| {
+            matches!(reason, HeldReason::Late(_)) && !self.is_late(**id, &pending.op)
+        });
+        let in_time: Vec<_> = late.map(|(id, _)| *id).collect();
+        ready.extend(in_time.iter().filter_map(|id| self.take(id)));
         self.apply_all(ready, &mut changes);
         changes
     }
 
-    /// Takes an op from anywhere: from a peer, from this device or from its store.
+    /// Takes an op of this device or from its store.
     pub fn admit(&mut self, signed: SignedOp) -> Admit {
+        self.admit_op(None, signed)
+    }
+
+    /// Takes an op that a peer sent, by whichever writer.
+    pub fn admit_from(&mut self, peer: DeviceId, signed: SignedOp) -> Admit {
+        self.admit_op(Some(peer), signed)
+    }
+
+    fn admit_op(&mut self, from: Option<DeviceId>, signed: SignedOp) -> Admit {
         let id = signed.id();
         if self.ops.contains_key(&id) {
             return Admit::Duplicate;
@@ -246,29 +274,66 @@ impl FolderState {
             }
             (Err(error), _) => return Admit::Invalid(error),
         };
-        match self.place(&op) {
-            Ok(()) => {
-                let mut changes = Changes::default();
-                let ready = VecDeque::from([Pending { id, op, signed }]);
-                self.apply_all(ready, &mut changes);
-                Admit::Applied(changes)
+        let reason = match self.place(&op) {
+            Ok(()) | Err(Refused::Held(_)) if from == Some(op.writer) && self.is_late(id, &op) => {
+                Some(HeldReason::Late(op.writer))
             }
-            Err(Refused::Held(reason)) => {
-                let waits = self.held.get(&reason).is_some_and(|w| w.contains_key(&id));
-                if !waits && self.is_full(&reason) {
-                    self.remember_dropped(
-                        op.writer,
-                        Tip {
-                            seq: op.seq,
-                            op: id,
-                        },
-                    );
-                    return Admit::Dropped(DropReason::QueueFull);
-                }
-                self.hold(reason, Pending { id, op, signed });
-                Admit::Held(reason)
+            Ok(()) => None,
+            Err(Refused::Held(reason)) => Some(reason),
+            Err(Refused::Invalid(error)) => return Admit::Invalid(error),
+        };
+        if let Some(reason) = reason
+            && !self.held.contains_key(&id)
+            && self.is_full(&reason, from)
+        {
+            self.remember_dropped(
+                op.writer,
+                Tip {
+                    seq: op.seq,
+                    op: id,
+                },
+            );
+            return Admit::Dropped(DropReason::QueueFull);
+        }
+        let sig = signed.sig;
+        let pending = Pending { id, op, sig, from };
+        // It may have come from its writer before, and now from another device.
+        self.take(&id);
+        if let Some(reason @ HeldReason::Late(_)) = reason {
+            self.hold(reason, pending);
+            return Admit::Held(reason);
+        }
+        let mut changes = Changes::default();
+        self.apply_all(VecDeque::from([pending]), &mut changes);
+        match reason {
+            Some(reason) if changes.ops.is_empty() => Admit::Held(reason),
+            _ => Admit::Applied(changes),
+        }
+    }
+
+    /// Whether we need not take this op from its writer: it does not count, and no other op that we
+    /// have builds on it.
+    fn is_late(&self, id: OpId, op: &Op) -> bool {
+        let tip = Tip {
+            seq: op.seq,
+            op: id,
+        };
+        let is_needed = self.waiting.contains_key(&HeldReason::Missing(id));
+        !is_needed && !self.is_in_time(op.writer, tip)
+    }
+
+    /// Whether an op counts that is not in the log yet.
+    fn is_in_time(&self, writer: DeviceId, tip: Tip) -> bool {
+        match self.members.last_op(writer) {
+            None => true,
+            Some(None) => false,
+            Some(Some(last)) => {
+                // If the last op that counts is here, so is all that it builds on. This is neither,
+                // so it is on another branch of the log.
+                let log = self.logs.get(&writer);
+                let is_here = log.is_some_and(|log| log.ops.contains(&last));
+                tip == last || (tip.seq < last.seq && !is_here)
             }
-            Err(Refused::Invalid(error)) => Admit::Invalid(error),
         }
     }
 
@@ -287,9 +352,9 @@ impl FolderState {
         if tips.next().is_some() {
             return Err(DraftError::Forked);
         }
-        let mut waiting = self.held.values().flat_map(BTreeMap::values);
+        let mut waiting = self.held.values();
         let dropped = self.dropped.get(&writer);
-        if waiting.any(|pending| pending.op.writer == writer)
+        if waiting.any(|(_, pending)| pending.op.writer == writer)
             || dropped.is_some_and(|tip| !self.ops.contains_key(&tip.op))
         {
             return Err(DraftError::Behind);
@@ -378,16 +443,24 @@ impl FolderState {
 
     /// The number of ops that wait for something.
     pub fn held(&self) -> usize {
-        self.held.values().map(BTreeMap::len).sum()
+        self.held.len()
     }
 
-    fn is_full(&self, reason: &HeldReason) -> bool {
-        let strangers = self.held.iter().filter_map(|(reason, ops)| match reason {
-            HeldReason::Unbound(_) => Some(ops.len()),
-            HeldReason::Missing(_) => None,
-        });
+    fn is_full(&self, reason: &HeldReason, from: Option<DeviceId>) -> bool {
+        let strangers = self
+            .waiting
+            .iter()
+            .filter_map(|(reason, ops)| match reason {
+                HeldReason::Unbound(_) => Some(ops.len()),
+                HeldReason::Missing(_) | HeldReason::Late(_) => None,
+            });
+        let by_peer = || {
+            let waiting = self.held.values();
+            waiting.filter(|(_, pending)| pending.from == from).count()
+        };
         self.held() >= MAX_HELD
             || matches!(reason, HeldReason::Unbound(_)) && strangers.sum::<usize>() >= MAX_STRANGERS
+            || from.is_some() && by_peer() >= MAX_HELD_PER_PEER
     }
 
     fn remember_dropped(&mut self, writer: DeviceId, tip: Tip) {
@@ -399,12 +472,26 @@ impl FolderState {
     }
 
     fn hold(&mut self, reason: HeldReason, pending: Pending) {
-        let waiting = self.held.entry(reason).or_default();
-        waiting.insert(pending.id, pending);
+        self.waiting.entry(reason).or_default().insert(pending.id);
+        self.held.insert(pending.id, (reason, pending));
     }
 
-    fn release(&mut self, reason: &HeldReason) -> impl Iterator<Item = Pending> + use<> {
-        self.held.remove(reason).unwrap_or_default().into_values()
+    /// Takes an op out of the queue.
+    fn take(&mut self, id: &OpId) -> Option<Pending> {
+        let (reason, pending) = self.held.remove(id)?;
+        if let Entry::Occupied(mut waiting) = self.waiting.entry(reason) {
+            waiting.get_mut().remove(id);
+            if waiting.get().is_empty() {
+                waiting.remove();
+            }
+        }
+        Some(pending)
+    }
+
+    fn release(&mut self, reason: &HeldReason) -> Vec<Pending> {
+        let ids = self.waiting.remove(reason).unwrap_or_default();
+        let ops = ids.iter().filter_map(|id| self.held.remove(id));
+        ops.map(|(_, pending)| pending).collect()
     }
 
     /// Applies ops, and then the ones that were waiting for them.
@@ -413,12 +500,20 @@ impl FolderState {
             match self.place(&pending.op) {
                 Ok(()) => {
                     ready.extend(self.release(&HeldReason::Missing(pending.id)));
-                    let mut paths = self.apply(pending.id, pending.op);
+                    let mut paths = self.apply(pending.id, pending.op, pending.sig);
                     changes.paths.append(&mut paths);
-                    changes.ops.push(pending.signed);
+                    changes.ops.extend(self.signed(&pending.id));
                 }
                 // There is room in the queue, since this op has just left it.
-                Err(Refused::Held(reason)) => self.hold(reason, pending),
+                Err(Refused::Held(reason)) => {
+                    self.hold(reason, pending);
+                    // Whoever wrote it did not know yet that the other one could no longer write.
+                    if let HeldReason::Missing(id) = reason
+                        && let Some((HeldReason::Late(_), _)) = self.held.get(&id)
+                    {
+                        ready.extend(self.take(&id));
+                    }
+                }
                 // It waited for an op that it cannot build on. It is refused if it comes again.
                 Err(Refused::Invalid(_)) => {}
             }
@@ -426,7 +521,7 @@ impl FolderState {
     }
 
     /// Adds an op that fits. Returns the paths that changed.
-    fn apply(&mut self, id: OpId, op: Op) -> BTreeSet<RelPath> {
+    fn apply(&mut self, id: OpId, op: Op, sig: [u8; 64]) -> BTreeSet<RelPath> {
         let (writer, tip) = (
             op.writer,
             Tip {
@@ -434,6 +529,7 @@ impl FolderState {
                 op: id,
             },
         );
+        let counts = self.is_in_time(writer, tip);
         let log = self.logs.entry(writer).or_default();
         if let Some(op) = op.prev {
             let seq = tip.seq - 1;
@@ -442,16 +538,6 @@ impl FolderState {
         log.tips.insert(tip);
         log.ops.insert(tip);
 
-        let last_op = self.members.last_op(writer);
-        let counts = match last_op {
-            None => true,
-            Some(None) => false,
-            Some(Some(last)) => {
-                // If the last op that counts is here, so is all that it builds on. This is neither,
-                // so it is on another branch of the log.
-                tip == last || (tip.seq < last.seq && !log.ops.contains(&last))
-            }
-        };
         if !counts {
             self.void.insert(id);
         }
@@ -463,12 +549,12 @@ impl FolderState {
             .collect();
         let made = versions.iter().map(|version| version.id).collect();
         let mut paths: BTreeSet<_> = versions.iter().map(|v| v.path.clone()).collect();
-        self.ops.insert(id, KnownOp { op, made });
+        self.ops.insert(id, KnownOp { op, sig, made });
         for version in versions {
             self.add_version(id, version, counts);
         }
         // Now we know which branch of the log counts.
-        if last_op == Some(Some(tip)) {
+        if self.members.last_op(writer) == Some(Some(tip)) {
             paths.append(&mut self.recount(writer));
         }
         paths
@@ -506,7 +592,7 @@ impl FolderState {
 
     /// The version that an op made at `path`, if it changed that path.
     fn made_at(&self, op: OpId, path: &RelPath) -> Option<VersionId> {
-        let KnownOp { op, made } = &self.ops[&op];
+        let KnownOp { op, made, .. } = &self.ops[&op];
         let mut made = op.kind.results().zip(made);
         made.find_map(|((changed, _), version)| (changed == path).then_some(*version))
     }
@@ -608,6 +694,14 @@ impl FolderState {
         self.ops.get(id).map(|known| &known.op)
     }
 
+    /// The op as it was signed, to store it or to send it.
+    pub fn signed(&self, id: &OpId) -> Option<SignedOp> {
+        let KnownOp { op, sig, .. } = self.ops.get(id)?;
+        // An op has only one encoding, or it would have been refused.
+        let body = encode(op).into();
+        Some(SignedOp { body, sig: *sig })
+    }
+
     pub fn version(&self, id: &VersionId) -> Option<&Version> {
         self.versions.get(id)
     }
@@ -664,6 +758,39 @@ impl FolderState {
     pub fn frontier(&self) -> BTreeMap<DeviceId, Vec<Tip>> {
         let tips = |log: &Log| log.tips.iter().copied().collect();
         self.logs.iter().map(|(id, log)| (*id, tips(log))).collect()
+    }
+
+    /// The ops by `writer` that a peer does not have, if `theirs` are the last ones it has.
+    ///
+    /// `None` if one of these is later than all that we have. Then the log of the peer goes on from
+    /// ours, and it lacks nothing, or the log has forked. Only the peer can tell the two apart, and
+    /// either way it has ops that we lack. Ask again when they are here, even if they wait.
+    ///
+    /// If the log has forked, some of the ops can be ones that the peer has.
+    pub fn lacking(&self, writer: DeviceId, theirs: &[Tip]) -> Option<Vec<OpId>> {
+        let log = self.logs.get(&writer);
+        let last = log.and_then(|log| log.ops.last()).map_or(0, |tip| tip.seq);
+        let mut has = BTreeSet::new();
+        for tip in theirs {
+            let mut next = Some(*tip);
+            // What waits here may wait for an op that only we can tell the peer about.
+            while let Some((_, waiting)) = next.and_then(|tip| self.held.get(&tip.op)) {
+                let seq = waiting.op.seq.saturating_sub(1);
+                next = waiting.op.prev.map(|op| Tip { seq, op });
+            }
+            if next.is_some_and(|tip| tip.seq > last) {
+                return None;
+            }
+            has.extend(next.map(|tip| tip.op));
+        }
+        let mut lacking = BTreeSet::new();
+        for tip in log.iter().flat_map(|log| &log.tips) {
+            let mut next = Some(tip.op);
+            while let Some(op) = next.filter(|op| !has.contains(op) && lacking.insert(*op)) {
+                next = self.ops[&op].op.prev;
+            }
+        }
+        Some(lacking.into_iter().collect())
     }
 
     /// Everything that happened to a file, latest first. Follows the file back through moves.

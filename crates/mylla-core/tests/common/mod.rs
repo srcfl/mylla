@@ -1,11 +1,13 @@
 //! What the tests of the folder state share.
 #![allow(dead_code, reason = "no test uses all of it")]
 
+use std::convert::Infallible;
+
 use mylla_core::{
     chunk::{Content, ContentError, split},
-    id::{Hash, VersionId},
+    id::{Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
-    op::{Author, DeviceKey, Genesis, Op, OpKind, Precision, SignedOp, Tip},
+    op::{Author, DeviceKey, Genesis, Op, OpKind, OpStore, Precision, SignedOp, Tip},
     path::RelPath,
     state::{Admit, Changes, DraftError, FolderState, LocalWrite},
 };
@@ -104,6 +106,71 @@ pub fn tip(op: &SignedOp) -> Tip {
     }
 }
 
+/// A change on device `n`, on top of the versions in `base`.
+pub fn local_write(n: u32, kind: OpKind, base: Vec<VersionId>) -> LocalWrite {
+    LocalWrite {
+        kind,
+        base,
+        author: Author {
+            person: format!("person{n}"),
+            agent: format!("agent{n}"),
+            ..Author::default()
+        },
+        precision: Precision::Exact,
+        why: None,
+        reference: None,
+    }
+}
+
+/// All versions that a write to these files can replace.
+pub fn heads(state: &FolderState, kind: &OpKind) -> Vec<VersionId> {
+    let paths = kind.results().map(|(path, _)| path);
+    let heads = paths.flat_map(|path| state.heads(path));
+    heads.map(|head| head.id).collect()
+}
+
+/// What a device has stored. All else is gone after a restart.
+#[derive(Clone)]
+pub struct Disk {
+    pub members: MemberSet,
+    pub ops: Vec<SignedOp>,
+}
+
+impl Disk {
+    pub fn new(members: &MemberSet) -> Self {
+        Self {
+            members: members.clone(),
+            ops: Vec::new(),
+        }
+    }
+
+    pub fn load(&self) -> FolderState {
+        let mut state = state(&self.members);
+        for op in &self.ops {
+            applied(state.admit(op.clone()));
+        }
+        state
+    }
+
+    pub fn has(&self, id: OpId) -> bool {
+        self.ops.iter().any(|op| op.id() == id)
+    }
+}
+
+impl OpStore for Disk {
+    type Error = Infallible;
+
+    fn add_members(&mut self, members: &MemberSet) -> Result<(), Infallible> {
+        self.members.merge(members.clone());
+        Ok(())
+    }
+
+    fn append(&mut self, ops: &[SignedOp]) -> Result<(), Infallible> {
+        self.ops.extend_from_slice(ops);
+        Ok(())
+    }
+}
+
 /// A device with its own view of the folder.
 pub struct Device {
     pub n: u32,
@@ -123,18 +190,7 @@ impl Device {
     }
 
     pub fn draft(&self, kind: OpKind, base: &[VersionId]) -> Result<Op, DraftError> {
-        let write = LocalWrite {
-            kind,
-            base: base.to_vec(),
-            author: Author {
-                person: format!("person{}", self.n),
-                agent: format!("agent{}", self.n),
-                ..Author::default()
-            },
-            precision: Precision::Exact,
-            why: None,
-            reference: None,
-        };
+        let write = local_write(self.n, kind, base.to_vec());
         self.state.draft(self.key.id(), self.now, write)
     }
 
@@ -147,9 +203,7 @@ impl Device {
 
     /// Writes on top of all that the device knows.
     pub fn write(&mut self, kind: OpKind) -> SignedOp {
-        let paths = kind.results().map(|(path, _)| path);
-        let heads = paths.flat_map(|path| self.state.heads(path));
-        let base: Vec<_> = heads.map(|head| head.id).collect();
+        let base = heads(&self.state, &kind);
         self.write_on(kind, &base)
     }
 

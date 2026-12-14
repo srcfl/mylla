@@ -22,7 +22,7 @@ pub const MAX_FILE: u64 = 64 * 1024 * 1024 * 1024;
 
 /// What a file holds. With its path, which the op carries, this is the file version record of
 /// `docs/SPEC.md` §4.1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Content {
     pub size: u64,
     /// The executable bit, the only part of the file mode that syncs.

@@ -9,7 +9,7 @@ use std::{
 };
 
 use mylla_core::{
-    id::{DeviceId, OpId, VersionId},
+    id::{OpId, VersionId},
     member::MemberSet,
     op::{Genesis, GenesisError, OpError, OpStore, SignedOp},
     path::RelPath,
@@ -30,12 +30,9 @@ const TABLES: &str = "
     CREATE TABLE ops (
         n INTEGER PRIMARY KEY,
         id BLOB NOT NULL UNIQUE,
-        writer BLOB NOT NULL,
-        seq INTEGER NOT NULL,
         body BLOB NOT NULL,
         sig BLOB NOT NULL
     ) STRICT;
-    CREATE INDEX ops_by_writer ON ops (writer, seq);
     CREATE TABLE disk (
         path TEXT PRIMARY KEY,
         spelling TEXT NOT NULL,
@@ -189,16 +186,12 @@ impl Index {
         Ok(state)
     }
 
-    /// Adds what `members` knows to what is stored. Call this before adding ops that were accepted
-    /// because of these members.
-    pub fn add_members(&mut self, members: &MemberSet) -> Result<()> {
-        let tx = self.0.transaction()?;
-        let sql = "SELECT members FROM folder";
-        let stored: Vec<u8> = tx.query_row(sql, [], |row| row.get(0))?;
-        let mut all: MemberSet = decode(&stored, "members")?;
-        all.merge(members.clone());
-        tx.execute("UPDATE folder SET members = ?", [encode(&all)])?;
-        Ok(tx.commit()?)
+    /// All ops, in the order they were added.
+    pub fn all(&self) -> Result<Vec<SignedOp>> {
+        let mut query = self
+            .0
+            .prepare_cached("SELECT body, sig FROM ops ORDER BY n")?;
+        query.query_and_then([], signed_op)?.collect()
     }
 
     /// The files that Mylla knows on disk.
@@ -264,51 +257,32 @@ impl Index {
 impl OpStore for Index {
     type Error = IndexError;
 
+    fn add_members(&mut self, members: &MemberSet) -> Result<()> {
+        let tx = self.0.transaction()?;
+        let sql = "SELECT members FROM folder";
+        let stored: Vec<u8> = tx.query_row(sql, [], |row| row.get(0))?;
+        let mut all: MemberSet = decode(&stored, "members")?;
+        all.merge(members.clone());
+        tx.execute("UPDATE folder SET members = ?", [encode(&all)])?;
+        Ok(tx.commit()?)
+    }
+
     fn append(&mut self, ops: &[SignedOp]) -> Result<()> {
         let tx = self.0.transaction()?;
-        let sql = "INSERT INTO ops (id, writer, seq, body, sig) VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT (id) DO NOTHING";
+        let sql = "INSERT INTO ops (id, body, sig) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING";
         let mut insert = tx.prepare_cached(sql)?;
         let mut find = tx.prepare_cached("SELECT 1 FROM ops WHERE id = ?")?;
         for signed in ops {
-            let (id, op) = (signed.id(), signed.read()?);
-            for missing in op.names() {
+            let id = signed.id();
+            for missing in signed.read()?.names() {
                 if !find.exists([missing.as_ref()])? {
                     return Err(IndexError::Hole { op: id, missing });
                 }
             }
-            insert.execute(params![
-                id.as_ref(),
-                op.writer.as_ref(),
-                op.seq.cast_signed(),
-                &signed.body[..],
-                signed.sig,
-            ])?;
+            insert.execute(params![id.as_ref(), &signed.body[..], signed.sig])?;
         }
         drop((insert, find));
         Ok(tx.commit()?)
-    }
-
-    fn all(&self) -> Result<Vec<SignedOp>> {
-        let mut query = self
-            .0
-            .prepare_cached("SELECT body, sig FROM ops ORDER BY n")?;
-        query.query_and_then([], signed_op)?.collect()
-    }
-
-    fn range(&self, writer: DeviceId, after: u64, limit: usize) -> Result<Vec<SignedOp>> {
-        // Ends with all ops of the last number, so that the next call misses none.
-        let sql = "SELECT body, sig FROM ops WHERE writer = ?1 AND seq > ?2 AND seq <= (
-                       SELECT max(seq) FROM (
-                           SELECT seq FROM ops WHERE writer = ?1 AND seq > ?2
-                           ORDER BY seq LIMIT ?3
-                       )
-                   ) ORDER BY seq, n";
-        let mut query = self.0.prepare_cached(sql)?;
-        let after = i64::try_from(after).unwrap_or(i64::MAX);
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let ops = query.query_and_then(params![writer.as_ref(), after, limit], signed_op)?;
-        ops.collect()
     }
 }
 

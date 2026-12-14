@@ -1,4 +1,4 @@
-//! Runs a few devices through random writes and random trouble, and checks that they end up with
+//! Runs a few engines through random writes and random trouble, and checks that they end up with
 //! the same folder and that no write is lost.
 //!
 //! One seed decides everything, so a failure can be run again:
@@ -9,26 +9,32 @@
 //!
 //! `MYLLA_SIM_SEEDS=5000` tries that many seeds.
 //!
-//! So far, this is about ops and members only. There is no protocol yet, so the simulation itself
-//! decides what to send.
+//! The network is like QUIC: what comes through a link is whole and in order, but the link can
+//! break at any time, and each end notices that in its own time. `tests/state.rs` has the ops
+//! arrive in any order.
 
 #[path = "../common/mod.rs"]
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use common::*;
 use mylla_core::{
-    id::{Hash, OpId, VersionId},
+    chunk::Content,
+    engine::{Effect, Engine, Event, Fetched, Link, WriteError},
+    id::{DeviceId, Hash, OpId, VersionId},
     member::{MemberSet, Role},
     op::{Op, OpKind, SignedOp},
-    state::{Admit, Changes, DraftError, FolderState, LogEntry},
+    proto::Msg,
+    state::{DraftError, FolderState, LogEntry},
 };
-use rand::{RngExt, SeedableRng, rngs::ChaCha8Rng, seq::IndexedRandom};
+use rand::{Rng, RngExt, SeedableRng, rngs::ChaCha8Rng, seq::IndexedRandom};
 
 const SEEDS: u64 = 100;
 const PEERS: usize = 4;
 const STEPS: usize = 250;
+/// More than enough for all to settle, once the trouble has ended.
+const MAX_SETTLE: usize = 100_000;
 const PATHS: [&str; 8] = [
     "notes.md",
     "Notes.md",
@@ -41,32 +47,63 @@ const PATHS: [&str; 8] = [
 ];
 
 struct Peer {
-    device: Device,
-    /// What is on disk. All else is gone after a restart.
-    disk: Disk,
-    backup: Disk,
+    n: u32,
+    engine: Engine<Disk>,
+    /// The content store.
+    blobs: BTreeSet<Content>,
+    backup: (Disk, BTreeSet<Content>),
     /// Peers on different sides cannot reach each other.
     side: bool,
+    /// Its own clock.
+    wall: i64,
 }
 
-#[derive(Clone)]
-struct Disk {
-    members: MemberSet,
-    ops: Vec<SignedOp>,
+impl Peer {
+    fn state(&self) -> &FolderState {
+        self.engine.state()
+    }
+
+    fn disk(&self) -> &Disk {
+        self.engine.store()
+    }
+
+    fn id(&self) -> DeviceId {
+        key(self.n).id()
+    }
+
+    /// The contents of all files that it should have.
+    fn latest(&self) -> impl Iterator<Item = Content> {
+        let paths = PATHS.map(path).into_iter();
+        let heads = paths.flat_map(|path| self.state().heads(&path));
+        heads.filter_map(|head| head.content)
+    }
 }
 
-impl Disk {
-    fn load(&self) -> FolderState {
-        let mut state = state(&self.members);
-        for op in &self.ops {
-            applied(state.admit(op.clone()));
-        }
-        state
-    }
+/// A link between two peers, of which each end has its own view.
+struct Wire {
+    ends: [End; 2],
+    is_broken: bool,
+}
 
-    fn has(&self, id: OpId) -> bool {
-        self.ops.iter().any(|op| op.id() == id)
-    }
+struct End {
+    peer: usize,
+    device: DeviceId,
+    /// What is on its way to this end.
+    inbox: VecDeque<News>,
+    /// Whether this end no longer knows the link.
+    is_gone: bool,
+}
+
+enum News {
+    Up,
+    Msg(Msg),
+    Down,
+}
+
+struct Fetch {
+    peer: usize,
+    content: Content,
+    from: Vec<DeviceId>,
 }
 
 /// How often each kind of trouble happened, to show that the simulation is not too kind.
@@ -74,49 +111,69 @@ type Seen = BTreeMap<&'static str, u32>;
 
 struct World {
     rng: ChaCha8Rng,
+    /// Milliseconds since the start.
+    now: u64,
     peers: Vec<Peer>,
     /// What the peers will learn about members sooner or later.
     members: MemberSet,
-    /// Ops on their way, and to whom.
-    wire: Vec<(usize, SignedOp)>,
-    written: Vec<OpId>,
+    wires: BTreeMap<Link, Wire>,
+    fetches: Vec<Fetch>,
+    written: Vec<SignedOp>,
     /// Ops that were on a disk before it was replaced by its backup.
     rolled_back: BTreeSet<OpId>,
+    /// The last op that counts, of devices that may no longer write.
+    stopped: BTreeMap<DeviceId, Option<OpId>>,
+    /// Contents that some peer has lost.
+    lost: BTreeSet<Content>,
     next_key: u32,
+    next_link: u64,
+    next_text: u32,
+    /// Whether the trouble has ended.
+    is_calm: bool,
     seen: Seen,
     trace: blake3::Hasher,
 }
 
 impl World {
-    fn saw(&mut self, trouble: &'static str) {
-        *self.seen.entry(trouble).or_default() += 1;
-    }
-
     fn new(seed: u64) -> Self {
         let members = writers(PEERS as u32);
         let peer = |n| {
-            let disk = Disk {
-                members: members.clone(),
-                ops: Vec::new(),
-            };
+            let disk = Disk::new(&members);
             Peer {
-                device: Device::new(n, &members),
-                backup: disk.clone(),
-                disk,
+                n,
+                engine: Engine::new(disk.load(), disk.clone(), key(n)),
+                blobs: BTreeSet::new(),
+                backup: (disk, BTreeSet::new()),
                 side: false,
+                wall: NOON,
             }
         };
-        Self {
+        let mut world = Self {
             rng: ChaCha8Rng::seed_from_u64(seed),
+            now: 0,
             peers: (0..PEERS as u32).map(peer).collect(),
             members,
-            wire: Vec::new(),
+            wires: BTreeMap::new(),
+            fetches: Vec::new(),
             written: Vec::new(),
             rolled_back: BTreeSet::new(),
+            stopped: BTreeMap::new(),
+            lost: BTreeSet::new(),
             next_key: PEERS as u32,
+            next_link: 0,
+            next_text: 100,
+            is_calm: false,
             seen: Seen::default(),
             trace: blake3::Hasher::new(),
+        };
+        for i in 0..PEERS {
+            (0..i).for_each(|j| world.connect(i, j));
         }
+        world
+    }
+
+    fn saw(&mut self, trouble: &'static str) {
+        *self.seen.entry(trouble).or_default() += 1;
     }
 
     fn step(&mut self) {
@@ -124,45 +181,276 @@ impl World {
         let j = (i + self.rng.random_range(1..PEERS)) % PEERS;
         let action = self.rng.random_range(0..100);
         match action {
-            0..32 => self.write(i),
-            32..35 => self.merge(i),
-            35..80 => (0..8).for_each(|_| self.deliver()),
-            80..87 => self.send_all(i, j),
+            0..30 => self.write(i),
+            30..33 => self.merge(i),
+            33..76 => (0..8).for_each(|_| self.go_on()),
+            76..84 => self.connect(i, j),
+            84..87 => self.break_link(),
             87..91 => self.tell_members(i),
-            91..93 => self.peers[i].side ^= true,
+            91..93 => self.change_side(i),
             93..96 => self.restart(i),
-            96..97 => self.peers[i].backup = self.peers[i].disk.clone(),
-            97..98 => self.restore_backup(i),
+            96..97 => {
+                let Peer { engine, blobs, .. } = &self.peers[i];
+                self.peers[i].backup = (engine.store().clone(), blobs.clone());
+            }
+            97..98 => {
+                self.restore_backup(i);
+                // It goes on as if nothing had happened.
+                self.connect(i, j);
+                for _ in 0..8 {
+                    (0..4).for_each(|_| self.go_on());
+                    self.write(i);
+                }
+            }
             98..99 => self.stop(i),
-            _ => self.peers[i].device.now += self.rng.random_range(-90_000..90_000),
+            _ => self.peers[i].wall += self.rng.random_range(-90_000..90_000),
         }
         self.trace.update(&[action, i as u8]);
     }
 
+    /// One thing that was going to happen: a message or a file arrives, or a peer wakes up.
+    fn go_on(&mut self) {
+        self.now += self.rng.random_range(0..20);
+        for i in 0..PEERS {
+            let at = self.peers[i].engine.wake_at();
+            if at.is_some_and(|at| at <= self.now) {
+                self.tell(i, Event::Tick);
+            }
+        }
+        let mut waiting = Vec::new();
+        for (link, wire) in &self.wires {
+            let ends = (0..2).filter(|end| !wire.ends[*end].inbox.is_empty());
+            waiting.extend(ends.map(|end| (*link, end)));
+        }
+        let count = waiting.len() + self.fetches.len();
+        if count == 0 {
+            return;
+        }
+        let at = self.rng.random_range(0..count);
+        match waiting.get(at) {
+            Some((link, end)) => self.deliver(*link, *end),
+            None => self.fetch(at - waiting.len()),
+        }
+    }
+
+    fn is_quiet(&self) -> bool {
+        let mut ends = self.wires.values().flat_map(|wire| &wire.ends);
+        ends.all(|end| end.inbox.is_empty()) && self.fetches.is_empty()
+    }
+
+    fn tell(&mut self, i: usize, event: Event) {
+        let Ok(effects) = self.peers[i].engine.step(self.now, event);
+        self.act(i, effects);
+    }
+
+    fn act(&mut self, i: usize, effects: Vec<Effect>) {
+        for effect in effects {
+            if !self.is_calm && self.rng.random_ratio(1, 1000) {
+                self.saw("crash");
+                return self.restart(i);
+            }
+            match effect {
+                Effect::Send(link, msg) => self.send(i, link, msg),
+                Effect::Close(link) => {
+                    let end = self.end(i, link);
+                    self.leave(link, end);
+                }
+                Effect::Fetch { content, from } => {
+                    let members = self.peers[i].state().members();
+                    assert!(from.iter().all(|device| members.is_member(*device)));
+                    let fetch = Fetch {
+                        peer: i,
+                        content,
+                        from,
+                    };
+                    self.fetches.push(fetch);
+                }
+            }
+        }
+    }
+
+    /// Which end of the link this peer is.
+    fn end(&self, i: usize, link: Link) -> usize {
+        usize::from(self.wires[&link].ends[0].peer != i)
+    }
+
+    fn send(&mut self, i: usize, link: Link, msg: Msg) {
+        let end = self.end(i, link);
+        let wire = self.wires.get_mut(&link).unwrap();
+        let other = &mut wire.ends[1 - end];
+        let state = self.peers[i].state();
+        assert!(state.members().is_member(other.device), "for members only");
+        if let Msg::Ops(ops) = &msg {
+            for op in ops {
+                // Decision D8: what others know of is stored.
+                assert!(self.peers[i].disk().has(op.id()));
+                self.trace.update(op.id().as_ref());
+            }
+        }
+        if !wire.is_broken && !other.is_gone {
+            other.inbox.push_back(News::Msg(msg));
+        }
+    }
+
+    fn deliver(&mut self, link: Link, end: usize) {
+        let wire = self.wires.get_mut(&link).unwrap();
+        let other = wire.ends[1 - end].device;
+        let End { peer, inbox, .. } = &mut wire.ends[end];
+        let i = *peer;
+        match inbox.pop_front().unwrap() {
+            News::Up => self.tell(i, Event::Up(link, other)),
+            News::Msg(msg) => {
+                let held = self.peers[i].state().held();
+                self.tell(i, Event::Msg(link, msg));
+                if self.peers[i].state().held() > held {
+                    self.saw("held");
+                }
+            }
+            News::Down => {
+                self.leave(link, end);
+                self.tell(i, Event::Down(link));
+            }
+        }
+    }
+
+    /// Asks the peers for a file, and gets it, some of it or nothing.
+    fn fetch(&mut self, at: usize) {
+        let Fetch {
+            peer,
+            content,
+            from,
+        } = self.fetches.swap_remove(at);
+        let me = &self.peers[peer];
+        let has_it = me.blobs.contains(&content);
+        let can_ask = |other: &&Peer| {
+            from.contains(&other.id())
+                && other.side == me.side
+                && other.state().members().is_member(me.id())
+                && other.blobs.contains(&content)
+        };
+        let found = self.peers.iter().any(|other| can_ask(&other));
+        let luck = match self.is_calm {
+            true => 9,
+            false => self.rng.random_range(0..10),
+        };
+        let result = match luck {
+            _ if has_it => Fetched::All,
+            2.. if found => Fetched::All,
+            1 if found => Fetched::Some,
+            _ => Fetched::Nothing,
+        };
+        match result {
+            Fetched::All => drop(self.peers[peer].blobs.insert(content)),
+            Fetched::Some => {}
+            Fetched::Nothing => self.saw("not there yet"),
+        }
+        self.tell(peer, Event::Fetched(content, result));
+    }
+
+    fn connect(&mut self, i: usize, j: usize) {
+        if self.peers[i].side != self.peers[j].side {
+            return;
+        }
+        let is_open = |wire: &&Wire| {
+            let ends = wire.ends.each_ref().map(|end| end.peer);
+            !wire.is_broken && ends.contains(&i) && ends.contains(&j)
+        };
+        match self.wires.values().filter(is_open).count() {
+            0 => {}
+            1 => self.saw("two links"),
+            _ => return,
+        }
+        let ends = [i, j].map(|peer| End {
+            peer,
+            device: self.peers[peer].id(),
+            inbox: [News::Up].into(),
+            is_gone: false,
+        });
+        let wire = Wire {
+            ends,
+            is_broken: false,
+        };
+        self.wires.insert(Link(self.next_link), wire);
+        self.next_link += 1;
+    }
+
+    fn break_link(&mut self) {
+        let links: Vec<_> = self.wires.keys().copied().collect();
+        if let Some(link) = links.choose(&mut self.rng) {
+            self.cut(*link);
+        }
+    }
+
+    /// Some of what was on its way still arrives, and then both ends notice.
+    fn cut(&mut self, link: Link) {
+        let wire = self.wires.get_mut(&link).unwrap();
+        if std::mem::replace(&mut wire.is_broken, true) {
+            return;
+        }
+        for end in wire.ends.iter_mut().filter(|end| !end.is_gone) {
+            let arrives = self.rng.random_range(0..=end.inbox.len());
+            end.inbox.truncate(arrives);
+            end.inbox.push_back(News::Down);
+        }
+    }
+
+    /// This end gives up the link, so the other one will find that it is broken.
+    fn leave(&mut self, link: Link, end: usize) {
+        self.cut(link);
+        let wire = self.wires.get_mut(&link).unwrap();
+        wire.ends[end].is_gone = true;
+        wire.ends[end].inbox.clear();
+        if wire.ends.iter().all(|end| end.is_gone) {
+            self.wires.remove(&link);
+        }
+    }
+
+    fn change_side(&mut self, i: usize) {
+        self.peers[i].side ^= true;
+        for link in self.links(i) {
+            let [a, b] = self.wires[&link].ends.each_ref().map(|end| end.peer);
+            if self.peers[a].side != self.peers[b].side {
+                self.cut(link);
+            }
+        }
+    }
+
+    /// The links that this peer knows.
+    fn links(&self, i: usize) -> Vec<Link> {
+        let has = |wire: &Wire| wire.ends.iter().any(|end| end.peer == i && !end.is_gone);
+        let links = self.wires.iter().filter(|(_, wire)| has(wire));
+        links.map(|(link, _)| *link).collect()
+    }
+
     fn write(&mut self, i: usize) {
         let rng = &mut self.rng;
-        let device = &self.peers[i].device;
+        let state = self.peers[i].engine.state();
         let [at, to] = [(); 2].map(|()| *PATHS.choose(rng).unwrap());
-        let text = rng.random_range(0..5).to_string();
-        let history = device.state.history(&path(at));
+        // Some of the files are the same.
+        let text = match rng.random() {
+            true => rng.random_range(0..5),
+            false => self.next_text,
+        };
+        self.next_text += 1;
+        let text = text.to_string();
+        let history = state.history(&path(at));
         let older = history
             .choose(rng)
             .map(|entry| (entry.id, entry.op.kind.content()));
         let kind = match (rng.random_range(0..10), older) {
             (0, _) => delete(at),
             (1, _) if at != to => rename(at, to, &text),
-            (2, Some((of, Some(content)))) => OpKind::Restore {
-                path: path(at),
-                of,
-                content: *content,
-            },
+            (2, Some((of, Some(content)))) if self.peers[i].blobs.contains(content) => {
+                OpKind::Restore {
+                    path: path(at),
+                    of,
+                    content: *content,
+                }
+            }
             _ => put(at, &text),
         };
         // Mostly, the writer saw everything. Else, it saw some of it, or an old version.
-        let heads = kind
-            .results()
-            .flat_map(|(path, _)| device.state.heads(path));
-        let mut base: Vec<_> = heads.map(|head| head.id).collect();
+        let mut base = heads(state, &kind);
         if rng.random_ratio(1, 4) {
             base.retain(|_| rng.random());
             base.extend(
@@ -174,138 +462,118 @@ impl World {
             );
         }
         base.truncate(Op::MAX_PARENTS);
-        self.sign(i, kind, &base);
+        self.sign(i, kind, base);
     }
 
     /// Merges the first two heads of a path, as any device would do it.
     fn merge(&mut self, i: usize) {
-        let state = &self.peers[i].device.state;
+        let state = self.peers[i].state();
         let paths = PATHS.map(|at| (at, state.heads(&path(at))));
         let mut forks = paths.iter().filter(|(_, heads)| heads.len() > 1);
         if let Some((at, heads)) = forks.next() {
             let text = format!("{:?} + {:?}", heads[0].content, heads[1].content);
-            let base = [heads[0].id, heads[1].id];
-            self.sign(i, merge(at, &text), &base);
+            let base = vec![heads[0].id, heads[1].id];
+            self.sign(i, merge(at, &text), base);
         }
     }
 
-    fn sign(&mut self, i: usize, kind: OpKind, base: &[VersionId]) {
-        let device = &self.peers[i].device;
-        let op = match device.draft(kind, base) {
-            Ok(op) => device.key.sign(&op),
-            Err(DraftError::Forked | DraftError::NotAWriter) => return self.new_key(i),
-            // Its missing ops may still come. After a restart, it no longer knows of them.
-            Err(DraftError::Behind) => return self.saw("behind"),
+    fn sign(&mut self, i: usize, kind: OpKind, base: Vec<VersionId>) {
+        let Peer {
+            n,
+            engine,
+            blobs,
+            wall,
+            ..
+        } = &mut self.peers[i];
+        blobs.extend(kind.content());
+        let effects = match engine.write(*wall, local_write(*n, kind, base)) {
+            Ok((id, effects)) => {
+                assert!(engine.store().has(id));
+                self.written.push(engine.state().signed(&id).unwrap());
+                effects
+            }
+            Err(WriteError::Draft(DraftError::Forked | DraftError::NotAWriter)) => {
+                return self.new_key(i);
+            }
+            // Its own ops are on their way to it.
+            Err(WriteError::Draft(DraftError::Behind)) => return self.saw("behind"),
             Err(error) => panic!("{error}"),
         };
-        self.written.push(op.id());
-        self.take(i, op);
-        assert!(self.peers[i].disk.has(self.written[self.written.len() - 1]));
-    }
-
-    fn take(&mut self, i: usize, op: SignedOp) {
-        match self.peers[i].device.state.admit(op) {
-            Admit::Applied(changes) => self.applied(i, changes),
-            Admit::Held(_) => self.saw("held"),
-            Admit::Duplicate => {}
-            refused => panic!("{refused:?}"),
-        }
-    }
-
-    /// Stores what is new and passes it on. That includes ops that had been waiting: this device
-    /// may be the only one that has them, if their writer went back to a backup.
-    fn applied(&mut self, i: usize, changes: Changes) {
-        self.peers[i].disk.ops.extend_from_slice(&changes.ops);
-        for op in changes.ops {
-            self.trace.update(op.id().as_ref());
-            for j in (0..PEERS).filter(|j| *j != i) {
-                if !self.peers[j].disk.has(op.id()) {
-                    self.send(i, j, op.clone());
-                }
-            }
-        }
-    }
-
-    fn send(&mut self, i: usize, j: usize, op: SignedOp) {
-        if self.peers[i].side == self.peers[j].side {
-            self.wire.push((j, op));
-        }
-    }
-
-    /// Delivers any op that is on its way, and not the oldest first. Some get lost, some come twice.
-    fn deliver(&mut self) {
-        if self.wire.is_empty() {
-            return;
-        }
-        let at = self.rng.random_range(0..self.wire.len());
-        let (to, op) = match self.rng.random_range(0..10) {
-            0 => self.wire[at].clone(),
-            1 => return drop(self.wire.swap_remove(at)),
-            _ => self.wire.swap_remove(at),
-        };
-        self.take(to, op);
-    }
-
-    /// Sends what the other one does not have.
-    fn send_all(&mut self, i: usize, j: usize) {
-        for op in self.peers[i].disk.ops.clone() {
-            if !self.peers[j].disk.has(op.id()) {
-                self.send(i, j, op);
-            }
-        }
+        self.act(i, effects);
     }
 
     fn tell_members(&mut self, i: usize) {
-        let Peer { device, disk, .. } = &mut self.peers[i];
-        disk.members = self.members.clone();
-        let changes = device.state.add_members(self.members.clone());
-        self.applied(i, changes);
+        self.tell(i, Event::Members(self.members.clone()));
     }
 
+    /// The process ends and starts again, with what is on its disk.
     fn restart(&mut self, i: usize) {
-        let Peer { device, disk, .. } = &mut self.peers[i];
-        let after = disk.load();
-        assert_eq!(after.digest(), device.state.digest(), "after a restart");
+        let peer = &self.peers[i];
+        let after = peer.disk().load();
+        assert_eq!(
+            after.digest(),
+            peer.state().digest(),
+            "after a restart of {i}"
+        );
         assert_eq!(after.held(), 0);
-        device.state = after;
+        // A file can be gone as well.
+        if self.rng.random_ratio(1, 4) {
+            let blobs: Vec<_> = peer.blobs.iter().copied().collect();
+            if let Some(content) = blobs.choose(&mut self.rng) {
+                self.lose(i, [*content]);
+            }
+        }
+        self.start(i, self.peers[i].disk().clone());
+    }
+
+    fn start(&mut self, i: usize, disk: Disk) {
+        for link in self.links(i) {
+            let end = self.end(i, link);
+            self.leave(link, end);
+        }
+        self.fetches.retain(|fetch| fetch.peer != i);
+        let peer = &mut self.peers[i];
+        peer.engine = Engine::new(disk.load(), disk, key(peer.n));
+    }
+
+    fn lose(&mut self, i: usize, contents: impl IntoIterator<Item = Content>) {
+        for content in contents {
+            self.peers[i].blobs.remove(&content);
+            self.lost.insert(content);
+        }
+        self.saw("lost file");
     }
 
     fn restore_backup(&mut self, i: usize) {
-        let Peer {
-            device,
-            disk,
-            backup,
-            ..
-        } = &mut self.peers[i];
-        let lost = disk
-            .ops
-            .iter()
-            .map(SignedOp::id)
-            .filter(|id| !backup.has(*id));
-        self.rolled_back.extend(lost);
-        *disk = backup.clone();
-        device.state = disk.load();
+        let peer = &self.peers[i];
+        let (backup, blobs) = peer.backup.clone();
+        let ops = peer.disk().ops.iter().map(SignedOp::id);
+        self.rolled_back.extend(ops.filter(|id| !backup.has(*id)));
+        let newer: Vec<_> = peer.blobs.difference(&blobs).copied().collect();
+        self.lose(i, newer);
+        self.start(i, backup);
         self.saw("restored");
     }
 
     /// The owner removes a device or makes it a reader, as of some op that the owner knows.
     fn stop(&mut self, i: usize) {
-        let id = self.peers[i].device.key.id();
+        let Peer { n, .. } = self.peers[i];
+        let id = key(n).id();
         if i == 0 || !self.members.is_writer(id) {
             return;
         }
-        let owner = &self.peers[0].disk.ops;
+        let owner = &self.peers[0].disk().ops;
         let known = owner.iter().filter(|op| op.header().unwrap().writer == id);
         let last = known
             .collect::<Vec<_>>()
             .choose(&mut self.rng)
             .map(|op| tip(op));
+        self.stopped.insert(id, last.map(|last| last.op));
         if self.rng.random() {
             self.members.remove(id, last);
             self.saw("removed");
         } else {
-            let reader = member(self.peers[i].device.n, Role::Reader(last));
-            self.members.bind(id, reader);
+            self.members.bind(id, member(n, Role::Reader(last)));
             self.saw("made a reader");
         }
     }
@@ -313,49 +581,130 @@ impl World {
     /// A device that cannot go on gets a new key, as if it were new.
     fn new_key(&mut self, i: usize) {
         self.saw("new key");
-        let device = &mut self.peers[i].device;
-        (device.n, device.key) = (self.next_key, key(self.next_key));
-        self.members
-            .bind(device.key.id(), member(device.n, Role::Writer));
+        let n = self.next_key;
         self.next_key += 1;
+        self.members.bind(key(n).id(), member(n, Role::Writer));
+        self.peers[i].n = n;
+        self.start(i, self.peers[i].disk().clone());
         self.tell_members(i);
     }
 
-    /// All trouble ends. Everyone sends all they have, once, and it arrives in any order.
+    /// All trouble ends. The peers are connected somehow, though not all to each other, and must
+    /// agree in the end.
     fn heal(&mut self) {
+        self.is_calm = true;
+        for link in self.wires.keys().copied().collect::<Vec<_>>() {
+            self.cut(link);
+        }
         for i in 0..PEERS {
             self.peers[i].side = false;
             self.tell_members(i);
-        }
-        for i in 0..PEERS {
-            for j in (0..PEERS).filter(|j| *j != i) {
-                self.send_all(i, j);
+            // Some of those that were removed join again.
+            if !self.members.is_member(self.peers[i].id()) && self.rng.random() {
+                self.new_key(i);
             }
         }
-        while !self.wire.is_empty() {
-            let at = self.rng.random_range(0..self.wire.len());
-            let (to, op) = self.wire.swap_remove(at);
-            self.take(to, op);
+        for i in 0..PEERS {
+            self.tell_members(i);
         }
+        let members = self.members();
+        for (at, i) in members.iter().enumerate().skip(1) {
+            let j = members[self.rng.random_range(0..at)];
+            self.connect(*i, j);
+        }
+        for i in (0..PEERS).filter(|i| !members.contains(i)) {
+            self.connect(i, members[0]);
+        }
+
+        for _ in 0..MAX_SETTLE {
+            if !self.is_quiet() {
+                self.go_on();
+                continue;
+            }
+            // What nobody has cannot come.
+            let has_all = |i: &usize| {
+                let peer = &self.peers[*i];
+                let mut missing = peer.latest().filter(|content| !peer.engine.has(content));
+                let has = |content: &Content| {
+                    members
+                        .iter()
+                        .any(|j| self.peers[*j].blobs.contains(content))
+                };
+                !missing.any(|content| has(&content))
+            };
+            if members.iter().all(has_all) {
+                return;
+            }
+            let next = members
+                .iter()
+                .filter_map(|i| self.peers[*i].engine.wake_at());
+            self.now = self.now.max(next.min().expect("someone will ask again"));
+            self.go_on();
+        }
+        panic!("it does not settle");
+    }
+
+    /// The peers that are members now.
+    fn members(&self) -> Vec<usize> {
+        let is_member = |i: &usize| self.members.is_member(self.peers[*i].id());
+        (0..PEERS).filter(is_member).collect()
     }
 
     fn check(&mut self) {
         let mut seen = Vec::new();
-        let state = &self.peers[0].device.state;
-        for Peer { device, disk, .. } in &self.peers {
-            assert_eq!(device.state.digest(), state.digest(), "device {}", device.n);
-            assert_eq!(device.state.tree(), state.tree());
-            assert_eq!(
-                disk.load().digest(),
-                state.digest(),
-                "disk of device {}",
-                device.n
-            );
+        // What a device wrote when it no longer could counts for nobody, so it may be anywhere.
+        let written = self.written.iter().map(|op| (op.id(), op.read().unwrap()));
+        let written: BTreeMap<_, _> = written.collect();
+        let mut in_time = BTreeSet::new();
+        for last in self.stopped.values() {
+            let mut next = *last;
+            while let Some(id) = next {
+                in_time.insert(id);
+                next = written[&id].prev;
+            }
         }
-        // Only a restored backup can lose an op, and only if nobody else had it.
-        for id in &self.written {
+        let counts =
+            |id: &OpId| !self.stopped.contains_key(&written[id].writer) || in_time.contains(id);
+        let ops = |peer: &Peer| {
+            let ops = peer.disk().ops.iter().map(SignedOp::id);
+            ops.filter(counts).collect::<BTreeSet<_>>()
+        };
+
+        let members = self.members();
+        let first = &self.peers[members[0]];
+        let state = first.state();
+        for i in &members {
+            let peer = &self.peers[*i];
+            assert_eq!(ops(peer), ops(first), "device {}", peer.n);
+            for path in PATHS.map(path) {
+                let ids = |state: &FolderState| -> Vec<_> {
+                    state.heads(&path).iter().map(|head| head.id).collect()
+                };
+                assert_eq!(ids(peer.state()), ids(state));
+            }
+            assert_eq!(peer.state().tree(), state.tree());
+            let stored = peer.disk().load();
+            assert_eq!(stored.digest(), peer.state().digest());
+            for content in peer.latest() {
+                let has_it = peer.blobs.contains(&content);
+                assert_eq!(has_it, peer.engine.has(&content));
+                // Others may have had its op in time, but not yet the file.
+                let is_cut_off =
+                    |i: &usize| !members.contains(i) && self.peers[*i].blobs.contains(&content);
+                assert!(
+                    has_it || self.lost.contains(&content) || (0..PEERS).any(|i| is_cut_off(&i)),
+                    "{content:?} is lost"
+                );
+            }
+        }
+        // Only a restored backup can lose an op, and only if nobody else had it. Or it is on a
+        // device that was removed before it could pass it on.
+        for id in written.keys().filter(|id| counts(id)) {
+            let has_it = |i: usize| self.peers[i].disk().has(*id);
+            let is_cut_off = || (0..PEERS).any(|i| !members.contains(&i) && has_it(i));
+            let is_here = state.op(id).is_some();
             assert!(
-                state.op(id).is_some() || self.rolled_back.contains(id),
+                is_here || self.rolled_back.contains(id) || is_cut_off(),
                 "{id} is lost"
             );
         }
@@ -425,9 +774,8 @@ fn run(seed: u64) -> (Hash, Seen) {
     }
     world.heal();
     world.check();
-    world
-        .trace
-        .update(world.peers[0].device.state.digest().as_ref());
+    world.trace.update(world.peers[0].state().digest().as_ref());
+    world.trace.update(&world.rng.next_u64().to_le_bytes());
     (Hash(world.trace.finalize().into()), world.seen)
 }
 
@@ -458,6 +806,10 @@ fn devices_agree_and_no_write_is_lost() {
         "conflict",
         "void",
         "same merge",
+        "two links",
+        "crash",
+        "lost file",
+        "not there yet",
     ] {
         let count = total.get(trouble).copied().unwrap_or_default();
         assert!(u64::from(count) > seeds / 20, "too kind: {total:?}");

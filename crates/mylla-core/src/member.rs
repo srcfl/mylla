@@ -98,6 +98,12 @@ impl MemberSet {
         self.bound.contains_key(&device) && !self.removed.contains_key(&device)
     }
 
+    /// The devices that are members now.
+    pub fn devices(&self) -> impl Iterator<Item = DeviceId> {
+        let bound = self.bound.keys().copied();
+        bound.filter(|device| !self.removed.contains_key(device))
+    }
+
     /// Whether the device may write now.
     pub fn is_writer(&self, device: DeviceId) -> bool {
         let role = self.get(device).map(|member| member.role);
@@ -212,11 +218,13 @@ mod tests {
                 set.bind(device, role.clone());
             }
             assert!(set.is_member(device) && !set.is_writer(device));
+            assert_eq!(set.devices().count(), 2);
             assert_eq!(set.last_op(device), Some(Some(tip(4))));
             // Removed later, as of an op that no longer counts.
             set.remove(device, Some(tip(6)));
             assert_eq!(set.last_op(device), Some(Some(tip(4))));
             assert!(!set.is_member(device));
+            assert_eq!(set.devices().collect::<Vec<_>>(), [DeviceId([1; 32])]);
         }
     }
 
