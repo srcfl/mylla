@@ -29,7 +29,7 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | Q7 | Who may invite a new device? | Any writer, with fresh human presence | The alternative is only the owner |
 | Q8 | Where do two devices meet to pair when they share neither a LAN nor Myllra? | They don't. The CLI offers a ticket instead | The seed could host a small mailbox, which depends on Q1 |
 | Q9 | Does a Myllra sign-in count as human presence? | Only a browser sign-in that was just completed through `mylla login`, for 10 minutes. A stored agent key never counts | Otherwise, an agent could approve new agents |
-| Q10 | Retention of old content | 90 days, the spec's default. Ops are kept forever | Config: `retention_days`, 0 means forever |
+| Q10 | How long do we keep old content? | Everything is kept for now. Nothing deletes content yet, and no phase in the plan builds it (PLAN section 9). Ops are kept forever in any case | The store only grows. Once deletion is built, the default is the spec's 90 days, with `retention_days` in the config and 0 for forever |
 | Q11 | How large may a file be? | 64 GiB | Not config: `MAX_FILE` in `crates/mylla-core/src/chunk.rs`. All members need the same value. A larger limit lets a peer make us hold a larger chunk list in memory |
 
 ## Deviations from the spec
@@ -39,6 +39,10 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | Spec | What we do | Why |
 |---|---|---|
 | §4.6, §8: native passkeys and passkey-signed bindings in v1 | In v0 | Fredrik's decision |
+| §4.1: a file version is `{path, size, mode, chunk_list_hash, file_root}` | No `path`, and only the executable bit of `mode` | The op already has the path. Other permissions mean little on another machine |
+| §4.1: files under 16 KiB are one chunk | An empty file has no chunks | There is nothing to store or fetch |
+| §4.1: no limit on file size | At most 64 GiB (Q11) | It bounds the chunk list, which is held in memory, to 128 MiB |
+| §4.8: old versions lose their content after 90 days, and chunks are garbage collected | Nothing is deleted yet (Q10) | iroh-blobs cannot delete on demand, only on a timer. Not in the phase list |
 | §4.4: appends to notes "merge cleanly" | We add a rule that keeps both insertions in note-like files | A standard three-way merge reports a conflict when two sides append at the same place. We tested it |
 | §4.2: version vectors of max `seq` | Log tips with a hash | A number alone cannot show that a log has forked, for example after a restored backup |
 | §4.1: `lamport` is not defined in detail | `1 + max(prev op, parents)`, checked by all peers | Otherwise, one device could win every conflict |

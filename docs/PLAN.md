@@ -91,13 +91,14 @@ Edition 2024, `rust-version = "1.91"` (required by iroh).
 | bytes, async-trait, data-encoding | 1.12.2, 0.1.92, 2.11.1 | | |
 | rand | 0.10.5 | keys, codes | |
 | *dev:* rand_chacha, proptest, tempfile | 0.10.0, 1.12.0, 3.27.0 | seeded simulation, property tests | |
+| *dev:* redb | 4.6.0 | store tests edit the database of iroh-blobs to act out a power cut | the version that iroh-blobs uses |
 | *dev:* webauthn-authenticator-rs | 0.6.3 | software passkey in tests | feature `softpasskey` |
 
 Not used: `iroh-gossip` (a folder has 2 to 10 peers, so direct push is enough), `iroh-docs`, `iroh-tickets`, `diffy`, `git2`/`gix` (Git export writes a `git fast-import` stream).
 
 ## 4. Layout
 
-A workspace with two crates. The split is there so that the compiler enforces D1: `mylla-core` has no async runtime, network or disk to call.
+A workspace with two crates. The split is there so that the build enforces D1: `mylla-core` depends on no async runtime, network or database crate, and Clippy bans the parts of `std` that would break D1.
 
 ~~~
 Cargo.toml                 workspace, lints, pins
@@ -129,7 +130,7 @@ crates/mylla/              library + the `mylla` binary
   tests/                   two-daemon, crash, API, CLI and pairing tests
 ~~~
 
-In `mylla-core`, Clippy's `disallowed-types` bans `HashMap` and `HashSet` (random order) and `disallowed-methods` bans `SystemTime::now` and `Instant::now`.
+The bans are in `crates/mylla-core/clippy.toml`: `HashMap` and `HashSet` (random order), clocks, files, sockets, processes and threads. They go by name, so a new way to do I/O in `std` has to be added there.
 
 State directory: `~/.local/share/mylla/`, mode 0700.
 
@@ -286,7 +287,7 @@ pub trait ContentStore: Send + Sync + 'static {
     async fn size(&self) -> Result<u64>;
     // The same for all backends:
     async fn import(&self, source: Source, exec: bool) -> Result<Content>;  // chunk, hash, store, flush
-    async fn missing(&self, c: &Content) -> Result<Vec<Hash>>;              // only the list, if that is missing
+    async fn missing(&self, c: &Content) -> Result<Vec<Hash>>;              // only the list, if that is missing or damaged
     async fn export(&self, c: &Content, to: &mut dyn AsyncWrite) -> Result<()>;  // verifies chunks and root
     async fn read(&self, c: &Content, max: u64) -> Result<Bytes>;
     // To come, in Sync:
@@ -302,9 +303,11 @@ pub struct FetchStats { pub chunks: u64, pub bytes: u64, pub providers: u32 }
 - An empty file has no chunks. Any other file under 16 KiB is one chunk.
 - A file is at most 64 GiB (`MAX_FILE`, a protocol constant). That bounds the chunk list, which is held in memory, to 128 MiB (D13). `ChunkList::max_len` gives the limit for one file. Ask it before fetching a list.
 - `import` returns when the content survives a crash of the process. iroh-blobs alone can lose blobs that it has acknowledged up to 500 ms earlier.
-- Storing a chunk again repairs a copy that was damaged on disk.
+- Reading a chunk that was damaged on disk fails with `BadBlob`, which names it. `missing` does not list it, since finding it means reading the whole file. A damaged chunk list is listed. Storing the blob again with `put` repairs it, and returns when it can be read again (at most 1 s, then an error).
 
-iroh-blobs' default crash mode can lose recent blobs at power loss. We accept that: the op is durable, so at start a missing blob is imported again from the file on disk or fetched from a peer.
+**For Sync: repair damaged chunks.** When `read` or `export` fails with `BadBlob(id)`, fetch that chunk from a peer into memory and `put` it. A normal iroh-blobs download does not help: it skips a blob that the store counts as complete, and ignores data written to one.
+
+**Power loss.** In its default crash mode, iroh-blobs does not sync files to disk, so a power cut or kernel crash can lose the most recent chunks. If the machine goes down while the store is open, iroh-blobs marks every blob over 16 KiB as incomplete at the next start, until it has checked the blob's file. `IrohStore` triggers that check the first time it is asked for such a blob. Intact blobs are then complete again, and only what was really lost is missing. Measured once: checking a 400 MB file took 2 s. We accept the loss: the op is durable, so a missing blob is imported again from the file on disk or fetched from a peer. A power cut within seconds after a clean `close` is not noticed, and can leave damaged chunks as above.
 
 ### 5.6 Protocol (`mylla/0` and `mylla-blobs/0`)
 
@@ -348,6 +351,7 @@ The owner in `Genesis` is the root. The records are a set that only grows, so th
 
 ### 5.8 Files (`mylla::fs`)
 
+- **Size first:** check a file's size against `MAX_FILE` before `import`, and skip it with a reason in `status`. `import` itself stops only at the limit, and the 64 GiB it has stored by then stay, since nothing is deleted yet. The same goes for `write` in the agent API.
 - **Watcher:** a burst of events settles for 100 ms, with a cap of 400 ms so that T1 holds. A cheap rescan (size, mtime, inode) runs at start, when the watcher reports overflow, and every 10 minutes.
 - **No echo:** the disk table records which version each file holds. A change counts only if size, mtime or inode differ *and* the hash differs.
 - **Write:** temp file `.mylla~<random>` in the target's own directory, `fsync`, swap with `RENAME_EXCHANGE` (Linux) or `RENAME_SWAP` (macOS), `fsync` the directory, inspect what came out (D3). If the file system cannot swap, check and then rename, and say so in `status`.
@@ -446,8 +450,8 @@ The simulation starts in Core and grows with each phase, as the spec asks ("from
 |---|---|---|---|
 | 1. Scaffold | Workspace, lints, CI, `id`, `path`, `chunk`, `ContentStore` with iroh and memory versions | Roundtrip, T2 chunk count, corrupt chunk refused, same content stored once | D10, D11, D12, D19 |
 | 2. Core | `op`, `member`, `state`, `project`, `OpStore` in SQLite, device key; first simulation of op delivery | Any order gives the same digest; bad signature, chain, gap or lamport refused; fork and rollback handled; restart from index | D1, D4, D5, D7, D8, D9, D14 |
-| 3. Sync | `proto`, `engine`, `sync`; static members; simulation gets a network | Three peers sync; late joiner catches up; partition heals; non-member gets nothing, blobs included; T1 without the watcher | D8, D10, D13, D14, D15 |
-| 4. Files | `fs`, `merge`, conflict copies; simulation gets a disk | Both edit offline and reconnect; two agents append to one note with no conflict; save during apply is kept; `../`, symlink and `.git` attacks refused; T1 in full | D2, D3, D4, D6, D7, D12 |
+| 3. Sync | `proto`, `engine`, `sync`; static members; simulation gets a network | Three peers sync; late joiner catches up; partition heals; non-member gets nothing, blobs included; a chunk damaged on disk is fetched again; T1 without the watcher | D8, D10, D13, D14, D15 |
+| 4. Files | `fs`, `merge`, conflict copies; simulation gets a disk | Both edit offline and reconnect; two agents append to one note with no conflict; save during apply is kept; `../`, symlink and `.git` attacks refused; a file over `MAX_FILE` is skipped before anything is stored; T1 in full | D2, D3, D4, D6, D7, D12 |
 | 5. Surface | Daemon, CLI, API, MCP, tickets, Myllra binding and summaries, Git export if time allows | Two-daemon demo from the README; stale `base` merges; secrets refused; file names cannot ping or forge output | D2, D13, D16, D18 |
 | 6. Passkeys | Relying party, certificates, presence, `mylla pair` | The attack cases in section 7; T8 | D9, D16, D17 |
 | 7. Sim | All faults together, the real-disk suite, the crash test, `docs/SIM.md` | T3, T4; each bug has a seed | D20 |
@@ -459,7 +463,8 @@ If time runs short, cut in this order: Git export, leases, `purge`, LAN discover
 
 - **iroh-blobs is not called production quality by its authors.** Contained by D19, our own hash check at export, and refetch.
 - **Many small blob files.** Each chunk over 16 KiB is its own file. Measured once on the Linux build machine, in a debug build with optimized dependencies: 1 GiB of random data became 13,462 files. The import took 9 s, importing it again 7 s, and exporting it 9 s. Importing a 4 KiB file took 3 ms, so 10,000 small files take about 30 s. If that is too slow, flush once for many files. A custom backend is possible later (`Store::from_client`).
-- **Retention has no phase yet.** iroh-blobs 0.105 cannot delete a blob or collect garbage on demand. It only does so on a timer, with a callback that names what to keep. `retain` has to hand its live set to that callback. Until it exists, garbage collection is off and nothing is deleted.
+- **Retention has no phase yet.** iroh-blobs 0.105 cannot delete a blob or collect garbage on demand. It only does so on a timer, with a callback that names what to keep. `retain` has to hand its live set to that callback. Until it exists, garbage collection is off, nothing is deleted, and the store only grows (Q10).
+- **Damage on disk shows only when a file is read.** Nothing checks old chunks in the background, so a damaged old version can go unnoticed until someone restores it. Sync repairs a damaged chunk if a peer still has it (5.5).
 - **Plain editors.** An editor that loaded an old version and saves over a newer one looks like a normal edit. The overwritten version stays in history. Only the API can do better (D2).
 - **Members are trusted.** A member can write a script into the folder that someone else runs. Mylla shows who did it, but does not prevent it.
 - **8 GB build machine.** Two build jobs, and heavy tests one at a time.
