@@ -1,7 +1,7 @@
 //! Who this device is.
 
 use std::{
-    fs::{DirBuilder, File},
+    fs::{self, DirBuilder, File, Permissions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -26,10 +26,22 @@ pub enum KeyError {
     Io(PathBuf, #[source] io::Error),
 }
 
+/// Makes the state directory if there is none. Only this user may open it: next to the key, it has
+/// the indexes of the folders, with the names of files and who changed them and why.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 /// Reads the key of this device from the state directory. The first time, makes one.
 ///
-/// It is in a file that only this user can open. The system keychain is for later.
+/// It is in a file that only this user can open. The system keychain is for later. If other users
+/// can open the directory, they lose that access.
 pub fn device_key(state_dir: &Path) -> Result<DeviceKey, KeyError> {
+    private_dir(state_dir).map_err(|error| KeyError::Io(state_dir.to_owned(), error))?;
     let path = state_dir.join(FILE);
     let io = |error| KeyError::Io(path.clone(), error);
     if let Some(key) = read(&path)? {
@@ -41,10 +53,6 @@ pub fn device_key(state_dir: &Path) -> Result<DeviceKey, KeyError> {
         .try_fill_bytes(&mut secret)
         .map_err(|error| io(io::Error::other(error)))?;
     let create = || {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(state_dir)?;
         // Under another name until it is complete. Only this user can open it.
         let mut file = tempfile::NamedTempFile::new_in(state_dir)?;
         writeln!(file, "{START}{}", HEXLOWER.encode(&secret))?;
@@ -85,7 +93,7 @@ fn read(path: &Path) -> Result<Option<DeviceKey>, KeyError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, thread};
+    use std::thread;
 
     use super::*;
 
@@ -106,6 +114,18 @@ mod tests {
 
         let other = device_key(dir.path()).unwrap();
         assert_ne!(other.id(), key.id());
+    }
+
+    /// The directory also has the indexes, with the names of files and what people wrote about them.
+    #[test]
+    fn other_users_lose_access_to_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        // The first time, there is no key yet. The second time, there is.
+        for open in [0o755, 0o770] {
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(open)).unwrap();
+            device_key(dir.path()).unwrap();
+            assert_eq!(mode(dir.path()), 0o700);
+        }
     }
 
     #[test]
