@@ -25,7 +25,7 @@ pub(super) enum WireError {
     Connection(#[from] ConnectionError),
 }
 
-/// Opens a stream and says what it is for.
+/// Opens a stream and says what it is for. Waits for as long as the device does not let us.
 pub(super) async fn open(
     connection: &Connection,
     open: &Open,

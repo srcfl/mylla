@@ -627,7 +627,12 @@ impl FolderState {
     /// Whether any op that made this version counts.
     fn counts(&self, version: &VersionId) -> bool {
         let ops = &self.versions[version].ops;
-        ops.iter().any(|op| !self.void.contains(op))
+        ops.iter().any(|op| !self.is_void(op))
+    }
+
+    /// Whether an op does not count, since its device could no longer write.
+    pub(crate) fn is_void(&self, op: &OpId) -> bool {
+        self.void.contains(op)
     }
 
     /// Works out the heads of a path from all its versions.
@@ -688,6 +693,10 @@ impl FolderState {
             self.find_heads(path);
         }
         paths
+    }
+
+    pub(crate) fn ops(&self) -> impl Iterator<Item = OpId> {
+        self.ops.keys().copied()
     }
 
     pub fn op(&self, id: &OpId) -> Option<&Op> {

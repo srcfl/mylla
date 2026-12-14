@@ -4,6 +4,7 @@
 use std::{
     net::{Ipv4Addr, SocketAddr},
     str::FromStr,
+    time::Duration,
 };
 
 use iroh::{RelayUrl, RelayUrlParseError};
@@ -46,6 +47,16 @@ impl Config {
             relay: Relay::Off,
             lookup: Lookup::Off,
             bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
+        }
+    }
+
+    /// How long the first write after a start waits until all other members have said what they
+    /// have. If this device went back to a backup, one of them has its later ops (decision D8).
+    pub fn first_write_wait(&self) -> Duration {
+        match (&self.relay, &self.lookup) {
+            (Relay::Off, Lookup::Off) => Duration::from_secs(2),
+            // Two devices that only had each other's key took 3.3 to 5.9 s in five tries.
+            _ => Duration::from_secs(10),
         }
     }
 }

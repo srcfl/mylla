@@ -9,7 +9,7 @@ use crate::{
     chunk::Content,
     id::{DeviceId, OpId},
     member::MemberSet,
-    op::{DeviceKey, OpStore, SignedOp},
+    op::{DeviceKey, Op, OpStore, SignedOp},
     path::RelPath,
     proto::{Frontier, MAX_MSG, Msg},
     state::{Admit, Changes, DraftError, DropReason, FolderState, LocalWrite},
@@ -17,8 +17,10 @@ use crate::{
 
 /// The most ops in one message. It bounds the time that one step takes.
 pub const MAX_OPS: usize = 256;
-/// A message is full when its ops are longer than this. One more op always fits.
+/// A message is full when its ops are longer than this. One more op always fits, and so do the
+/// lengths that go before each op.
 const FULL: usize = MAX_MSG / 2;
+const _: () = assert!(FULL + Op::MAX_LEN + 64 + MAX_OPS * 8 < MAX_MSG);
 /// How many messages with ops can be on their way to a peer.
 pub const WINDOW: u32 = 4;
 /// The most branches of one forked log that we tell a peer about. If there are more, some of its
@@ -27,6 +29,8 @@ const MAX_TIPS: usize = 16;
 /// The wait before content is asked for again, in milliseconds. It doubles up to the longest.
 const FIRST_RETRY: u64 = 100;
 const LAST_RETRY: u64 = 30_000;
+/// The longest wait for an older version. Maybe nobody has it any more.
+const LAST_RETRY_OLD: u64 = 60 * 60 * 1000;
 
 /// A stream to a peer about this folder. The caller numbers them, and never uses a number twice.
 ///
@@ -63,9 +67,15 @@ pub enum Effect {
     /// End the stream. There is no [`Event::Down`] for it.
     Close(Link),
     /// Get what is missing of this content, if anything is, and say how it went with
-    /// [`Event::Fetched`]. The peers come in the order in which to ask them.
+    /// [`Event::Fetched`].
     Fetch {
         content: Content,
+        /// The device that wrote it. If nobody can send us the files of one device, those of the
+        /// others must not wait for that.
+        by: DeviceId,
+        /// No file has this content any more. It is for the history, and comes after all else.
+        is_old: bool,
+        /// The peers, in the order in which to ask them.
         from: Vec<DeviceId>,
     },
 }
@@ -84,7 +94,8 @@ pub struct Engine<S> {
     store: S,
     key: DeviceKey,
     peers: BTreeMap<Link, Peer>,
-    heard: bool,
+    /// The devices that have told us what they have, since the start.
+    heard: BTreeSet<DeviceId>,
     contents: BTreeMap<Content, Arrival>,
     /// When to ask for content again.
     retries: BTreeSet<(u64, Content)>,
@@ -109,13 +120,19 @@ struct Peer {
 /// Whether the blobs of some content are here.
 enum Arrival {
     Here,
-    Wanted {
-        /// The files that this content is for, as far as we know. Some may have moved on.
-        paths: BTreeSet<RelPath>,
-        is_running: bool,
-        /// The wait after the last try.
-        wait: u64,
-    },
+    Wanted(Wanted),
+}
+
+#[derive(Default)]
+struct Wanted {
+    /// The files that have this content now, as far as we know. Some may have moved on. If there are
+    /// none, it is only for the history.
+    paths: BTreeSet<RelPath>,
+    /// The ops that brought it.
+    ops: BTreeSet<OpId>,
+    is_running: bool,
+    /// The wait after the last try.
+    wait: u64,
 }
 
 impl<S: OpStore> Engine<S> {
@@ -126,13 +143,14 @@ impl<S: OpStore> Engine<S> {
             store,
             key,
             peers: BTreeMap::new(),
-            heard: false,
+            heard: BTreeSet::new(),
             contents: BTreeMap::new(),
             retries: BTreeSet::new(),
             effects: Vec::new(),
         };
-        // A crash may have cost us some blobs, so look at all files. This is for the first tick.
-        for content in engine.want(engine.state.paths.keys().cloned().collect()) {
+        // A crash may have cost us some blobs, so look at all of them. This is for the first tick.
+        let paths = engine.state.paths.keys().cloned().collect();
+        for content in engine.want(paths, engine.state.ops().collect()) {
             engine.retries.insert((0, content));
         }
         engine
@@ -146,10 +164,13 @@ impl<S: OpStore> Engine<S> {
         &self.store
     }
 
-    /// Whether a peer has told us what it has since the start. If this device went back to a
-    /// backup, only a peer can know, so wait a moment for this before the first write (decision D8).
-    pub fn has_heard(&self) -> bool {
-        self.heard
+    /// Whether all other members have told us what they have since the start. If this device went
+    /// back to a backup, only they can know, and maybe only one of them does. So wait a moment for
+    /// this before the first write (decision D8).
+    pub fn has_heard_from_all(&self) -> bool {
+        let me = self.key.id();
+        let mut members = self.state.members().devices();
+        members.all(|device| device == me || self.heard.contains(&device))
     }
 
     /// How many streams to peers there are.
@@ -157,15 +178,25 @@ impl<S: OpStore> Engine<S> {
         self.peers.len()
     }
 
-    /// Whether all of some content is here. Only known for what is or was the latest of a file.
+    /// Whether all of some content is here. Only known for what an op has brought.
     pub fn has(&self, content: &Content) -> bool {
         matches!(self.contents.get(&blobs(content)), Some(Arrival::Here))
     }
 
     /// How many contents should be in the folder and are not here yet.
     pub fn wanted(&self) -> usize {
-        let wanted = |arrival: &&Arrival| matches!(arrival, Arrival::Wanted { .. });
-        self.contents.values().filter(wanted).count()
+        self.count(|wanted| !wanted.paths.is_empty())
+    }
+
+    /// How many contents of older versions are not here yet.
+    pub fn wanted_for_history(&self) -> usize {
+        self.count(|wanted| wanted.paths.is_empty())
+    }
+
+    fn count(&self, filter: impl Fn(&Wanted) -> bool) -> usize {
+        let is_counted =
+            |arrival: &&Arrival| matches!(arrival, Arrival::Wanted(wanted) if filter(wanted));
+        self.contents.values().filter(is_counted).count()
     }
 
     /// When the engine wants an [`Event::Tick`], on the clock of [`step`](Self::step).
@@ -265,7 +296,7 @@ impl<S: OpStore> Engine<S> {
         let Some(peer) = self.peers.get_mut(&link) else {
             return;
         };
-        self.heard = true;
+        self.heard.insert(peer.device);
         peer.ready = true;
         peer.todo.clear();
         // Of the writers that it does not name, it has nothing.
@@ -276,8 +307,8 @@ impl<S: OpStore> Engine<S> {
         // It may have what nobody else did, or get it soon.
         let mut wanted = Vec::new();
         for (content, arrival) in &mut self.contents {
-            if let Arrival::Wanted { wait, .. } = arrival {
-                *wait = 0;
+            if let Arrival::Wanted(arrival) = arrival {
+                arrival.wait = 0;
                 wanted.push(*content);
             }
         }
@@ -327,7 +358,12 @@ impl<S: OpStore> Engine<S> {
         for link in self.peers.iter().filter_map(gone).collect::<Vec<_>>() {
             self.close(link);
         }
-        self.applied(changes, None)
+        self.applied(changes, None)?;
+        // Older ops that did not count before may count now.
+        for content in self.want(BTreeSet::new(), self.state.ops().collect()) {
+            self.fetch(content);
+        }
+        Ok(())
     }
 
     fn close(&mut self, link: Link) {
@@ -360,7 +396,8 @@ impl<S: OpStore> Engine<S> {
         for peer in self.peers.values_mut().filter(|peer| peer.ready) {
             peer.compare(&self.state);
         }
-        for content in self.want(changes.paths) {
+        let ops = changes.ops.iter().map(SignedOp::id).collect();
+        for content in self.want(changes.paths, ops) {
             self.fetch(content);
         }
         Ok(())
@@ -379,25 +416,40 @@ impl<S: OpStore> Engine<S> {
         }
     }
 
-    /// Notes what should be on disk at these paths. Returns the contents that are new to us.
-    fn want(&mut self, paths: BTreeSet<RelPath>) -> Vec<Content> {
+    /// Notes what should be on disk at these paths, and what these ops brought, for the history.
+    /// Returns what to ask for.
+    fn want(&mut self, paths: BTreeSet<RelPath>, ops: Vec<OpId>) -> Vec<Content> {
         let mut new = Vec::new();
         for path in paths {
             for head in self.state.heads(&path) {
                 let Some(content) = head.content.as_ref().map(blobs) else {
                     continue;
                 };
-                let arrival = self.contents.entry(content).or_insert_with(|| {
+                let arrival = self.contents.entry(content);
+                let Arrival::Wanted(wanted) = arrival.or_insert(Arrival::Wanted(Wanted::default()))
+                else {
+                    continue;
+                };
+                // If it was only for the history until now, then its turn may be far away.
+                if wanted.paths.is_empty() {
+                    (wanted.is_running, wanted.wait) = (false, 0);
                     new.push(content);
-                    Arrival::Wanted {
-                        paths: BTreeSet::new(),
-                        is_running: false,
-                        wait: 0,
-                    }
-                });
-                if let Arrival::Wanted { paths, .. } = arrival {
-                    paths.insert(path.clone());
                 }
+                wanted.paths.insert(path.clone());
+                wanted.ops.insert(self.state.maker(head).0);
+            }
+        }
+        for id in ops {
+            let op = self.state.op(&id).expect("it was applied");
+            let Some(content) = op.kind.content().map(blobs) else {
+                continue;
+            };
+            let arrival = self.contents.entry(content).or_insert_with(|| {
+                new.push(content);
+                Arrival::Wanted(Wanted::default())
+            });
+            if let Arrival::Wanted(wanted) = arrival {
+                wanted.ops.insert(id);
             }
         }
         new
@@ -405,57 +457,63 @@ impl<S: OpStore> Engine<S> {
 
     /// Asks for content, unless it is here, on its way or no longer needed.
     fn fetch(&mut self, content: Content) {
-        let Some(Arrival::Wanted {
-            paths,
-            is_running: is_running @ false,
-            ..
-        }) = self.contents.get_mut(&content)
-        else {
+        let state = &self.state;
+        let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) else {
             return;
         };
-        let mut writers: BTreeSet<DeviceId> = BTreeSet::new();
-        paths.retain(|path| {
-            let heads = self.state.heads(path).into_iter();
-            let heads = heads.filter(|head| head.content.as_ref().map(blobs) == Some(content));
-            let by: Vec<DeviceId> = heads.map(|head| self.state.maker(head).1.writer).collect();
-            writers.extend(&by);
-            !by.is_empty()
-        });
-        if paths.is_empty() {
-            self.contents.remove(&content);
+        if wanted.is_running {
             return;
         }
-        *is_running = true;
+        wanted.paths.retain(|path| {
+            let mut heads = state.heads(path).into_iter();
+            heads.any(|head| head.content.as_ref().map(blobs) == Some(content))
+        });
+        // Without this, a reader could fill our disk.
+        wanted.ops.retain(|id| !state.is_void(id));
+        let writer = |id| state.op(id).expect("it was applied").writer;
+        let writers: BTreeSet<_> = wanted.ops.iter().map(writer).collect();
+        let Some(first) = writers.first() else {
+            self.contents.remove(&content);
+            return;
+        };
+        wanted.is_running = true;
         let ready = self.peers.values().filter(|peer| peer.ready);
         let devices: BTreeSet<_> = ready.map(|peer| peer.device).collect();
         // Who wrote it has it. The others may still be fetching it themselves.
         let (mut from, others): (Vec<_>, Vec<_>) = devices
             .into_iter()
             .partition(|device| writers.contains(device));
+        let by = *from.first().unwrap_or(first);
         from.extend(others);
-        self.effects.push(Effect::Fetch { content, from });
+        self.effects.push(Effect::Fetch {
+            content,
+            by,
+            is_old: wanted.paths.is_empty(),
+            from,
+        });
     }
 
     fn fetched(&mut self, now_ms: u64, content: Content, result: Fetched) {
-        let Some(Arrival::Wanted {
-            is_running, wait, ..
-        }) = self.contents.get_mut(&content)
-        else {
+        let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) else {
             return;
         };
-        *is_running = false;
-        *wait = match result {
+        wanted.is_running = false;
+        let longest = match wanted.paths.is_empty() {
+            true => LAST_RETRY_OLD,
+            false => LAST_RETRY,
+        };
+        wanted.wait = match result {
             Fetched::All => {
                 self.contents.insert(content, Arrival::Here);
                 return;
             }
             // A peer that is fetching it as well is a little ahead of us. Keep up with it.
             Fetched::Some => FIRST_RETRY,
-            Fetched::Nothing => (*wait * 2).clamp(FIRST_RETRY, LAST_RETRY),
+            Fetched::Nothing => (wanted.wait * 2).clamp(FIRST_RETRY, longest),
         };
         // Without a peer, there is nothing to do until one comes.
         if self.peers.values().any(|peer| peer.ready) {
-            self.retries.insert((now_ms + *wait, content));
+            self.retries.insert((now_ms + wanted.wait, content));
         }
     }
 

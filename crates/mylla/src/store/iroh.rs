@@ -121,9 +121,9 @@ impl ContentStore for IrohStore {
     }
 
     async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()> {
-        let request = transfer::Request::read(to, from).await?;
+        let request = transfer::Request::read(from).await?;
         match self.has(request.id()).await? {
-            true => request.answer(&self.blobs).await,
+            true => request.answer(to, &self.blobs).await,
             // To end the stream here means that there is no such blob. iroh-blobs would call it an
             // internal error.
             false => Ok(()),

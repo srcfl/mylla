@@ -2,11 +2,13 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use iroh::endpoint::{Connection, VarInt};
 use mylla_core::id::DeviceId;
+
+use super::fetch::Requests;
 
 /// Why a connection or a stream ends. A device that is not a member is told the same as if there
 /// were no such folder (decision D10).
@@ -19,7 +21,13 @@ const MAX_PER_DEVICE: usize = 4;
 
 pub(super) struct Peers {
     me: DeviceId,
-    connections: Mutex<BTreeMap<DeviceId, Vec<Peer>>>,
+    devices: Mutex<BTreeMap<DeviceId, Device>>,
+}
+
+#[derive(Default)]
+struct Device {
+    peers: Vec<Peer>,
+    requests: Arc<Requests>,
 }
 
 struct Peer {
@@ -33,6 +41,14 @@ impl Peer {
     }
 }
 
+impl Device {
+    /// The newest connection. An older one may be dead without our knowledge.
+    fn connection(&self) -> Option<Connection> {
+        let peer = self.peers.iter().rev().find(|peer| peer.is_open());
+        peer.map(|peer| peer.connection.clone())
+    }
+}
+
 pub(super) fn device(connection: &Connection) -> DeviceId {
     DeviceId(*connection.remote_id().as_bytes())
 }
@@ -41,24 +57,18 @@ impl Peers {
     pub(super) fn new(me: DeviceId) -> Self {
         Self {
             me,
-            connections: Mutex::default(),
+            devices: Mutex::default(),
         }
     }
 
-    pub(super) fn me(&self) -> DeviceId {
-        self.me
-    }
-
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<DeviceId, Vec<Peer>>> {
-        self.connections
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<DeviceId, Device>> {
+        self.devices.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(super) fn add(&self, connection: Connection, is_dialed: bool) {
         let device = device(&connection);
-        let mut connections = self.lock();
-        let peers = connections.entry(device).or_default();
+        let mut devices = self.lock();
+        let peers = &mut devices.entry(device).or_default().peers;
         peers.push(Peer {
             connection,
             is_dialed,
@@ -78,21 +88,24 @@ impl Peers {
 
     pub(super) fn remove(&self, connection: &Connection) {
         let device = device(connection);
-        let mut connections = self.lock();
-        if let Some(peers) = connections.get_mut(&device) {
+        let mut devices = self.lock();
+        if let Some(Device { peers, .. }) = devices.get_mut(&device) {
             peers.retain(|peer| peer.connection.stable_id() != connection.stable_id());
             if peers.is_empty() {
-                connections.remove(&device);
+                devices.remove(&device);
             }
         }
     }
 
-    /// The newest connection to a device. An older one may be dead without our knowledge.
     pub(super) fn get(&self, device: DeviceId) -> Option<Connection> {
-        let connections = self.lock();
-        let mut peers = connections.get(&device)?.iter().rev();
-        let peer = peers.find(|peer| peer.is_open());
-        peer.map(|peer| peer.connection.clone())
+        self.lock().get(&device)?.connection()
+    }
+
+    /// Where to send requests for blobs.
+    pub(super) fn requests(&self, device: DeviceId) -> Option<(Connection, Arc<Requests>)> {
+        let devices = self.lock();
+        let device = devices.get(&device)?;
+        Some((device.connection()?, device.requests.clone()))
     }
 
     pub(super) fn devices(&self) -> Vec<DeviceId> {

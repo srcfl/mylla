@@ -1,31 +1,43 @@
 //! Devices that share a folder, each with its own endpoint, on this machine only.
 
 use std::{
-    fs, io,
+    collections::BTreeMap,
+    fs,
+    io::{self, BufRead},
     path::Path,
-    sync::Arc,
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
+use async_trait::async_trait;
+use bytes::Bytes;
 use iroh::{
-    Endpoint, EndpointAddr, SecretKey,
-    endpoint::{Connection, ReadError, ReadExactError, VarInt, presets},
+    Endpoint, EndpointAddr, EndpointId, SecretKey,
+    endpoint::{
+        Connection, QuicTransportConfig, QuicTransportConfigBuilder, ReadError, ReadExactError,
+        RecvStream, SendStream, VarInt, presets,
+    },
 };
 use mylla::{
     config::Config,
     index::{Index, IndexError},
-    store::{ContentStore, IrohStore, request},
+    store::{self, ContentStore, IrohStore, StoreError, request},
     sync::{Folder, Node, SyncError},
 };
 use mylla_core::{
-    chunk::Content,
-    id::{DeviceId, FolderId, Hash, OpId},
+    chunk::{Content, MAX_CHUNK},
+    id::{DeviceId, FolderId, Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
-    op::{Author, DeviceKey, Genesis, OpKind, Precision, Tip},
+    op::{Author, DeviceKey, Genesis, OpKind, Precision, SignedOp, Tip},
     path::RelPath,
-    proto::{ALPN, MAX_MSG, Msg, Open},
-    state::{DraftError, LocalWrite},
+    proto::{ALPN, MAX_MSG, Msg, Open, Priority},
+    state::{DraftError, FolderState, LocalWrite},
 };
+use serde::Serialize;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 
@@ -63,6 +75,21 @@ fn path(path: &str) -> RelPath {
     RelPath::parse(path).unwrap()
 }
 
+fn local_write(n: u8, kind: OpKind, base: Vec<VersionId>) -> LocalWrite {
+    LocalWrite {
+        kind,
+        base,
+        author: Author {
+            person: format!("person{n}"),
+            agent: format!("agent{n}"),
+            ..Author::default()
+        },
+        precision: Precision::Exact,
+        why: None,
+        reference: None,
+    }
+}
+
 /// Data that looks random and is the same every time.
 fn noise(seed: &str, len: usize) -> Vec<u8> {
     let mut data = vec![0; len];
@@ -78,15 +105,70 @@ fn tempdir() -> TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
 }
 
+/// A store that counts what goes over the network.
+struct Store {
+    inner: IrohStore,
+    /// Blobs that other devices have asked for.
+    asked: AtomicU64,
+    /// Bytes that were stored here, also if they were here before. After an import, these are all
+    /// from other devices.
+    came: AtomicU64,
+}
+
+impl Store {
+    async fn open(dir: &Path) -> Self {
+        Self {
+            inner: IrohStore::open(dir).await.unwrap(),
+            asked: AtomicU64::new(0),
+            came: AtomicU64::new(0),
+        }
+    }
+
+    /// What was counted since the last time.
+    fn count(&self) -> (u64, u64) {
+        let [asked, came] = [&self.asked, &self.came].map(|n| n.swap(0, Ordering::Relaxed));
+        (asked, came)
+    }
+}
+
+#[async_trait]
+impl ContentStore for Store {
+    async fn put(&self, blob: Bytes) -> store::Result<Hash> {
+        self.came.fetch_add(blob.len() as u64, Ordering::Relaxed);
+        self.inner.put(blob).await
+    }
+
+    async fn get(&self, id: Hash, max: u64) -> store::Result<Option<Bytes>> {
+        self.inner.get(id, max).await
+    }
+
+    async fn has(&self, id: Hash) -> store::Result<bool> {
+        self.inner.has(id).await
+    }
+
+    async fn flush(&self) -> store::Result<()> {
+        self.inner.flush().await
+    }
+
+    async fn size(&self) -> store::Result<u64> {
+        self.inner.size().await
+    }
+
+    async fn serve(&self, to: SendStream, from: RecvStream) -> store::Result<()> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        self.inner.serve(to, from).await
+    }
+}
+
 struct Device {
     n: u8,
     dir: TempDir,
     node: Node,
     folder: Folder,
-    store: Arc<IrohStore>,
+    store: Arc<Store>,
 }
 
-async fn open(node: &Node, dir: &Path) -> (Folder, Arc<IrohStore>) {
+async fn open(node: &Node, dir: &Path) -> (Folder, Arc<Store>) {
     // After a crash, the last process may need a moment to go.
     let start = Instant::now();
     let index = loop {
@@ -97,7 +179,7 @@ async fn open(node: &Node, dir: &Path) -> (Folder, Arc<IrohStore>) {
             index => break index.unwrap(),
         }
     };
-    let store = Arc::new(IrohStore::open(&dir.join("blobs")).await.unwrap());
+    let store = Arc::new(Store::open(&dir.join("blobs")).await);
     let folder = node.open_folder(index, store.clone()).await.unwrap();
     (folder, store)
 }
@@ -133,18 +215,26 @@ impl Device {
     /// Ends the device properly.
     async fn close(self) -> TempDir {
         self.node.close().await;
-        self.store.close().await.unwrap();
+        self.store.inner.close().await.unwrap();
         self.dir
     }
 
-    /// Ends it without a word to the others, as if the power was gone.
+    /// Ends it without waiting for anything. Its connections still say goodbye, so the others know
+    /// at once. `a_device_that_falls_silent_is_found_again` is about one that says nothing.
     fn crash(self) -> TempDir {
         self.dir
     }
 
-    async fn write(&self, at: &str, data: &[u8]) -> Result<OpId, SyncError> {
+    async fn import(&self, data: &[u8]) -> Content {
         let source = Box::new(io::Cursor::new(data.to_vec()));
-        let content = self.store.import(source, false).await?;
+        self.store.import(source, false).await.unwrap()
+    }
+
+    async fn write(&self, at: &str, data: &[u8]) -> Result<OpId, SyncError> {
+        self.put(at, self.import(data).await).await
+    }
+
+    async fn put(&self, at: &str, content: Content) -> Result<OpId, SyncError> {
         let path = path(at);
         let at = path.clone();
         let heads = move |state: &mylla_core::state::FolderState| -> Vec<_> {
@@ -154,18 +244,7 @@ impl Device {
             .folder
             .view(move |engine| heads(engine.state()))
             .await?;
-        let write = LocalWrite {
-            kind: OpKind::Put { path, content },
-            base,
-            author: Author {
-                person: format!("person{}", self.n),
-                agent: format!("agent{}", self.n),
-                ..Author::default()
-            },
-            precision: Precision::Exact,
-            why: None,
-            reference: None,
-        };
+        let write = local_write(self.n, OpKind::Put { path, content }, base);
         self.folder.write(write).await
     }
 
@@ -231,6 +310,87 @@ async fn synced(devices: &[&Device], ops: usize) {
         digests.windows(2).all(|pair| pair[0] == pair[1])
     })
     .await;
+}
+
+/// A device with a program of its own.
+async fn connect(n: u8, to: &Device) -> (Endpoint, Connection) {
+    connect_with(n, to, QuicTransportConfig::builder()).await
+}
+
+async fn connect_with(
+    n: u8,
+    to: &Device,
+    transport: QuicTransportConfigBuilder,
+) -> (Endpoint, Connection) {
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::from_bytes(&key(n).to_bytes()))
+        .transport_config(transport.build())
+        .bind()
+        .await
+        .unwrap();
+    let connection = endpoint.connect(to.node.address(), ALPN).await.unwrap();
+    (endpoint, connection)
+}
+
+async fn send(to: &mut SendStream, message: &impl Serialize) {
+    let message = postcard::to_stdvec(message).unwrap();
+    let len = (message.len() as u32).to_be_bytes();
+    to.write_all(&[&len, &message[..]].concat()).await.unwrap();
+}
+
+async fn receive(from: &mut RecvStream) -> Msg {
+    let mut len = [0; 4];
+    from.read_exact(&mut len).await.unwrap();
+    let mut message = vec![0; u32::from_be_bytes(len) as usize];
+    from.read_exact(&mut message).await.unwrap();
+    postcard::from_bytes(&message).unwrap()
+}
+
+/// Opens a stream about the folder, as a device that has nothing yet.
+async fn join(connection: &Connection, folder: &Folder) -> (SendStream, RecvStream) {
+    let (mut to, from) = connection.open_bi().await.unwrap();
+    send(&mut to, &Open::Folder(folder.id())).await;
+    send(&mut to, &Msg::Have(BTreeMap::new())).await;
+    (to, from)
+}
+
+/// Asks for a blob.
+async fn ask(connection: &Connection, open: &Open, id: Hash) -> store::Result<Option<Bytes>> {
+    let (mut to, from) = connection.open_bi().await.unwrap();
+    send(&mut to, open).await;
+    request(to, from, id, 1000).await
+}
+
+/// A request for all of a blob, as iroh-blobs writes it: the kind, the hash and the ranges.
+fn whole(id: Hash) -> Vec<u8> {
+    let request = iroh_blobs::protocol::GetRequest::blob(id.0);
+    [&[0], &postcard::to_stdvec(&request).unwrap()[..]].concat()
+}
+
+/// How many streams about the folder a device has.
+async fn links(device: &Device) -> usize {
+    device.folder.view(|engine| engine.links()).await.unwrap()
+}
+
+/// Ops by device `n`, each with a file that nobody has.
+fn phantoms(n: u8, sizes: &[u64]) -> Vec<(Content, SignedOp)> {
+    let (genesis, key) = (genesis("notes"), key(n));
+    let mut state = FolderState::new(genesis.clone());
+    state.add_members(members(&genesis, &[n]));
+    let op = |(i, size): (usize, &u64)| {
+        let content = Content {
+            size: *size,
+            exec: false,
+            chunks: Hash::of(format!("the chunks of {i} by {n}").as_bytes()),
+            root: Hash::of(format!("file {i} by {n}").as_bytes()),
+        };
+        let path = path(&format!("phantom{i}"));
+        let write = local_write(n, OpKind::Put { path, content }, vec![]);
+        let op = key.sign(&state.draft(key.id(), 0, write).unwrap());
+        state.admit(op.clone());
+        (content, op)
+    };
+    sizes.iter().enumerate().map(op).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -330,6 +490,16 @@ async fn after_a_partition_both_sides_have_everything() {
     synced(&[&a, &b, &c], 6).await;
 }
 
+/// Puts back an index as it was before.
+fn restore(dir: &TempDir, index: Vec<u8>) {
+    for file in fs::read_dir(dir.path()).unwrap().map(Result::unwrap) {
+        if file.file_name().to_string_lossy().starts_with("index.db") {
+            fs::remove_file(file.path()).unwrap();
+        }
+    }
+    fs::write(dir.path().join("index.db"), index).unwrap();
+}
+
 /// Decision D8: what a device does after its disk was replaced by a backup.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restored_device_gets_its_own_ops_back_before_it_writes() {
@@ -344,12 +514,7 @@ async fn a_restored_device_gets_its_own_ops_back_before_it_writes() {
     a.write("a.md", b"3").await.unwrap();
     synced(&[&a, &b], 3).await;
     let dir = a.close().await;
-    for file in fs::read_dir(dir.path()).unwrap().map(Result::unwrap) {
-        if file.file_name().to_string_lossy().starts_with("index.db") {
-            fs::remove_file(file.path()).unwrap();
-        }
-    }
-    fs::write(dir.path().join("index.db"), index).unwrap();
+    restore(&dir, index);
 
     let a = Device::open(0, dir).await;
     assert_eq!(a.ops().await, 1);
@@ -411,7 +576,7 @@ async fn a_small_file_arrives_within_a_second() {
     assert!(p50 < Duration::from_secs(1), "{p50:?}");
 }
 
-/// T2. All that comes is stored, so the store shows how much came.
+/// T2. Counts what one device asks for and what the other one sends.
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_small_edit_only_the_changed_chunks_come() {
     let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
@@ -419,14 +584,17 @@ async fn after_a_small_edit_only_the_changed_chunks_come() {
     let mut data = noise("edit", 30_000_000);
     a.write("a.bin", &data).await.unwrap();
     synced(&[&a, &b], 1).await;
-    let before = b.store.size().await.unwrap();
+    let (asked, came) = (a.store.count().0, b.store.count().1);
+    assert!(asked > 100 && came > 30_000_000, "{asked}, {came}");
+
     data.insert(15_000_000, b'x');
     a.write("a.bin", &data).await.unwrap();
     synced(&[&a, &b], 2).await;
-    let more = b.store.size().await.unwrap() - before;
-    println!("{more} bytes more");
-    // Two chunks, the chunk list, and some room for the database.
-    assert!(more < 2 * 256 * 1024 + 256 * 1024, "{more}");
+    let (asked, came) = (a.store.count().0, b.store.count().1);
+    println!("{asked} blobs, {came} bytes");
+    // Two chunks and the chunk list.
+    assert!(asked <= 3, "{asked}");
+    assert!(came < 2 * MAX_CHUNK as u64 + 64 * 1024, "{came}");
     assert_eq!(b.read("a.bin").await.unwrap(), data);
 }
 
@@ -486,20 +654,234 @@ async fn a_chunk_that_was_damaged_on_disk_is_fetched_again() {
     assert_eq!(b.read("a.bin").await.unwrap(), data);
 }
 
+/// The connection stays, and the device says that it has written files. But it never sends one.
+mod a_member_that_does_not_answer {
+    use super::*;
+
+    /// `streams` is how many we may open.
+    async fn holds_up_nobody_else(streams: u32) {
+        let [a, b] = [
+            Device::new(0, &[0, 1, 7]).await,
+            Device::new(1, &[0, 1, 7]).await,
+        ];
+        a.knows(&b);
+        a.write("first.md", b"1").await.unwrap();
+        let transport = QuicTransportConfig::builder();
+        let transport = transport.max_concurrent_bidi_streams(VarInt::from_u32(streams));
+        let (_endpoint, broken) = connect_with(7, &b, transport).await;
+        let (mut to, _from) = join(&broken, &b.folder).await;
+        let (contents, ops): (Vec<_>, _) =
+            phantoms(7, &[10, 5_000_000].repeat(40)).into_iter().unzip();
+        send(&mut to, &Msg::Ops(ops)).await;
+        until("there", async || b.ops().await == contents.len() + 1).await;
+
+        let start = Instant::now();
+        let large = noise("large", 3_000_000);
+        a.write("small.md", b"small").await.unwrap();
+        a.write("large.bin", &large).await.unwrap();
+        until("there", async || b.read("small.md").await.is_some()).await;
+        until("there", async || b.read("large.bin").await.is_some()).await;
+        println!("{streams} streams: {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        // Someone who waits for such a file hears that it is not there.
+        let read = b.folder.read(&contents[0], u64::MAX);
+        let read = timeout(Duration::from_secs(25), read).await;
+        let error = read.expect("an answer").unwrap_err();
+        assert!(matches!(error, SyncError::NotThere), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn and_lets_us_open_no_stream_holds_up_nobody_else() {
+        holds_up_nobody_else(0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn and_lets_us_ask_holds_up_nobody_else() {
+        holds_up_nobody_else(1000).await;
+    }
+}
+
+/// v0 promise: every past version is one command away. Also if the only device that was there when
+/// it was written is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_was_away_gets_the_older_versions_as_well() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    let mut older = Vec::new();
+    for i in 0..20 {
+        let data = noise(&i.to_string(), 100_000 * (i % 3) + 10);
+        a.write("a.md", &data).await.unwrap();
+        older.push((a.heads("a.md").await[0], data));
+    }
+    a.knows(&b);
+    synced(&[&a, &b], 20).await;
+    until("all here", async || {
+        let wanted = b.folder.view(|engine| engine.wanted_for_history());
+        wanted.await.unwrap() == 0
+    })
+    .await;
+    a.close().await;
+    for (content, data) in older {
+        assert_eq!(b.folder.read(&content, u64::MAX).await.unwrap(), data);
+    }
+}
+
+/// Others would get an op for a file that nobody has.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_needs_its_content() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    let content = a.import(b"only on a").await;
+    let error = b.put("b.md", content).await.unwrap_err();
+    assert!(matches!(error, SyncError::NotThere), "{error}");
+    assert_eq!(b.ops().await, 0);
+
+    // It is enough if a connected device has it.
+    a.knows(&b);
+    until("connected", async || !b.node.connected().is_empty()).await;
+    b.put("b.md", content).await.unwrap();
+    assert_eq!(b.read("b.md").await.unwrap(), b"only on a");
+}
+
+/// Decision D8. The first device that it meets was away itself, and does not know better.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_write_waits_for_all_other_members() {
+    let [a, b, c] = [
+        Device::new(0, &[0, 1, 2]).await,
+        Device::new(1, &[0, 1, 2]).await,
+        Device::new(2, &[0, 1, 2]).await,
+    ];
+    a.write("a.md", b"1").await.unwrap();
+    let dir = a.close().await;
+    let index = fs::read(dir.path().join("index.db")).unwrap();
+    let a = Device::open(0, dir).await;
+    a.knows(&b);
+    a.write("a.md", b"2").await.unwrap();
+    synced(&[&a, &b], 2).await;
+    let dir = a.close().await;
+    restore(&dir, index);
+
+    let a = Device::open(0, dir).await;
+    a.knows(&c);
+    until("connected", async || c.ops().await == 1).await;
+    let meet = async {
+        sleep(Duration::from_millis(300)).await;
+        a.knows(&b);
+    };
+    let (written, ()) = tokio::join!(a.write("b.md", b"3"), meet);
+    written.unwrap();
+    synced(&[&a, &b, &c], 3).await;
+    let tips = c
+        .folder
+        .view(|engine| engine.state().frontier()[&key(0).id()].len());
+    assert_eq!(tips.await.unwrap(), 1, "the log has forked");
+}
+
+/// A laptop that is closed says nothing, and its connection just goes quiet. The other device is a
+/// process of its own here, so that it can be stopped.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_falls_silent_is_found_again() {
+    /// Ends the process also when the test fails.
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    impl Process {
+        fn signal(&self, signal: &str) {
+            let pid = self.0.id().to_string();
+            let done = Command::new("kill").args([signal, &pid]).status();
+            assert!(done.unwrap().success());
+        }
+    }
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "a_process_of_its_own",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(IS_CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = io::BufReader::new(child.stdout.take().unwrap());
+    let b = Process(child);
+    let (lines, mut said) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        let lines_out = output.lines().map_while(Result::ok);
+        lines_out.for_each(|line| drop(lines.send(line)));
+    });
+    let mut hear = async |what: &str| {
+        let found = async {
+            loop {
+                let line = said.recv().await.expect("it has ended");
+                // The test harness may have left something in front of it.
+                if let Some((_, rest)) = line.split_once(what) {
+                    return rest.to_owned();
+                }
+            }
+        };
+        let found = timeout(Duration::from_secs(60), found).await;
+        found.unwrap_or_else(|_| panic!("never heard {what:?}"))
+    };
+
+    let a = Device::new(0, &[0, 1]).await;
+    let address = hear("listens on ").await.parse().unwrap();
+    let id = EndpointId::from_bytes(&key(1).id().0).unwrap();
+    a.node
+        .add_address(EndpointAddr::new(id).with_ip_addr(address));
+    a.write("a.md", b"1").await.unwrap();
+    hear("has 1 files").await;
+
+    b.signal("-STOP");
+    let start = Instant::now();
+    until("noticed", async || a.node.connected().is_empty()).await;
+    println!("noticed after {:?}", start.elapsed());
+    a.write("b.md", b"2").await.unwrap();
+    b.signal("-CONT");
+    let start = Instant::now();
+    hear("has 2 files").await;
+    println!("in sync {:?} after it came back", start.elapsed());
+}
+
+const IS_CHILD: &str = "MYLLA_TEST_IS_CHILD";
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "the other process of a_device_that_falls_silent_is_found_again"]
+async fn a_process_of_its_own() {
+    if std::env::var_os(IS_CHILD).is_none() {
+        return;
+    }
+    let b = Device::new(1, &[0, 1]).await;
+    let address = b.node.address();
+    println!("listens on {}", address.ip_addrs().next().unwrap());
+    let mut changes = b.folder.changes();
+    let report = async {
+        loop {
+            let count = b.ops().await;
+            let files = async |n: usize| b.read(["a.md", "b.md"][n]).await.is_some();
+            if count > 0 && files(count - 1).await {
+                println!("has {count} files");
+            }
+            let _ = timeout(Duration::from_millis(100), changes.changed()).await;
+        }
+    };
+    // Until the test that has started it is gone.
+    let end = tokio::task::spawn_blocking(|| io::stdin().read_line(&mut String::new()));
+    tokio::select! {
+        () = report => {}
+        _ = end => {}
+    }
+}
+
 /// Decision D10.
 mod membership {
     use super::*;
-
-    /// A device with a program of its own.
-    async fn connect(n: u8, to: &Device) -> (Endpoint, Connection) {
-        let endpoint = Endpoint::builder(presets::Minimal)
-            .secret_key(SecretKey::from_bytes(&key(n).to_bytes()))
-            .bind()
-            .await
-            .unwrap();
-        let connection = endpoint.connect(to.node.address(), ALPN).await.unwrap();
-        (endpoint, connection)
-    }
 
     /// What comes back on a new stream, if anything does.
     async fn say(connection: &Connection, first: &Open, then: &[u8]) -> Result<Vec<u8>, Refused> {
@@ -531,7 +913,7 @@ mod membership {
         let (_endpoint, stranger) = connect(7, &a).await;
         let blob = Open::Blob {
             folder: a.folder.id(),
-            is_urgent: true,
+            priority: Priority::Urgent,
         };
         for open in [Open::Folder(a.folder.id()), blob] {
             assert_eq!(say(&stranger, &open, b"").await, Err(Refused(None)));
@@ -566,20 +948,14 @@ mod membership {
             assert_eq!(say(&member, &Open::Folder(id), b"").await, refused);
             let blob = Open::Blob {
                 folder: id,
-                is_urgent: false,
+                priority: Priority::Old,
             };
             assert_eq!(say(&member, &blob, b"").await, refused);
         }
 
         let get = async |folder: FolderId, id: Hash| {
-            let (mut to, from) = member.open_bi().await.unwrap();
-            let is_urgent = false;
-            let open = postcard::to_stdvec(&Open::Blob { folder, is_urgent }).unwrap();
-            to.write_all(&(open.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            to.write_all(&open).await.unwrap();
-            request(to, from, id, 1000).await
+            let priority = Priority::Old;
+            ask(&member, &Open::Blob { folder, priority }, id).await
         };
         let blob = get(folder.id(), shared).await.unwrap();
         assert_eq!(blob.unwrap(), b"for both".as_slice());
@@ -615,6 +991,49 @@ mod membership {
         let (_endpoint, removed) = connect(1, &a).await;
         let again = say(&removed, &Open::Folder(a.folder.id()), b"").await;
         assert_eq!(again, Err(Refused(None)));
+    }
+
+    /// It is still a member of another folder, so the connection stays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_that_is_removed_gets_no_more_of_a_blob() {
+        const LEN: usize = 20_000_000;
+        let a = Device::new(0, &[0, 7]).await;
+        let dir = tempdir();
+        let other = genesis("other");
+        drop(Index::create(&dir.path().join("index.db"), &other).unwrap());
+        let (folder, store) = open(&a.node, dir.path()).await;
+        folder.add_members(members(&other, &[0, 7])).await.unwrap();
+
+        let (_endpoint, member) = connect(7, &a).await;
+        let mut streams = Vec::new();
+        for (folder, store) in [(&a.folder, &a.store), (&folder, &store)] {
+            let blob = store.put(noise("blob", LEN).into()).await.unwrap();
+            let (mut to, mut from) = member.open_bi().await.unwrap();
+            let open = Open::Blob {
+                folder: folder.id(),
+                priority: Priority::Urgent,
+            };
+            send(&mut to, &open).await;
+            to.write_all(&whole(blob)).await.unwrap();
+            to.finish().unwrap();
+            from.read_exact(&mut [0; 1000]).await.unwrap();
+            streams.push(from);
+        }
+        let mut members = members(&genesis("notes"), &[0, 7]);
+        members.remove(key(7).id(), None);
+        a.folder.add_members(members).await.unwrap();
+        // What is on its way already still comes.
+        sleep(Duration::from_millis(300)).await;
+        let mut sizes = Vec::new();
+        for mut from in streams {
+            let mut size = 0;
+            while let Ok(Some(chunk)) = from.read_chunk(usize::MAX).await {
+                size += chunk.len();
+            }
+            sizes.push(size);
+        }
+        assert!(sizes[0] < LEN / 4, "{sizes:?}");
+        assert!(sizes[1] >= LEN - 1000, "{sizes:?}");
     }
 
     /// Decision D13. It is a member, but its program is broken or hostile.
@@ -664,16 +1083,8 @@ mod membership {
             seq: 100,
             op: OpId(Hash::of(b"no such op")),
         };
-        let have = Msg::Have([(key(0).id(), vec![tip])].into());
-        for message in [
-            postcard::to_stdvec(&Open::Folder(a.folder.id())).unwrap(),
-            postcard::to_stdvec(&have).unwrap(),
-        ] {
-            to.write_all(&(message.len() as u32).to_be_bytes())
-                .await
-                .unwrap();
-            to.write_all(&message).await.unwrap();
-        }
+        send(&mut to, &Open::Folder(a.folder.id())).await;
+        send(&mut to, &Msg::Have([(key(0).id(), vec![tip])].into())).await;
         sleep(Duration::from_millis(300)).await;
         let refused = a.write("a.md", b"2").await;
         assert!(matches!(refused, Err(SyncError::Draft(DraftError::Behind))));
@@ -681,6 +1092,179 @@ mod membership {
         endpoint.close().await;
         a.write("a.md", b"2").await.unwrap();
     }
+}
+
+/// Decision D13. What a member can make us do.
+mod limits {
+    use super::*;
+
+    fn blobs(folder: &Folder) -> Open {
+        Open::Blob {
+            folder: folder.id(),
+            priority: Priority::Urgent,
+        }
+    }
+
+    /// The other device says how long the blob is, and we did not ask for that much.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_that_is_too_long_is_refused() {
+        let a = Device::new(0, &[0, 7]).await;
+        let (_endpoint, member) = connect(7, &a).await;
+        for (len, fits) in [(1000, true), (1001, false), (3_000_000, false)] {
+            let data = noise("blob", len);
+            let id = a.store.put(data.clone().into()).await.unwrap();
+            match ask(&member, &blobs(&a.folder), id).await {
+                Ok(blob) => assert!(fits && blob.unwrap() == data, "{len}"),
+                Err(StoreError::TooLarge(1000)) => assert!(!fits),
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    /// A device can have many requests open, so each has to be short.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_that_is_too_long_is_refused_at_once() {
+        let a = Device::new(0, &[0, 7]).await;
+        let (_endpoint, member) = connect(7, &a).await;
+        let (mut to, mut from) = member.open_bi().await.unwrap();
+        send(&mut to, &blobs(&a.folder)).await;
+        // It does not say that this is the end.
+        to.write_all(&[0; 100]).await.unwrap();
+        let end = timeout(Duration::from_secs(5), from.read_to_end(1000)).await;
+        assert!(!matches!(end.expect("an end"), Ok(answer) if !answer.is_empty()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_has_one_stream_for_a_folder() {
+        let a = Device::new(0, &[0, 7]).await;
+        let (_endpoint, member) = connect(7, &a).await;
+        let (to, mut from) = join(&member, &a.folder).await;
+        assert!(matches!(receive(&mut from).await, Msg::Have(_)));
+        let (mut second, mut answer) = member.open_bi().await.unwrap();
+        send(&mut second, &Open::Folder(a.folder.id())).await;
+        let refused = answer.read_exact(&mut [0]).await;
+        let refused = refused.expect_err("only one at a time");
+        let reset = ReadExactError::ReadError(ReadError::Reset(REFUSED));
+        assert_eq!(refused, reset);
+        // When the first one has ended, there can be another.
+        drop((to, from));
+        until("another one", async || {
+            let (mut to, mut from) = member.open_bi().await.unwrap();
+            send(&mut to, &Open::Folder(a.folder.id())).await;
+            from.read_exact(&mut [0]).await.is_ok()
+        })
+        .await;
+    }
+
+    /// With many more, a slow line would bring none of them in time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_is_asked_for_a_few_blobs_at_a_time() {
+        let others = [2, 3, 4, 7];
+        let a = Device::new(0, &[&[0], &others[..]].concat()).await;
+        let (_endpoint, member) = connect(7, &a).await;
+        let (mut to, _from) = join(&member, &a.folder).await;
+        for n in others {
+            let ops = phantoms(n, &[10; 30]).into_iter().map(|(_, op)| op);
+            send(&mut to, &Msg::Ops(ops.collect())).await;
+        }
+        let mut streams = Vec::new();
+        while let Ok(stream) = timeout(Duration::from_secs(2), member.accept_bi()).await {
+            streams.push(stream.unwrap());
+        }
+        assert_eq!(streams.len(), 32);
+    }
+
+    /// It says that it is done with the ops, so we send more. But they only pile up here.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_device_that_does_not_read_is_cut_off() {
+        let [a, b] = [
+            Device::new(0, &[0, 1, 7]).await,
+            Device::new(1, &[0, 1, 7]).await,
+        ];
+        a.knows(&b);
+        a.write("first.md", b"1").await.unwrap();
+        synced(&[&a, &b], 1).await;
+        let transport = QuicTransportConfig::builder();
+        let transport = transport.stream_receive_window(VarInt::from_u32(1000));
+        let (_endpoint, member) = connect_with(7, &a, transport).await;
+        let (mut to, _from) = join(&member, &a.folder).await;
+        until("connected", async || links(&a).await == 2).await;
+        for i in 0..100 {
+            let _ = to.write_all(&[0, 0, 0, 1, 2]).await; // an `Ack`
+            a.write(&format!("{i}.md"), b"1").await.unwrap();
+        }
+        until("cut off", async || links(&a).await == 1).await;
+        synced(&[&a, &b], 101).await;
+    }
+}
+
+/// Spec §4.2. The other device answers nothing for a moment, so all that we have for it waits here.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_matters_most_is_sent_first() {
+    const LEN: usize = 2_000_000;
+    const OPS: usize = 1000;
+    let a = Device::new(0, &[0, 7]).await;
+    for i in 0..OPS {
+        let at = format!("{}/{i}", "long".repeat(50));
+        a.write(&at, b"1").await.unwrap();
+    }
+    let blob = a.store.put(noise("blob", LEN).into()).await.unwrap();
+
+    // What has come of the three blobs, the least important first, whenever something is complete.
+    let receive_all = async {
+        let transport = QuicTransportConfig::builder()
+            .stream_receive_window(VarInt::from_u32(10_000_000))
+            .receive_window(VarInt::from_u32(10_000));
+        let (_endpoint, member) = connect_with(7, &a, transport).await;
+        let mut blobs = Vec::new();
+        for priority in [Priority::Old, Priority::Large, Priority::Urgent] {
+            let (mut to, from) = member.open_bi().await.unwrap();
+            let folder = a.folder.id();
+            send(&mut to, &Open::Blob { folder, priority }).await;
+            to.write_all(&whole(blob)).await.unwrap();
+            to.finish().unwrap();
+            blobs.push(from);
+        }
+        let (mut to, mut ops) = join(&member, &a.folder).await;
+        sleep(Duration::from_millis(300)).await;
+        // Now it may send everything. But this thread is the only one that could answer.
+        member.set_receive_window(VarInt::from_u32(100_000_000));
+        sleep(Duration::from_millis(1)).await;
+        std::thread::sleep(Duration::from_millis(500));
+
+        let came = [const { AtomicU64::new(0) }; 3];
+        let now = || came.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let all_ops = async {
+            let mut count = 0;
+            while count < OPS {
+                if let Msg::Ops(ops) = receive(&mut ops).await {
+                    count += ops.len();
+                    send(&mut to, &Msg::Ack).await;
+                }
+            }
+            now()
+        };
+        let [old, large, urgent] = &mut blobs[..] else {
+            unreachable!()
+        };
+        let all = async |n: usize, from: &mut RecvStream| {
+            while let Some(chunk) = from.read_chunk(16 * 1024).await.unwrap() {
+                came[n].fetch_add(chunk.len() as u64, Ordering::Relaxed);
+            }
+            now()
+        };
+        tokio::join!(all_ops, all(2, urgent), all(1, large), all(0, old))
+    };
+    let (ops, urgent, large, old) = tokio::task::block_in_place(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = { runtime }.enable_all().build().unwrap();
+        runtime.block_on(receive_all)
+    });
+    println!("ops {ops:?}, urgent {urgent:?}, large {large:?}, old {old:?}");
+    let half = LEN as u64 / 2;
+    assert!(ops.iter().all(|came| *came < half), "{ops:?}");
+    assert!(urgent[0] < half && urgent[1] < half, "{urgent:?}");
+    assert!(large[0] < half, "{large:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -717,7 +1301,6 @@ async fn two_devices_end_up_with_one_connection() {
     b.knows(&a);
     a.write("a.md", b"1").await.unwrap();
     synced(&[&a, &b], 1).await;
-    let links = async |device: &Device| device.folder.view(|engine| engine.links()).await.unwrap();
     until("one link", async || {
         (links(&a).await, links(&b).await) == (1, 1)
     })

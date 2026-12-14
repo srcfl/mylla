@@ -27,9 +27,21 @@ pub const MAX_MSG: usize = 1024 * 1024;
 pub enum Open {
     /// Both sides send [`Msg`]s about the folder, for as long as they are connected.
     Folder(FolderId),
-    /// One request for a blob follows, in the protocol of the content store. The answer to an
-    /// urgent one goes before the others. Ops go before them all.
-    Blob { folder: FolderId, is_urgent: bool },
+    /// One request for a blob follows, in the protocol of the content store.
+    Blob {
+        folder: FolderId,
+        priority: Priority,
+    },
+}
+
+/// Which blobs go first if there is no room for all of them. Ops go before them all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Priority {
+    /// For the history of a file.
+    Old,
+    Large,
+    /// Of a small file, or of one that someone is waiting for.
+    Urgent,
 }
 
 impl Open {
@@ -72,9 +84,14 @@ mod tests {
         }
         let folder = FolderId(Hash([0xf0; 32]));
         assert_eq!(hex(&Open::Folder(folder)), format!("00{}", "f0".repeat(32)));
-        let is_urgent = true;
-        let blob = Open::Blob { folder, is_urgent };
-        assert_eq!(hex(&blob), format!("01{}01", "f0".repeat(32)));
+        for (priority, byte) in [
+            (Priority::Old, "00"),
+            (Priority::Large, "01"),
+            (Priority::Urgent, "02"),
+        ] {
+            let blob = Open::Blob { folder, priority };
+            assert_eq!(hex(&blob), format!("01{}{byte}", "f0".repeat(32)));
+        }
 
         let tip = Tip {
             seq: 300,

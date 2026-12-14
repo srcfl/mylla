@@ -10,8 +10,8 @@ use mylla_core::{
     engine::{Effect, Engine, Event, Fetched, Link, MAX_OPS, WINDOW, WriteError},
     id::{DeviceId, OpId},
     member::{MemberSet, Role},
-    op::{Op, OpKind, OpStore, SignedOp},
-    proto::Msg,
+    op::{Author, Op, OpKind, OpStore, SignedOp},
+    proto::{MAX_MSG, Msg},
     state::{DraftError, FolderState, MAX_HELD_PER_PEER},
 };
 
@@ -20,6 +20,8 @@ struct Node {
     engine: Engine<Disk>,
     /// What the engine wants to be fetched, and from whom.
     fetches: Vec<(Content, Vec<DeviceId>)>,
+    /// The same for older versions: what, and who wrote it.
+    old_fetches: Vec<(Content, DeviceId)>,
     closed: Vec<Link>,
 }
 
@@ -40,6 +42,7 @@ impl Node {
         Self {
             engine: Engine::new(disk.load(), disk, key(n)),
             fetches: Vec::new(),
+            old_fetches: Vec::new(),
             closed: Vec::new(),
         }
     }
@@ -84,7 +87,13 @@ impl Net {
                     self.wire.push_back((to, link, msg));
                 }
                 Effect::Close(link) => node.closed.push(link),
-                Effect::Fetch { content, from } => node.fetches.push((content, from)),
+                Effect::Fetch {
+                    content,
+                    by,
+                    is_old: true,
+                    ..
+                } => node.old_fetches.push((content, by)),
+                Effect::Fetch { content, from, .. } => node.fetches.push((content, from)),
             }
         }
     }
@@ -218,6 +227,48 @@ fn a_long_log_comes_in_parts_and_in_order() {
     }
     net.agree(&[0, 1]);
     assert_eq!(net.sent.len(), count);
+}
+
+/// Decision D13. A peer ends the stream if a message is too long.
+#[test]
+fn the_largest_ops_fit_in_a_message() {
+    let mut net = Net::new(&writers(2), &[0]);
+    let long = |n: usize, text: &str| text.repeat(n);
+    let at = |i: usize| path(&format!("{i:04}{}", long(204, "/abcd")));
+    let mut versions = Vec::new();
+    for i in 0..2 * MAX_OPS {
+        let node = net.nodes.get_mut(&0).unwrap();
+        let kind = OpKind::Move {
+            from: at(i),
+            to: at(i + 1),
+            content: content("1"),
+        };
+        let mut write = local_write(0, kind, std::mem::take(&mut versions));
+        write.author = Author {
+            person: long(Op::MAX_NAME, "p"),
+            agent: long(Op::MAX_NAME, "a"),
+            session: Some(long(Op::MAX_NAME, "s")),
+            client: Some(long(Op::MAX_NAME, "c")),
+        };
+        write.why = Some(long(Op::MAX_WHY, "w"));
+        write.reference = Some(long(Op::MAX_REFERENCE, "r"));
+        let (_, effects) = node.engine.write(NOON, write).unwrap();
+        versions = heads(node.state(), &delete(at(i + 1).as_str()));
+        net.act(0, effects);
+    }
+    net.up(0, 0, 1, 1);
+    let (mut count, mut longest) = (0, 0);
+    while let Some((_, link, msg)) = net.wire.pop_front() {
+        let len = postcard::to_stdvec(&msg).unwrap().len();
+        assert!(len <= MAX_MSG, "{len}");
+        longest = len.max(longest);
+        if let Msg::Ops(ops) = msg {
+            count += ops.len();
+            net.step(0, 0, Event::Msg(link, Msg::Ack));
+        }
+    }
+    assert_eq!(count, 2 * MAX_OPS);
+    assert!(longest > MAX_MSG / 2, "{longest}");
 }
 
 #[test]
@@ -400,14 +451,15 @@ mod a_restored_backup {
     fn a_device_does_not_write_until_it_has_its_own_ops() {
         let (mut net, backup) = wrote_three_ops();
         net.restart(0, backup);
-        assert!(!net.nodes[&0].engine.has_heard());
+        assert!(!net.nodes[&0].engine.has_heard_from_all());
         net.connect(2, 0, 1);
         // It hears that its log is longer than what it has.
         let at = net.wire.iter().position(|(to, ..)| *to == 0).unwrap();
         let (_, link, msg) = net.wire.remove(at).unwrap();
         net.step(0, 0, Event::Msg(link, msg));
         let node = net.nodes.get_mut(&0).unwrap();
-        assert!(node.engine.has_heard());
+        // There is also device 2, which may know more.
+        assert!(!node.engine.has_heard_from_all());
         let refused = node
             .engine
             .write(NOON, local_write(0, put("a.md", "4"), vec![]));
@@ -421,6 +473,26 @@ mod a_restored_backup {
         net.run();
         net.agree(&[0, 1]);
         assert_eq!(net.state(1).frontier()[&key(0).id()][0].seq, 4);
+    }
+
+    #[test]
+    fn it_knows_when_all_others_have_said_what_they_have() {
+        let mut members = writers(4);
+        members.remove(key(3).id(), None);
+        let mut net = Net::new(&members, &[0]);
+        let heard = |net: &Net| net.nodes[&0].engine.has_heard_from_all();
+        for n in [1, 2] {
+            net.ends.insert(Link(n.into()), [0, n]);
+            net.step(0, 0, Event::Up(Link(n.into()), key(n).id()));
+            assert!(!heard(&net));
+            net.step(0, 0, Event::Msg(Link(n.into()), Msg::Have(BTreeMap::new())));
+        }
+        assert!(heard(&net));
+        assert!(
+            Net::new(&writers(1), &[0]).nodes[&0]
+                .engine
+                .has_heard_from_all()
+        );
     }
 
     /// It wrote before it met anyone. Whichever branch is longer, both end up everywhere.
@@ -587,6 +659,23 @@ mod content {
         assert_eq!(net.nodes[&0].engine.wake_at(), Some(now + 100));
     }
 
+    /// There can be many of them, and some may be gone for good.
+    #[test]
+    fn an_old_version_is_asked_for_less_and_less_often() {
+        let (mut net, mut writer, _) = wrote("1");
+        let gone = writer.write(delete("a.md"));
+        net.step(0, 0, Event::Msg(Link(2), Msg::Ops(vec![gone])));
+        let (mut now, mut wait) = (0, 0);
+        for _ in 0..20 {
+            net.step(0, now, Event::Fetched(content("1"), Fetched::Nothing));
+            let at = net.nodes[&0].engine.wake_at().unwrap();
+            (now, wait) = (at, at - now);
+            net.step(0, now, Event::Tick);
+        }
+        assert_eq!(wait, 3_600_000);
+        assert_eq!(old_fetches(&mut net).len(), 20);
+    }
+
     #[test]
     fn a_new_peer_is_asked_at_once() {
         let (mut net, ..) = wrote("1");
@@ -657,21 +746,87 @@ mod content {
         assert!(net.nodes[&0].engine.has(&script));
     }
 
+    fn old_fetches(net: &mut Net) -> Vec<(Content, DeviceId)> {
+        std::mem::take(&mut net.nodes.get_mut(&0).unwrap().old_fetches)
+    }
+
+    /// Device 2 may be the only one that has it, and it can be gone tomorrow.
     #[test]
-    fn what_was_replaced_is_not_asked_for_again() {
+    fn what_was_replaced_is_asked_for_after_the_rest() {
         let (mut net, mut writer, _) = wrote("1");
         net.step(0, 0, Event::Fetched(content("1"), Fetched::Nothing));
-        let next = writer.write(put("a.md", "2"));
-        net.step(0, 0, Event::Msg(Link(2), Msg::Ops(vec![next])));
         fetches(&mut net);
+        // The first two of these are old when they arrive.
+        let ops = ["2", "3", "4"].map(|text| writer.write(put("a.md", text)));
+        net.step(0, 0, Event::Msg(Link(2), Msg::Ops(ops.to_vec())));
+        let by = key(2).id();
+        assert_eq!(fetches(&mut net)[0].0, content("4"));
+        assert_eq!(
+            old_fetches(&mut net),
+            [(content("2"), by), (content("3"), by)]
+        );
+        // Nobody is getting this one now, and when its time comes, it can wait as well.
         net.step(0, 100, Event::Tick);
         assert_eq!(fetches(&mut net), []);
-        assert_eq!(net.nodes[&0].engine.wanted(), 1);
+        assert_eq!(old_fetches(&mut net), [(content("1"), by)]);
+        let counts = |net: &Net| {
+            let engine = &net.nodes[&0].engine;
+            (engine.wanted(), engine.wanted_for_history())
+        };
+        assert_eq!(counts(&net), (1, 3));
+        for text in ["1", "2", "3", "4"] {
+            net.step(0, 100, Event::Fetched(content(text), Fetched::All));
+            assert!(net.nodes[&0].engine.has(&content(text)));
+        }
+        assert_eq!(counts(&net), (0, 0));
+    }
+
+    /// Someone has restored it, so it no longer waits behind all other old versions.
+    #[test]
+    fn an_old_version_that_is_needed_again_is_asked_for_at_once() {
+        let (mut net, mut writer, _) = wrote("1");
+        let ops = [writer.write(put("a.md", "2")), writer.write(delete("a.md"))];
+        net.step(0, 0, Event::Msg(Link(2), Msg::Ops(ops.to_vec())));
+        fetches(&mut net);
+        assert_eq!(old_fetches(&mut net), [(content("2"), key(2).id())]);
+        let again = writer.write(put("b.md", "2"));
+        net.step(0, 0, Event::Msg(Link(2), Msg::Ops(vec![again])));
+        assert_eq!(fetches(&mut net).len(), 1);
+        // Both tries end at some point. One that worked is enough.
+        net.step(0, 5, Event::Fetched(content("2"), Fetched::All));
+        net.step(0, 6, Event::Fetched(content("2"), Fetched::Nothing));
+        assert!(net.nodes[&0].engine.has(&content("2")));
+    }
+
+    /// Otherwise a reader could fill our disk.
+    #[test]
+    fn what_does_not_count_is_not_asked_for() {
+        let mut reader = Device::new(1, &writers(3));
+        let ops = ["1", "2", "3"].map(|text| reader.write(put("a.md", text)));
+        let mut net = Net::new(&writers(3), &[0]);
+        net.up(0, 0, 2, 2);
+        net.step(0, 0, Event::Msg(Link(2), Msg::Ops(ops[..2].to_vec())));
+        assert_eq!(fetches(&mut net).len(), 1);
+        assert_eq!(old_fetches(&mut net).len(), 1);
+        for text in ["1", "2"] {
+            net.step(0, 0, Event::Fetched(content(text), Fetched::Nothing));
+        }
+
+        // Only the first one was in time.
+        let mut members = writers(3);
+        members.bind(key(1).id(), member(1, Role::Reader(Some(tip(&ops[0])))));
+        net.step(0, 0, Event::Members(members));
+        net.step(0, 0, Event::Msg(Link(2), Msg::Ops(ops[2..].to_vec())));
+        net.step(0, 100, Event::Tick);
+        assert_eq!(fetches(&mut net), [(content("1"), vec![key(2).id()])]);
+        assert_eq!(old_fetches(&mut net), []);
+        let engine = &net.nodes[&0].engine;
+        assert_eq!((engine.wanted(), engine.wanted_for_history()), (1, 0));
     }
 
     /// It is still needed for the other one.
     #[test]
-    fn what_two_files_hold_is_asked_for_until_both_are_replaced() {
+    fn what_two_files_hold_comes_first_until_both_are_replaced() {
         let (mut net, mut writer, _) = wrote("1");
         net.step(0, 0, Event::Fetched(content("1"), Fetched::Nothing));
         fetches(&mut net);
@@ -679,6 +834,7 @@ mod content {
         net.step(0, 0, Event::Msg(Link(2), Msg::Ops(ops.to_vec())));
         net.step(0, 100, Event::Tick);
         assert_eq!(fetches(&mut net).len(), 1);
+        assert_eq!(old_fetches(&mut net), []);
     }
 
     #[test]
@@ -689,10 +845,12 @@ mod content {
         assert!(net.nodes[&0].engine.has(&content("1")));
 
         // After a crash, some of it can be gone, so the store has to look.
+        net.write(0, put("a.md", "2"));
         let disk = net.disk(0);
         net.restart(0, disk);
         let at = net.nodes[&0].engine.wake_at().unwrap();
         net.step(0, at, Event::Tick);
-        assert_eq!(fetches(&mut net), [(content("1"), vec![])]);
+        assert_eq!(fetches(&mut net), [(content("2"), vec![])]);
+        assert_eq!(old_fetches(&mut net), [(content("1"), key(0).id())]);
     }
 }

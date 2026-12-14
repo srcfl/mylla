@@ -10,6 +10,10 @@ use mylla_core::{op::DeviceKey, proto::ALPN};
 use super::{SyncError, fetch};
 use crate::config::{Config, Lookup, Relay};
 
+/// How much a device can send before we have read it, on one connection. Enough for a gigabit line
+/// with an answer after 130 ms, and a bound on what a broken one can make us hold (decision D13).
+const RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
+
 /// Opens the endpoint. It looks for devices in `known` first.
 pub(super) async fn bind(
     key: &DeviceKey,
@@ -24,7 +28,8 @@ pub(super) async fn bind(
     };
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(fetch::MAX_STREAMS))
-        .max_concurrent_uni_streams(VarInt::from_u32(0));
+        .max_concurrent_uni_streams(VarInt::from_u32(0))
+        .receive_window(VarInt::from_u32(RECEIVE_WINDOW));
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(&key.to_bytes()))
         .alpns(vec![ALPN.to_vec()])

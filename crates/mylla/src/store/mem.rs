@@ -49,10 +49,10 @@ impl ContentStore for MemStore {
     }
 
     async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()> {
-        let request = transfer::Request::read(to, from).await?;
+        let request = transfer::Request::read(from).await?;
         let blob = self.blobs().get(&request.id()).cloned();
         match blob {
-            Some(blob) => request.answer(&ReadonlyMemStore::new([blob])).await,
+            Some(blob) => request.answer(to, &ReadonlyMemStore::new([blob])).await,
             None => Ok(()),
         }
     }

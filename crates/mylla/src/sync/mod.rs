@@ -98,6 +98,7 @@ impl Node {
         let endpoint = endpoint::bind(&key, config, known.clone()).await?;
         let context = Context {
             peers: Arc::new(Peers::new(key.id())),
+            first_write_wait: config.first_write_wait(),
             key,
             changed: watch::Sender::new(()),
             cancel: CancellationToken::new(),
@@ -265,7 +266,8 @@ impl Shared {
             Ok(Ok(open)) => self.folders().get(&open.folder()).cloned(),
             _ => None,
         };
-        // We look at this for each blob, so that a device that was removed gets no more of them.
+        // We look at this for each blob, and stop in the middle of one, so that a device that was
+        // removed gets no more of them.
         let folder = folder.filter(|folder| folder.is_for(device));
         match (open, folder) {
             (Ok(Ok(Open::Folder(_))), Some(folder)) => {
@@ -274,10 +276,13 @@ impl Shared {
                     return session.run(self.next_link(), device, to, from).await;
                 }
             }
-            (Ok(Ok(Open::Blob { is_urgent, .. })), Some(folder)) => {
-                let _ = to.set_priority(i32::from(is_urgent));
-                if let Err(error) = folder.store().serve(to, from).await {
-                    debug!(%device, %error, "a blob was not sent");
+            (Ok(Ok(Open::Blob { priority, .. })), Some(folder)) => {
+                let _ = to.set_priority(priority as i32);
+                select! {
+                    sent = folder.store().serve(to, from) => if let Err(error) = sent {
+                        debug!(%device, %error, "a blob was not sent");
+                    },
+                    () = folder.until_not_for(device) => {}
                 }
                 return;
             }
@@ -394,12 +399,31 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{io, path::Path};
 
-    use mylla_core::op::Genesis;
+    use mylla_core::{
+        id::OpId,
+        member::{Member, MemberSet, Role},
+        op::{Author, Genesis, OpKind, Precision},
+        path::RelPath,
+        state::LocalWrite,
+    };
 
     use super::*;
     use crate::store::MemStore;
+
+    fn key(n: u8) -> DeviceKey {
+        DeviceKey::from_bytes(&[n; 32])
+    }
+
+    fn genesis() -> Genesis {
+        Genesis {
+            v: 1,
+            owner: key(1).id(),
+            name: "notes".into(),
+            nonce: [0; 16],
+        }
+    }
 
     async fn open(node: &Node, path: &Path) -> Result<Folder, SyncError> {
         // The thread of the folder may need a moment to end.
@@ -412,24 +436,87 @@ mod tests {
         node.open_folder(index, Arc::new(MemStore::default())).await
     }
 
-    /// A folder closes itself if its index fails.
+    /// A folder closes itself if its index fails, or if there is a bug.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_folder_that_closed_can_be_opened_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
-        let key = DeviceKey::from_bytes(&[1; 32]);
-        let genesis = Genesis {
-            v: 1,
-            owner: key.id(),
-            name: "notes".into(),
-            nonce: [0; 16],
-        };
-        drop(Index::create(&path, &genesis).unwrap());
-        let node = Node::start(key, &Config::local()).await.unwrap();
+        drop(Index::create(&path, &genesis()).unwrap());
+        let node = Node::start(key(1), &Config::local()).await.unwrap();
         let folder = open(&node, &path).await.unwrap();
         folder.close();
         let again = open(&node, &path).await.unwrap();
         assert!(matches!(folder.view(|_| ()).await, Err(SyncError::Closed)));
         again.view(|_| ()).await.unwrap();
+
+        let panicked = again.view(|_| panic!("this is part of the test")).await;
+        assert!(matches!(panicked, Err::<(), _>(SyncError::Closed)));
+        let again = open(&node, &path).await.unwrap();
+        again.view(|_| ()).await.unwrap();
+    }
+
+    async fn write(folder: &Folder, name: &str) -> OpId {
+        let content = folder.store().import(Box::new(io::empty()), false);
+        let write = LocalWrite {
+            kind: OpKind::Put {
+                path: RelPath::parse(name).unwrap(),
+                content: content.await.unwrap(),
+            },
+            base: Vec::new(),
+            author: Author::default(),
+            precision: Precision::Exact,
+            why: None,
+            reference: None,
+        };
+        folder.write(write).await.unwrap()
+    }
+
+    /// Spec §4.2, step 4. Both devices go on running, and only one knows where the other one is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_connection_is_replaced() {
+        let mut members = MemberSet::new(&genesis());
+        for n in [1, 2] {
+            let member = Member {
+                role: Role::Writer,
+                person: String::new(),
+                agent: String::new(),
+            };
+            members.bind(key(n).id(), member);
+        }
+        let mut devices = Vec::new();
+        for n in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("index.db");
+            drop(Index::create(&path, &genesis()).unwrap());
+            let node = Node::start(key(n), &Config::local()).await.unwrap();
+            let folder = open(&node, &path).await.unwrap();
+            folder.add_members(members.clone()).await.unwrap();
+            devices.push((node, folder, dir));
+        }
+        let [(a, folder, _), (b, other, _)] = &devices[..] else {
+            unreachable!()
+        };
+        a.add_address(b.address());
+
+        let mut changes = other.changes();
+        // Whichever side it is that ends the connection.
+        for (i, side) in [a, b, a, b].into_iter().enumerate() {
+            let op = write(folder, &format!("{i}.md")).await;
+            let arrives = async {
+                while !other
+                    .view(move |e| e.state().op(&op).is_some())
+                    .await
+                    .unwrap()
+                {
+                    changes.changed().await.unwrap();
+                }
+            };
+            let arrives = timeout(Duration::from_secs(20), arrives).await;
+            arrives.unwrap_or_else(|_| panic!("{i}: it never came"));
+            let device = [a.id(), b.id()].into_iter().find(|id| *id != side.id());
+            let connection = side.0.context.peers.get(device.unwrap()).unwrap();
+            connection.close(DONE, b"");
+            connection.closed().await;
+        }
     }
 }

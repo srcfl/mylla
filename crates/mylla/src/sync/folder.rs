@@ -14,7 +14,7 @@ use mylla_core::{
     id::{DeviceId, FolderId, OpId},
     member::MemberSet,
     op::DeviceKey,
-    proto::{MAX_MSG, Msg},
+    proto::{MAX_MSG, Msg, Priority},
     state::{DraftError, LocalWrite},
 };
 use tokio::{
@@ -39,20 +39,23 @@ use crate::{
 
 /// A file up to this size goes before larger ones.
 const SMALL: u64 = 1024 * 1024;
-/// How many files to fetch at a time.
-const SMALL_AT_A_TIME: usize = 16;
-const LARGE_AT_A_TIME: usize = 2;
+/// How many files by one device to fetch at a time, whoever sends them. If nobody does, only the
+/// files of that device have to wait.
+fn at_a_time(priority: Priority) -> usize {
+    match priority {
+        Priority::Old => 4,
+        Priority::Large => 2,
+        Priority::Urgent => 16,
+    }
+}
 /// Messages that a peer has not read yet. The engine sends fewer, unless the peer asks for more than
 /// it reads. Then the stream ends.
 const OUTBOX: usize = 64;
 const COMMANDS: usize = 64;
-/// How long the first write waits to hear from a peer. If this device went back to a backup, a peer
-/// has its later ops (decision D8).
-const GRACE: Duration = Duration::from_secs(2);
 /// How long a write waits for ops of this device that a peer has.
 const CATCH_UP: Duration = Duration::from_secs(10);
-/// Ops go before all blobs, and urgent blobs before the others.
-const OPS_FIRST: i32 = 2;
+/// Ops go before all blobs.
+const OPS_FIRST: i32 = Priority::Urgent as i32 + 1;
 
 /// A folder that is being kept the same on all its devices. Cheap to clone.
 #[derive(Clone)]
@@ -65,9 +68,8 @@ struct Shared {
     commands: mpsc::Sender<Command>,
     members: watch::Sender<MemberSet>,
     changes: watch::Sender<u64>,
-    small: Semaphore,
-    large: Semaphore,
-    opened: Instant,
+    /// When the first write no longer waits for what other devices have.
+    write_at: Instant,
     cancel: CancellationToken,
 }
 
@@ -76,6 +78,8 @@ struct Shared {
 pub(super) struct Context {
     pub key: DeviceKey,
     pub peers: Arc<Peers>,
+    /// See [`Config::first_write_wait`](crate::config::Config::first_write_wait).
+    pub first_write_wait: Duration,
     /// Told when a folder has other members.
     pub changed: watch::Sender<()>,
     pub cancel: CancellationToken,
@@ -110,15 +114,14 @@ impl Folder {
             commands,
             members: watch::Sender::new(engine.state().members().clone()),
             changes: watch::Sender::new(0),
-            small: Semaphore::new(SMALL_AT_A_TIME),
-            large: Semaphore::new(LARGE_AT_A_TIME),
-            opened: Instant::now(),
+            write_at: Instant::now() + context.first_write_wait,
             cancel: context.cancel.clone(),
         }));
         let driver = Driver {
             folder: folder.clone(),
             engine,
             links: BTreeMap::new(),
+            turns: BTreeMap::new(),
             start: Instant::now(),
             handle: Handle::current(),
             context: context.clone(),
@@ -171,16 +174,20 @@ impl Folder {
         self.view(|_| ()).await
     }
 
-    /// Makes an op of a change on this device, and sends it to all peers. Import the content into
-    /// the [`store`](Self::store) first.
+    /// Makes an op of a change on this device, and sends it to all peers.
+    ///
+    /// Import the content into the [`store`](Self::store) first. If it is not there, as can be with
+    /// an older version, it is fetched, and without it there is no op.
     pub async fn write(&self, write: LocalWrite) -> Result<OpId, SyncError> {
-        let mut changes = self.changes();
-        let (opened, me) = (self.0.opened, self.0.peers.me());
-        while self.has_other_members(me)
-            && Instant::now() < opened + GRACE
-            && !self.view(Engine::has_heard).await?
+        if let Some(content) = write.kind.content()
+            && !self.0.store.missing(content).await?.is_empty()
         {
-            let _ = timeout_at(opened + GRACE, changes.changed()).await;
+            self.repair(content).await?;
+        }
+        let mut changes = self.changes();
+        let write_at = self.0.write_at;
+        while Instant::now() < write_at && !self.view(Engine::has_heard_from_all).await? {
+            let _ = timeout_at(write_at, changes.changed()).await;
         }
         let deadline = Instant::now() + CATCH_UP;
         loop {
@@ -197,13 +204,18 @@ impl Folder {
         }
     }
 
-    fn has_other_members(&self, me: DeviceId) -> bool {
-        self.0.members.borrow().devices().any(|device| device != me)
-    }
-
     /// Whether the device may have anything of this folder now.
     pub(super) fn is_for(&self, device: DeviceId) -> bool {
         !self.is_closed() && self.has_member(device)
+    }
+
+    /// Returns when the device may no longer have anything of this folder.
+    pub(super) async fn until_not_for(&self, device: DeviceId) {
+        let mut members = self.0.members.subscribe();
+        select! {
+            _ = members.wait_for(|members| !members.is_member(device)) => {}
+            () = self.0.cancel.cancelled() => {}
+        }
     }
 
     fn has_member(&self, device: DeviceId) -> bool {
@@ -219,8 +231,7 @@ impl Folder {
     }
 
     /// Returns a whole file, if it is not larger than `max`. What is missing or damaged is fetched
-    /// from the connected devices. They have it if it is the latest version, and may have an older
-    /// one.
+    /// from the connected devices.
     pub async fn read(&self, content: &Content, max: u64) -> Result<Bytes, SyncError> {
         match self.0.store.read(content, max).await {
             Err(StoreError::Missing(_) | StoreError::Content(_)) => {}
@@ -231,9 +242,13 @@ impl Folder {
     }
 
     /// Fetches what is missing or damaged of a file. Reads all of it to find out.
+    ///
+    /// Goes on for as long as anything comes. A device that does not answer holds this up for 10 to
+    /// 20 seconds, or for up to a minute if it stops in the middle of a chunk.
     pub async fn repair(&self, content: &Content) -> Result<(), SyncError> {
         let from = self.0.peers.devices();
-        match self.fetch(content, true, true, &from).await? {
+        let fetched = self.fetch(content, true, Priority::Urgent, &from);
+        match fetched.await? {
             Fetched::All => Ok(()),
             Fetched::Some | Fetched::Nothing => Err(SyncError::NotThere),
         }
@@ -243,19 +258,21 @@ impl Folder {
         &self,
         content: &Content,
         repair: bool,
-        is_urgent: bool,
+        priority: Priority,
         from: &[DeviceId],
     ) -> Result<Fetched, StoreError> {
         let Shared {
             id, store, peers, ..
         } = &*self.0;
         let from = from.iter().filter(|device| self.has_member(**device));
-        let connections = from.filter_map(|device| peers.get(*device));
-        let sources = connections.map(|connection| {
+        let mut from: Vec<_> = from.filter_map(|device| peers.requests(*device)).collect();
+        from.sort_by_key(|(_, requests)| requests.is_slow());
+        let sources = from.into_iter().map(|(connection, requests)| {
             Arc::new(fetch::Peer {
                 connection,
+                requests,
                 folder: *id,
-                is_urgent,
+                priority,
             }) as Arc<dyn Source>
         });
         fetch::fetch(&**store, content, repair, &sources.collect::<Vec<_>>()).await
@@ -303,10 +320,21 @@ struct Driver {
     folder: Folder,
     engine: Engine<Index>,
     links: BTreeMap<Link, mpsc::Sender<Msg>>,
+    /// Who may fetch a file now, for each device that wrote files.
+    turns: BTreeMap<(DeviceId, Priority), Arc<Semaphore>>,
     /// The zero of the engine's clock.
     start: Instant,
     handle: Handle,
     context: Context,
+}
+
+/// Also when the thread panics. Until this, the folder cannot be opened again.
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.folder.close();
+        // Nobody has to connect for it any more.
+        self.context.changed.send_replace(());
+    }
 }
 
 impl Driver {
@@ -320,9 +348,6 @@ impl Driver {
                 break;
             }
         }
-        self.folder.close();
-        // Nobody has to connect for it any more.
-        self.context.changed.send_replace(());
     }
 
     async fn next(&self, inbox: &mut mpsc::Receiver<Command>) -> Option<Command> {
@@ -406,22 +431,31 @@ impl Driver {
                 }
                 // Without its sender, the session ends.
                 Effect::Close(link) => drop(self.links.remove(&link)),
-                Effect::Fetch { content, from } => self.fetch(content, from),
+                Effect::Fetch {
+                    content,
+                    by,
+                    is_old,
+                    from,
+                } => {
+                    let priority = match is_old {
+                        true => Priority::Old,
+                        false if content.size <= SMALL => Priority::Urgent,
+                        false => Priority::Large,
+                    };
+                    self.fetch(content, by, priority, from);
+                }
             }
         }
         Ok(())
     }
 
-    fn fetch(&self, content: Content, from: Vec<DeviceId>) {
-        let folder = self.folder.clone();
+    fn fetch(&mut self, content: Content, by: DeviceId, priority: Priority, from: Vec<DeviceId>) {
+        let turns = self.turns.entry((by, priority));
+        let turns = turns.or_insert_with(|| Arc::new(Semaphore::new(at_a_time(priority))));
+        let (turns, folder) = (turns.clone(), self.folder.clone());
         let fetch = async move {
-            let is_small = content.size <= SMALL;
-            let lane = match is_small {
-                true => &folder.0.small,
-                false => &folder.0.large,
-            };
-            let _turn = lane.acquire().await;
-            let fetched = folder.fetch(&content, false, is_small, &from).await;
+            let _turn = turns.acquire().await;
+            let fetched = folder.fetch(&content, false, priority, &from).await;
             let fetched = fetched.unwrap_or_else(|error| {
                 warn!(folder = %folder.id(), %error, "cannot fetch a file");
                 Fetched::Nothing

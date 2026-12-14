@@ -15,13 +15,17 @@ use tokio::time::{Instant, timeout};
 
 use super::{Result, StoreError};
 
-/// How long a peer may take to say anything.
+/// How long a peer may take to say whether it has a blob.
+pub(crate) const ANSWER: Duration = Duration::from_secs(10);
+/// How long it may take to send its request, or a blob of no size.
 const PATIENCE: Duration = Duration::from_secs(30);
 /// A peer that sends fewer bytes in a second than this is of no use.
 const SLOWEST: u64 = 8 * 1024;
+/// The longest request. One for a whole blob has the kind, the hash and a few bytes more.
+const MAX_REQUEST: usize = 64;
 
 /// Asks a peer for a blob. Returns `None` if the peer does not have it. Refuses one longer than
-/// `max`.
+/// `max`. Ends with an error if the peer takes too long.
 pub async fn request(
     to: SendStream,
     from: RecvStream,
@@ -45,7 +49,7 @@ pub async fn request(
             _ => unreachable!("the request is for one whole blob"),
         }
     };
-    let Some((blob, size)) = timeout(PATIENCE, header).await.map_err(failed)?? else {
+    let Some((blob, size)) = timeout(ANSWER, header).await.map_err(failed)?? else {
         return Ok(None);
     };
     if size > max {
@@ -62,33 +66,79 @@ pub async fn request(
 }
 
 /// What a peer asked for with [`request`].
-pub(super) struct Request {
-    streams: StreamPair,
-    request: GetRequest,
-}
+pub(super) struct Request(GetRequest);
 
 impl Request {
-    pub(super) async fn read(to: SendStream, from: RecvStream) -> Result<Self> {
-        // The number only shows up in events, and nobody listens to these.
-        let mut streams = StreamPair::new(0, from, to, EventSender::DEFAULT);
-        let request = timeout(PATIENCE, streams.read_request()).await;
-        match request.map_err(failed)?.map_err(failed)? {
-            protocol::Request::Get(request) => Ok(Self { streams, request }),
-            // Least of all a push, which would write to our store.
-            _ => Err(failed("a peer may only ask for blobs")),
+    /// Refuses a long request without reading all of it, since a peer can send many at once
+    /// (decision D13).
+    pub(super) async fn read(mut from: RecvStream) -> Result<Self> {
+        let request = timeout(PATIENCE, from.read_to_end(MAX_REQUEST)).await;
+        Self::parse(request.map_err(failed)?.map_err(failed)?.into()).await
+    }
+
+    /// Takes only a request for one whole blob. With one for a list and all that is in it, the peer
+    /// would get many blobs, and we look only once whether it may have them. Least of all may it
+    /// push one into our store.
+    async fn parse(mut request: Bytes) -> Result<Self> {
+        match protocol::Request::read_async(&mut request).await {
+            Ok((protocol::Request::Get(request), _))
+                if request == GetRequest::blob(request.hash) =>
+            {
+                Ok(Self(request))
+            }
+            Ok(_) => Err(failed("a peer may only ask for one whole blob")),
+            Err(error) => Err(failed(error)),
         }
     }
 
     pub(super) fn id(&self) -> Hash {
-        Hash(*self.request.hash.as_bytes())
+        Hash(*self.0.hash.as_bytes())
     }
 
-    pub(super) async fn answer(self, blobs: &Store) -> Result<()> {
-        let answer = handle_get(self.streams, blobs.clone(), self.request);
+    pub(super) async fn answer(self, to: SendStream, blobs: &Store) -> Result<()> {
+        // All of the request was read. The number only shows up in events, and nobody listens to
+        // these.
+        let streams = StreamPair::new(0, Bytes::new(), to, EventSender::DEFAULT);
+        let answer = handle_get(streams, blobs.clone(), self.0);
         answer.await.map_err(failed)
     }
 }
 
 fn failed(error: impl Display) -> StoreError {
     StoreError::Transfer(format!("{error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh_blobs::protocol::{
+        ChunkRanges, ChunkRangesExt, GetManyRequest, ObserveRequest, PushRequest,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_peer_can_only_ask_for_one_whole_blob() {
+        let hash = iroh_blobs::Hash::new(b"a blob");
+        let parse = async |request: protocol::Request| {
+            let bytes = postcard::to_stdvec(&request).unwrap();
+            Request::parse(bytes.into()).await
+        };
+        let blob = GetRequest::blob(hash);
+        assert!(postcard::to_stdvec(&blob).unwrap().len() < MAX_REQUEST);
+        let request = parse(blob.into()).await.unwrap();
+        assert_eq!(request.id(), Hash::of(b"a blob"));
+
+        let part = GetRequest::blob_ranges(hash, ChunkRanges::chunk(0));
+        let push = PushRequest::new(hash, GetRequest::blob(hash).ranges);
+        for request in [
+            GetRequest::all(hash).into(),
+            part.into(),
+            push.into(),
+            GetManyRequest::from_iter([hash]).into(),
+            ObserveRequest::new(hash).into(),
+        ] {
+            let name = format!("{request:?}");
+            assert!(parse(request).await.is_err(), "{name}");
+        }
+    }
 }

@@ -71,11 +71,12 @@ impl Peer {
         key(self.n).id()
     }
 
-    /// The contents of all files that it should have.
-    fn latest(&self) -> impl Iterator<Item = Content> {
+    /// The contents that it should have: of all files, and of all that they were before.
+    fn contents(&self) -> BTreeSet<Content> {
         let paths = PATHS.map(path).into_iter();
-        let heads = paths.flat_map(|path| self.state().heads(&path));
-        heads.filter_map(|head| head.content)
+        let history = paths.flat_map(|path| self.state().history(&path));
+        let counts = history.filter(|entry| entry.counts);
+        counts.filter_map(|entry| entry.version.content).collect()
     }
 }
 
@@ -119,6 +120,8 @@ struct World {
     wires: BTreeMap<Link, Wire>,
     fetches: Vec<Fetch>,
     written: Vec<SignedOp>,
+    /// Who wrote which content.
+    contents: BTreeSet<(DeviceId, Content)>,
     /// Ops that were on a disk before it was replaced by its backup.
     rolled_back: BTreeSet<OpId>,
     /// The last op that counts, of devices that may no longer write.
@@ -156,6 +159,7 @@ impl World {
             wires: BTreeMap::new(),
             fetches: Vec::new(),
             written: Vec::new(),
+            contents: BTreeSet::new(),
             rolled_back: BTreeSet::new(),
             stopped: BTreeMap::new(),
             lost: BTreeSet::new(),
@@ -255,7 +259,16 @@ impl World {
                     let end = self.end(i, link);
                     self.leave(link, end);
                 }
-                Effect::Fetch { content, from } => {
+                Effect::Fetch {
+                    content,
+                    by,
+                    is_old,
+                    from,
+                } => {
+                    if is_old {
+                        self.saw("old version");
+                    }
+                    assert!(self.contents.contains(&(by, content)));
                     let members = self.peers[i].state().members();
                     assert!(from.iter().all(|device| members.is_member(*device)));
                     let fetch = Fetch {
@@ -486,6 +499,8 @@ impl World {
             ..
         } = &mut self.peers[i];
         blobs.extend(kind.content());
+        self.contents
+            .extend(kind.content().map(|content| (key(*n).id(), *content)));
         let effects = match engine.write(*wall, local_write(*n, kind, base)) {
             Ok((id, effects)) => {
                 assert!(engine.store().has(id));
@@ -624,7 +639,8 @@ impl World {
             // What nobody has cannot come.
             let has_all = |i: &usize| {
                 let peer = &self.peers[*i];
-                let mut missing = peer.latest().filter(|content| !peer.engine.has(content));
+                let contents = peer.contents().into_iter();
+                let mut missing = contents.filter(|content| !peer.engine.has(content));
                 let has = |content: &Content| {
                     members
                         .iter()
@@ -685,7 +701,7 @@ impl World {
             assert_eq!(peer.state().tree(), state.tree());
             let stored = peer.disk().load();
             assert_eq!(stored.digest(), peer.state().digest());
-            for content in peer.latest() {
+            for content in peer.contents() {
                 let has_it = peer.blobs.contains(&content);
                 assert_eq!(has_it, peer.engine.has(&content));
                 // Others may have had its op in time, but not yet the file.
@@ -810,6 +826,7 @@ fn devices_agree_and_no_write_is_lost() {
         "crash",
         "lost file",
         "not there yet",
+        "old version",
     ] {
         let count = total.get(trouble).copied().unwrap_or_default();
         assert!(u64::from(count) > seeds / 20, "too kind: {total:?}");
