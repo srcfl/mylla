@@ -20,7 +20,7 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | Q3 | Name | "Mylla", a working name | The binary, the `mylla:` prefix, the protocol names and the state directory. Cheap now, expensive after the first real folder |
 | Q4 | Relays | n0's public relays, for development only. They see IP addresses, timing and volume, never content | Config: `relay = "default" \| "off" \| "<url>"` for our own `iroh-relay` |
 
-## New questions from the planning phase
+## New questions from planning and building
 
 | # | Question | Default in v0 | Why it matters |
 |---|---|---|---|
@@ -30,6 +30,7 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | Q8 | Where do two devices meet to pair when they share neither a LAN nor Myllra? | They don't. The CLI offers a ticket instead | The seed could host a small mailbox, which depends on Q1 |
 | Q9 | Does a Myllra sign-in count as human presence? | Only a browser sign-in that was just completed through `mylla login`, for 10 minutes. A stored agent key never counts | Otherwise, an agent could approve new agents |
 | Q10 | Retention of old content | 90 days, the spec's default. Ops are kept forever | Config: `retention_days`, 0 means forever |
+| Q11 | How large may a file be? | 64 GiB | Not config: `MAX_FILE` in `crates/mylla-core/src/chunk.rs`. All members need the same value. A larger limit lets a peer make us hold a larger chunk list in memory |
 
 ## Deviations from the spec
 

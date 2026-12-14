@@ -63,7 +63,7 @@ Edition 2024, `rust-version = "1.91"` (required by iroh).
 | Crate | Version | Use | Note |
 |---|---|---|---|
 | iroh | 1.7.0 | transport | default features use `ring` and the X25519MLKEM768 hybrid |
-| iroh-blobs | 0.105.0 | content store and transfer | only inside `store` |
+| iroh-blobs | 0.105.0 | content store and transfer | only inside `store`; default features off, `fs-store` on |
 | iroh-mdns-address-lookup | 0.6.1 | LAN discovery, LAN pairing | |
 | blake3 | 1.8.9 | hashes, key derivation | |
 | fastcdc | 5.0.0 | chunking, `v2020` | sizes must be even in 5.x |
@@ -274,20 +274,35 @@ pub fn merge3(path: &RelPath, base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeO
 ### 5.5 Content store (`mylla::store`)
 
 ~~~rust
+pub type Source = Box<dyn Read + Send>;
+
 #[async_trait]
 pub trait ContentStore: Send + Sync + 'static {
-    async fn import(&self, src: Source) -> Result<Content>;                 // chunk, hash, store
-    async fn missing(&self, c: &Content) -> Result<Vec<Hash>>;
-    async fn read(&self, c: &Content) -> Result<Bytes>;                     // size-limited by the caller
-    async fn export(&self, c: &Content, to: &mut File) -> Result<()>;       // verifies chunks and root
-    async fn fetch(&self, c: &Content, from: Vec<DeviceId>) -> Result<FetchStats>;
-    async fn retain(&self, live: BTreeSet<Hash>) -> Result<u64>;            // bytes freed
+    // Each backend:
+    async fn put(&self, blob: Bytes) -> Result<Hash>;
+    async fn get(&self, id: Hash, max: u64) -> Result<Option<Bytes>>;       // None if not all here
+    async fn has(&self, id: Hash) -> Result<bool>;
+    async fn flush(&self) -> Result<()>;                                    // survives kill -9
     async fn size(&self) -> Result<u64>;
+    // The same for all backends:
+    async fn import(&self, source: Source, exec: bool) -> Result<Content>;  // chunk, hash, store, flush
+    async fn missing(&self, c: &Content) -> Result<Vec<Hash>>;              // only the list, if that is missing
+    async fn export(&self, c: &Content, to: &mut dyn AsyncWrite) -> Result<()>;  // verifies chunks and root
+    async fn read(&self, c: &Content, max: u64) -> Result<Bytes>;
+    // To come, in Sync:
+    async fn fetch(&self, c: &Content, from: Vec<DeviceId>) -> Result<FetchStats>;
+    // To come, with retention (see section 9):
+    async fn retain(&self, live: BTreeSet<Hash>) -> Result<u64>;            // bytes freed
 }
 pub struct FetchStats { pub chunks: u64, pub bytes: u64, pub providers: u32 }
 ~~~
 
-`IrohStore` is one `iroh_blobs` fs store per folder. `MemStore` is for tests. Fetching an incomplete `Content` gets the chunk list first, then only missing chunks, split over providers (`SplitStrategy::Split`), with the op's writer tried first.
+`IrohStore` is one `iroh_blobs` fs store per folder. `MemStore` is for tests. Splitting and checking live in `mylla-core` (`chunk.rs`), so they do not depend on the backend. Fetching an incomplete `Content` gets the chunk list first, then only missing chunks, split over providers (`SplitStrategy::Split`), with the op's writer tried first.
+
+- An empty file has no chunks. Any other file under 16 KiB is one chunk.
+- A file is at most 64 GiB (`MAX_FILE`, a protocol constant). That bounds the chunk list, which is held in memory, to 128 MiB (D13). `ChunkList::max_len` gives the limit for one file. Ask it before fetching a list.
+- `import` returns when the content survives a crash of the process. iroh-blobs alone can lose blobs that it has acknowledged up to 500 ms earlier.
+- Storing a chunk again repairs a copy that was damaged on disk.
 
 iroh-blobs' default crash mode can lose recent blobs at power loss. We accept that: the op is durable, so at start a missing blob is imported again from the file on disk or fetched from a peer.
 
@@ -443,7 +458,8 @@ If time runs short, cut in this order: Git export, leases, `purge`, LAN discover
 ## 9. Known risks
 
 - **iroh-blobs is not called production quality by its authors.** Contained by D19, our own hash check at export, and refetch.
-- **Many small blob files.** 5 GB is roughly 60,000 to 80,000 chunks, and each chunk over 16 KiB is its own file. Measure in Scaffold. A custom backend is possible later (`Store::from_client`).
+- **Many small blob files.** Each chunk over 16 KiB is its own file. Measured once on the Linux build machine, in a debug build with optimized dependencies: 1 GiB of random data became 13,462 files. The import took 9 s, importing it again 7 s, and exporting it 9 s. Importing a 4 KiB file took 3 ms, so 10,000 small files take about 30 s. If that is too slow, flush once for many files. A custom backend is possible later (`Store::from_client`).
+- **Retention has no phase yet.** iroh-blobs 0.105 cannot delete a blob or collect garbage on demand. It only does so on a timer, with a callback that names what to keep. `retain` has to hand its live set to that callback. Until it exists, garbage collection is off and nothing is deleted.
 - **Plain editors.** An editor that loaded an old version and saves over a newer one looks like a normal edit. The overwritten version stays in history. Only the API can do better (D2).
 - **Members are trusted.** A member can write a script into the folder that someone else runs. Mylla shows who did it, but does not prevent it.
 - **8 GB build machine.** Two build jobs, and heavy tests one at a time.

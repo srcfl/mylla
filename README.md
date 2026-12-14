@@ -17,6 +17,18 @@ A live, attributed shared folder for agents and people. Working name; an extensi
 
 v0 is being built by Claude Code on Fredrik's Mac mini. See [docs/SPEC.md](docs/SPEC.md) for the full spec and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults taken on questions that are still open. Since 2026-12-14 the license is decided: AGPL-3.0, and the repo is public. Native passkeys (WebAuthn) in Mylla itself are wanted as a first-class part of v0, with Myllra/Google sign-in as an alternative.
 
+## Build and test
+
+You need a stable Rust toolchain, 1.91 or later.
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+There is no `mylla` command yet. So far, there is chunking and the content store. See [docs/PLAN.md](docs/PLAN.md) for the phases.
+
 ## License
 
 AGPL-3.0, open source from the start, the same license as Myllra. See [LICENSE](LICENSE).
