@@ -1,0 +1,10 @@
+# Decision D1 in docs/PLAN.md: the same events give the same state on every peer.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "random order; use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "random order; use BTreeSet" },
+    { path = "std::fs::File", reason = "mylla-core does no I/O" },
+]
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "the caller passes the time" },
+    { path = "std::time::Instant::now", reason = "the caller passes the time" },
+]

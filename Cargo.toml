@@ -1,0 +1,35 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "AGPL-3.0-only"
+repository = "https://github.com/srcfl/mylla"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Pinned to the versions that docs/PLAN.md §3 picked. Take a new crate's version from there.
+[workspace.dependencies]
+mylla-core = { path = "crates/mylla-core" }
+
+async-trait = "=0.1.92"
+blake3 = "=1.8.9"
+bytes = "=1.12.2"
+fastcdc = "=5.0.0"
+iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
+postcard = { version = "=1.2.0", features = ["use-std"] }
+proptest = "=1.12.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+tempfile = "=3.27.0"
+thiserror = "=2.0.21"
+tokio = "=1.54.2"
+unicode-normalization = "=0.1.26"
+
+# Chunking and hashing are far too slow without optimisation, also in tests.
+[profile.dev.package."*"]
+opt-level = 2
