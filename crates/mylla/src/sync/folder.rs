@@ -132,6 +132,10 @@ impl Folder {
         self.0.cancel.cancel();
     }
 
+    pub(super) fn is_closed(&self) -> bool {
+        self.0.cancel.is_cancelled()
+    }
+
     pub fn id(&self) -> FolderId {
         self.0.id
     }
@@ -197,12 +201,21 @@ impl Folder {
         self.0.members.borrow().devices().any(|device| device != me)
     }
 
-    pub(super) fn has_member(&self, device: DeviceId) -> bool {
+    /// Whether the device may have anything of this folder now.
+    pub(super) fn is_for(&self, device: DeviceId) -> bool {
+        !self.is_closed() && self.has_member(device)
+    }
+
+    fn has_member(&self, device: DeviceId) -> bool {
         self.0.members.borrow().is_member(device)
     }
 
-    pub(super) fn members(&self) -> Vec<DeviceId> {
-        self.0.members.borrow().devices().collect()
+    /// The devices to connect to for this folder.
+    pub(super) fn devices(&self) -> Vec<DeviceId> {
+        match self.is_closed() {
+            true => Vec::new(),
+            false => self.0.members.borrow().devices().collect(),
+        }
     }
 
     /// Returns a whole file, if it is not larger than `max`. What is missing or damaged is fetched
@@ -307,6 +320,9 @@ impl Driver {
                 break;
             }
         }
+        self.folder.close();
+        // Nobody has to connect for it any more.
+        self.context.changed.send_replace(());
     }
 
     async fn next(&self, inbox: &mut mpsc::Receiver<Command>) -> Option<Command> {

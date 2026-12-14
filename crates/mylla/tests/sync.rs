@@ -411,6 +411,25 @@ async fn a_small_file_arrives_within_a_second() {
     assert!(p50 < Duration::from_secs(1), "{p50:?}");
 }
 
+/// T2. All that comes is stored, so the store shows how much came.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_small_edit_only_the_changed_chunks_come() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    a.knows(&b);
+    let mut data = noise("edit", 30_000_000);
+    a.write("a.bin", &data).await.unwrap();
+    synced(&[&a, &b], 1).await;
+    let before = b.store.size().await.unwrap();
+    data.insert(15_000_000, b'x');
+    a.write("a.bin", &data).await.unwrap();
+    synced(&[&a, &b], 2).await;
+    let more = b.store.size().await.unwrap() - before;
+    println!("{more} bytes more");
+    // Two chunks, the chunk list, and some room for the database.
+    assert!(more < 2 * 256 * 1024 + 256 * 1024, "{more}");
+    assert_eq!(b.read("a.bin").await.unwrap(), data);
+}
+
 /// Spec §4.2: ops first, then small files, then the rest.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_files_do_not_hold_up_a_small_one() {

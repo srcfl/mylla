@@ -146,14 +146,16 @@ impl Node {
         store: Arc<dyn ContentStore>,
     ) -> Result<Folder, SyncError> {
         let folder = Folder::open(index, store, self.0.context.clone()).await?;
-        match self.0.folders().entry(folder.id()) {
+        {
+            let mut folders = self.0.folders();
+            let open = folders.get(&folder.id());
             // The index is locked while it is open, so this is another copy of the folder.
-            Entry::Occupied(_) => {
+            if open.is_some_and(|open| !open.is_closed()) {
                 folder.close();
                 return Err(SyncError::AlreadyOpen);
             }
-            Entry::Vacant(entry) => entry.insert(folder.clone()),
-        };
+            folders.insert(folder.id(), folder.clone());
+        }
         self.0.context.changed.send_replace(());
         Ok(folder)
     }
@@ -188,7 +190,7 @@ impl Shared {
     /// The folders that the device is a member of, as far as we know.
     fn shared_with(&self, device: DeviceId) -> Vec<Folder> {
         let folders = self.folders();
-        let shared = folders.values().filter(|folder| folder.has_member(device));
+        let shared = folders.values().filter(|folder| folder.is_for(device));
         shared.cloned().collect()
     }
 
@@ -264,7 +266,7 @@ impl Shared {
             _ => None,
         };
         // We look at this for each blob, so that a device that was removed gets no more of them.
-        let folder = folder.filter(|folder| folder.has_member(device));
+        let folder = folder.filter(|folder| folder.is_for(device));
         match (open, folder) {
             (Ok(Ok(Open::Folder(_))), Some(folder)) => {
                 // With many streams for one folder, a device could use up our memory.
@@ -291,7 +293,7 @@ impl Shared {
         let mut changed = self.context.changed.subscribe();
         loop {
             let mut wanted: BTreeSet<_> =
-                self.folders().values().flat_map(Folder::members).collect();
+                self.folders().values().flat_map(Folder::devices).collect();
             wanted.remove(&self.context.key.id());
             devices.retain(|device, _| wanted.contains(device));
             for device in wanted {
@@ -387,5 +389,47 @@ impl Drop for Session {
     fn drop(&mut self) {
         let mut running = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         running.remove(&self.folder.id());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use mylla_core::op::Genesis;
+
+    use super::*;
+    use crate::store::MemStore;
+
+    async fn open(node: &Node, path: &Path) -> Result<Folder, SyncError> {
+        // The thread of the folder may need a moment to end.
+        let index = loop {
+            match Index::open(path) {
+                Err(IndexError::InUse) => sleep(Duration::from_millis(5)).await,
+                index => break index?,
+            }
+        };
+        node.open_folder(index, Arc::new(MemStore::default())).await
+    }
+
+    /// A folder closes itself if its index fails.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_folder_that_closed_can_be_opened_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.db");
+        let key = DeviceKey::from_bytes(&[1; 32]);
+        let genesis = Genesis {
+            v: 1,
+            owner: key.id(),
+            name: "notes".into(),
+            nonce: [0; 16],
+        };
+        drop(Index::create(&path, &genesis).unwrap());
+        let node = Node::start(key, &Config::local()).await.unwrap();
+        let folder = open(&node, &path).await.unwrap();
+        folder.close();
+        let again = open(&node, &path).await.unwrap();
+        assert!(matches!(folder.view(|_| ()).await, Err(SyncError::Closed)));
+        again.view(|_| ()).await.unwrap();
     }
 }
