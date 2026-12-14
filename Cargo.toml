@@ -20,12 +20,16 @@ mylla-core = { path = "crates/mylla-core" }
 async-trait = "=0.1.92"
 blake3 = "=1.8.9"
 bytes = "=1.12.2"
+data-encoding = "=2.11.1"
+ed25519-dalek = "=3.0.0"
 fastcdc = "=5.0.0"
 iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
 postcard = { version = "=1.2.0", features = ["use-std"] }
 proptest = "=1.12.0"
+rand = "=0.10.5"
 # The database of iroh-blobs. Tests change its record of a crash.
 redb = "=4.6.0"
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 tempfile = "=3.27.0"
 thiserror = "=2.0.21"

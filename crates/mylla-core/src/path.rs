@@ -26,6 +26,27 @@ impl RelPath {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Puts `mark` before the extension, for the name of a conflict copy. If the result would be
+    /// too long, the name is cut, and if need be the file goes in a directory further up.
+    ///
+    /// `mark` is ASCII, short, and has no `/`.
+    pub(crate) fn with_mark(&self, mark: &str) -> Self {
+        let (mut dir, name) = self.0.rsplit_once('/').unwrap_or(("", &self.0));
+        let (stem, ext) = match name.rfind('.') {
+            // Not for `.gitignore`, nor for a dot in the middle of a sentence.
+            Some(dot) if dot > 0 && name.len() - dot <= 16 => name.split_at(dot),
+            _ => (name, ""),
+        };
+        let room = |dir: &str| Self::MAX_LEN.saturating_sub(dir.len() + 1 + mark.len() + ext.len());
+        while room(dir) < 4 {
+            dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+        }
+        let room = room(dir).min(Self::MAX_PART_LEN - mark.len() - ext.len());
+        let stem = &stem[..stem.floor_char_boundary(room)];
+        let slash = if dir.is_empty() { "" } else { "/" };
+        Self(format!("{dir}{slash}{stem}{mark}{ext}"))
+    }
 }
 
 /// Stricter than [`RelPath::parse`]: a peer has one way to write a path.
@@ -194,7 +215,44 @@ mod tests {
         assert!(decode("../x").is_err());
     }
 
+    #[test]
+    fn marks_go_before_the_extension() {
+        let marked = |path: &str| RelPath::parse(path).unwrap().with_mark(".conflict-x").0;
+        assert_eq!(marked("notes.md"), "notes.conflict-x.md");
+        assert_eq!(marked("a.b/notes.tar.gz"), "a.b/notes.tar.conflict-x.gz");
+        assert_eq!(marked("a.b/Makefile"), "a.b/Makefile.conflict-x");
+        assert_eq!(marked(".gitignore"), ".gitignore.conflict-x");
+        let sentence = "v1. The plan for next week";
+        assert_eq!(marked(sentence), format!("{sentence}.conflict-x"));
+    }
+
+    #[test]
+    fn marked_names_are_not_too_long() {
+        let mark = format!(".conflict-{}", "x".repeat(60));
+        let deep = [&*"d".repeat(255), &*"e".repeat(255), &*"f".repeat(255)].join("/");
+        for path in [
+            format!("{}.md", "å".repeat(126)),
+            format!("{deep}/{}.md", "n".repeat(250)),
+            // No room for the mark in this directory.
+            format!("{deep}/{}/{}.md", "g".repeat(225), "n".repeat(20)),
+        ] {
+            let marked = RelPath::parse(&path).unwrap().with_mark(&mark);
+            assert_eq!(RelPath::parse(&marked.0), Ok(marked.clone()));
+            assert!(marked.0.ends_with(&format!("{mark}.md")), "{marked:?}");
+            let (dir, _) = marked.0.rsplit_once('/').unwrap_or_default();
+            assert!(path.starts_with(dir));
+        }
+    }
+
     proptest! {
+        #[test]
+        fn any_path_can_be_marked(path in "[a-zå🎉./]{1,30}", times in 1..60usize) {
+            if let Ok(path) = RelPath::parse(&path.repeat(times)) {
+                let marked = path.with_mark(&format!(".conflict-{}", "x".repeat(60)));
+                prop_assert_eq!(RelPath::parse(&marked.0), Ok(marked));
+            }
+        }
+
         #[test]
         fn any_string_is_parsed_or_refused(path in "(\\PC|[./~\\x00-\\x1f]|\\.git|\\.\\./){0,40}") {
             if let Ok(parsed) = RelPath::parse(&path) {

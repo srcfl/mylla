@@ -11,15 +11,20 @@ publish.workspace = true
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+data-encoding.workspace = true
 iroh-blobs.workspace = true
 mylla-core.workspace = true
+postcard.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
 
 [dev-dependencies]
 blake3.workspace = true
 redb.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread"] }
 
 [lints]

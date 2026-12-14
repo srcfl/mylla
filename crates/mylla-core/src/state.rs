@@ -1,0 +1,647 @@
+//! The state of a folder: every op, and what follows from them.
+//!
+//! The state depends on which ops and members it has been given, and not on their order (decision
+//! D1). Two peers with the same ops and members have the same state, down to the names of the
+//! conflict copies.
+
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+};
+
+use crate::{
+    chunk::Content,
+    id::{DeviceId, Hash, OpId, VersionId},
+    member::MemberSet,
+    op::{Author, Genesis, Op, OpError, OpKind, Precision, SignedOp, Tip, encode},
+    path::RelPath,
+};
+
+/// How many ops may wait for something. With [`Op::MAX_LEN`], it bounds them to 32 MiB as they came,
+/// and to about twice that in memory.
+pub const MAX_HELD: usize = 4096;
+
+/// What one path held at some point: content, or a deletion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub id: VersionId,
+    pub path: RelPath,
+    /// `None` when the file was deleted.
+    pub content: Option<Content>,
+    /// The versions of the same path that this one replaced. Sorted.
+    pub parents: Vec<VersionId>,
+    /// One more than the greatest depth of the parents. Unlike the lamport time of an op, it
+    /// follows from the id.
+    pub depth: u64,
+    /// The ops that made this version. More than one if several devices merged the same way.
+    pub ops: BTreeSet<OpId>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admit {
+    Applied(Changes),
+    Duplicate,
+    /// Waits in memory for something that may still come (decision D14).
+    Held(HeldReason),
+    /// Not kept. A peer has to send the op again: when there is room in the queue, or when this
+    /// device has a program that can read it.
+    Dropped(DropReason),
+    /// Can never be valid.
+    Invalid(OpError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HeldReason {
+    /// The device is not bound as a writer, as far as we know.
+    NotAWriter(DeviceId),
+    /// The op builds on one that we do not have.
+    Missing(OpId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    QueueFull,
+    /// The op has this version of the format.
+    Newer(u8),
+}
+
+/// What an op or a change of members led to.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// The ops that were applied, each after the ones it builds on. Includes ops that had been
+    /// waiting. Store them in this order, and then pass on all of them: if their writer went back to
+    /// a backup, this device may be the only one that has them.
+    pub ops: Vec<SignedOp>,
+    /// The paths that may have other heads now, or heads in another order.
+    pub paths: BTreeSet<RelPath>,
+}
+
+/// A change that someone made on this device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalWrite {
+    pub kind: OpKind,
+    /// The versions that the writer saw, at the paths that `kind` changes (decision D2). If the
+    /// writer saw that the file was gone, that is the deletion.
+    pub base: Vec<VersionId>,
+    pub author: Author,
+    pub precision: Precision,
+    pub why: Option<String>,
+    pub reference: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DraftError {
+    #[error("this device may not write to the folder")]
+    NotAWriter,
+    #[error("version {0} is not in this folder")]
+    UnknownVersion(VersionId),
+    /// After a restored backup, for example. The missing ops may still come from a peer. If nobody
+    /// has them, the device needs a new key.
+    #[error("this device's log has later ops, which are not here yet")]
+    Behind,
+    /// The device needs a new key (decision D8).
+    #[error("this device's log has forked, so it cannot continue")]
+    Forked,
+    #[error(transparent)]
+    Op(#[from] OpError),
+}
+
+/// One line of a file's history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogEntry<'a> {
+    pub id: OpId,
+    pub op: &'a Op,
+    pub version: &'a Version,
+    /// Whether the person and agent in the op are the ones that the device was bound to. If not,
+    /// the op only claims them.
+    pub verified: bool,
+    /// Whether the op counts. It does not if its device was removed before it.
+    pub counts: bool,
+}
+
+pub struct FolderState {
+    genesis: Genesis,
+    members: MemberSet,
+    ops: BTreeMap<OpId, KnownOp>,
+    logs: BTreeMap<DeviceId, Log>,
+    versions: BTreeMap<VersionId, Version>,
+    pub(crate) paths: BTreeMap<RelPath, PathState>,
+    /// The ops that do not count, since their device was removed before them.
+    void: BTreeSet<OpId>,
+    held: BTreeMap<HeldReason, BTreeMap<OpId, Pending>>,
+}
+
+struct KnownOp {
+    op: Op,
+    /// The versions it made, in the order of [`OpKind::results`].
+    made: Vec<VersionId>,
+}
+
+#[derive(Default)]
+struct Log {
+    ops: BTreeSet<Tip>,
+    /// The ops that no other op follows. One, unless the log has forked.
+    tips: BTreeSet<Tip>,
+}
+
+#[derive(Default)]
+pub(crate) struct PathState {
+    versions: BTreeSet<VersionId>,
+    /// The versions that count and that no version that counts builds on.
+    pub(crate) heads: BTreeSet<VersionId>,
+}
+
+/// An op that is fine on its own.
+struct Pending {
+    id: OpId,
+    op: Op,
+    signed: SignedOp,
+}
+
+enum Refused {
+    Held(HeldReason),
+    Invalid(OpError),
+}
+
+impl From<OpError> for Refused {
+    fn from(error: OpError) -> Self {
+        Self::Invalid(error)
+    }
+}
+
+impl FolderState {
+    /// A folder without any ops. Until [`set_members`](Self::set_members), only the owner writes.
+    pub fn new(genesis: Genesis) -> Self {
+        Self {
+            members: MemberSet::new(&genesis),
+            genesis,
+            ops: BTreeMap::new(),
+            logs: BTreeMap::new(),
+            versions: BTreeMap::new(),
+            paths: BTreeMap::new(),
+            void: BTreeSet::new(),
+            held: BTreeMap::new(),
+        }
+    }
+
+    pub fn genesis(&self) -> &Genesis {
+        &self.genesis
+    }
+
+    pub fn members(&self) -> &MemberSet {
+        &self.members
+    }
+
+    /// Takes a set that has grown. A member set never shrinks.
+    pub fn set_members(&mut self, members: MemberSet) -> Changes {
+        self.members = members;
+        let mut changes = Changes::default();
+        for writer in self.logs.keys().copied().collect::<Vec<_>>() {
+            changes.paths.append(&mut self.recount(writer));
+        }
+        let bound = |reason: &HeldReason| match reason {
+            HeldReason::NotAWriter(device) => self.members.is_writer(*device),
+            HeldReason::Missing(_) => false,
+        };
+        let reasons: Vec<_> = self.held.keys().copied().filter(bound).collect();
+        let ready = reasons.iter().flat_map(|reason| self.release(reason));
+        let ready = ready.collect();
+        self.apply_all(ready, &mut changes);
+        changes
+    }
+
+    /// Takes an op from anywhere: from a peer, from this device or from its store.
+    pub fn admit(&mut self, signed: SignedOp) -> Admit {
+        let id = signed.id();
+        if self.ops.contains_key(&id) {
+            return Admit::Duplicate;
+        }
+        let op = match signed.open() {
+            Ok(op) => op,
+            Err(OpError::Newer(v)) => return Admit::Dropped(DropReason::Newer(v)),
+            Err(error) => return Admit::Invalid(error),
+        };
+        match self.place(&op) {
+            Ok(()) => {
+                let mut changes = Changes::default();
+                let ready = VecDeque::from([Pending { id, op, signed }]);
+                self.apply_all(ready, &mut changes);
+                Admit::Applied(changes)
+            }
+            Err(Refused::Held(reason)) => {
+                let waits = self.held.get(&reason).is_some_and(|w| w.contains_key(&id));
+                if !waits && self.held() >= MAX_HELD {
+                    return Admit::Dropped(DropReason::QueueFull);
+                }
+                self.hold(reason, Pending { id, op, signed });
+                Admit::Held(reason)
+            }
+            Err(Refused::Invalid(error)) => Admit::Invalid(error),
+        }
+    }
+
+    /// The op to sign for a change made on this device.
+    pub fn draft(
+        &self,
+        writer: DeviceId,
+        wall_ms: i64,
+        write: LocalWrite,
+    ) -> Result<Op, DraftError> {
+        if !self.members.is_member(writer) || !self.members.is_writer(writer) {
+            return Err(DraftError::NotAWriter);
+        }
+        let mut tips = self.logs.get(&writer).into_iter().flat_map(|log| &log.tips);
+        let last = tips.next();
+        if tips.next().is_some() {
+            return Err(DraftError::Forked);
+        }
+        let mut waiting = self.held.values().flat_map(BTreeMap::values);
+        if waiting.any(|pending| pending.op.writer == writer) {
+            return Err(DraftError::Behind);
+        }
+        let mut parents = BTreeSet::new();
+        for base in &write.base {
+            let version = self.versions.get(base);
+            let version = version.ok_or(DraftError::UnknownVersion(*base))?;
+            parents.insert(self.maker(version).0);
+        }
+        let mut op = Op {
+            v: Op::VERSION,
+            folder: self.genesis.id(),
+            writer,
+            seq: 1 + last.map_or(0, |tip| tip.seq),
+            prev: last.map(|tip| tip.op),
+            lamport: 0,
+            wall_ms,
+            kind: write.kind,
+            parents: parents.into_iter().collect(),
+            author: write.author,
+            precision: write.precision,
+            why: write.why,
+            reference: write.reference,
+        };
+        op.lamport = self.lamport(&op);
+        op.check()?;
+        match self.place(&op) {
+            Ok(()) => Ok(op),
+            Err(Refused::Invalid(error)) => Err(error.into()),
+            // All other ops that it names were just looked up.
+            Err(Refused::Held(_)) => Err(OpError::BadRestore.into()),
+        }
+    }
+
+    /// Checks an op against the ones it builds on.
+    fn place(&self, op: &Op) -> Result<(), Refused> {
+        if op.folder != self.genesis.id() {
+            return Err(OpError::OtherFolder.into());
+        }
+        // Without this, anyone could fill our disk. The ops of a removed device are still taken,
+        // since a member may have built on them before it heard.
+        if !self.members.is_writer(op.writer) {
+            return Err(Refused::Held(HeldReason::NotAWriter(op.writer)));
+        }
+        if let Some(missing) = op.names().find(|id| !self.ops.contains_key(id)) {
+            return Err(Refused::Held(HeldReason::Missing(missing)));
+        }
+        if let Some(prev) = &op.prev {
+            let prev = &self.ops[prev].op;
+            if prev.writer != op.writer || prev.seq + 1 != op.seq {
+                return Err(OpError::BrokenChain.into());
+            }
+        }
+        for parent in &op.parents {
+            let mut changed = op.kind.results().map(|(path, _)| path);
+            if !changed.any(|path| self.made_at(*parent, path).is_some()) {
+                return Err(OpError::BadParents.into());
+            }
+        }
+        if let OpKind::Restore { of, content, .. } = &op.kind
+            && self.ops[of].op.kind.content() != Some(content)
+        {
+            return Err(OpError::BadRestore.into());
+        }
+        if op.lamport != self.lamport(op) {
+            return Err(OpError::BadLamport.into());
+        }
+        Ok(())
+    }
+
+    /// The lamport time that an op must have.
+    fn lamport(&self, op: &Op) -> u64 {
+        let named = op.names().filter_map(|id| self.ops.get(&id));
+        1 + named.map(|named| named.op.lamport).max().unwrap_or(0)
+    }
+
+    /// The number of ops that wait for something.
+    pub fn held(&self) -> usize {
+        self.held.values().map(BTreeMap::len).sum()
+    }
+
+    fn hold(&mut self, reason: HeldReason, pending: Pending) {
+        let waiting = self.held.entry(reason).or_default();
+        waiting.insert(pending.id, pending);
+    }
+
+    fn release(&mut self, reason: &HeldReason) -> impl Iterator<Item = Pending> + use<> {
+        self.held.remove(reason).unwrap_or_default().into_values()
+    }
+
+    /// Applies ops, and then the ones that were waiting for them.
+    fn apply_all(&mut self, mut ready: VecDeque<Pending>, changes: &mut Changes) {
+        while let Some(pending) = ready.pop_front() {
+            match self.place(&pending.op) {
+                Ok(()) => {
+                    ready.extend(self.release(&HeldReason::Missing(pending.id)));
+                    let mut paths = self.apply(pending.id, pending.op);
+                    changes.paths.append(&mut paths);
+                    changes.ops.push(pending.signed);
+                }
+                // There is room in the queue, since this op has just left it.
+                Err(Refused::Held(reason)) => self.hold(reason, pending),
+                // It waited for an op that it cannot build on. It is refused if it comes again.
+                Err(Refused::Invalid(_)) => {}
+            }
+        }
+    }
+
+    /// Adds an op that fits. Returns the paths that changed.
+    fn apply(&mut self, id: OpId, op: Op) -> BTreeSet<RelPath> {
+        let (writer, tip) = (
+            op.writer,
+            Tip {
+                seq: op.seq,
+                op: id,
+            },
+        );
+        let log = self.logs.entry(writer).or_default();
+        if let Some(op) = op.prev {
+            let seq = tip.seq - 1;
+            log.tips.remove(&Tip { seq, op });
+        }
+        log.tips.insert(tip);
+        log.ops.insert(tip);
+
+        let removed = self.members.removed(writer);
+        let counts = match removed {
+            None => true,
+            Some(None) => false,
+            Some(Some(last)) => {
+                // If the last op that counts is here, so is all that it builds on. This is neither,
+                // so it is on another branch of the log.
+                tip == last || (tip.seq < last.seq && !log.ops.contains(&last))
+            }
+        };
+        if !counts {
+            self.void.insert(id);
+        }
+
+        let versions: Vec<_> = op
+            .kind
+            .results()
+            .map(|(path, content)| self.version_after(&op, path, content))
+            .collect();
+        let made = versions.iter().map(|version| version.id).collect();
+        let mut paths: BTreeSet<_> = versions.iter().map(|v| v.path.clone()).collect();
+        self.ops.insert(id, KnownOp { op, made });
+        for version in versions {
+            self.add_version(id, version, counts);
+        }
+        // Now we know which branch of the log counts.
+        if removed == Some(Some(tip)) {
+            paths.append(&mut self.recount(writer));
+        }
+        paths
+    }
+
+    /// The version that `op` leaves at `path`.
+    fn version_after(&self, op: &Op, path: &RelPath, content: Option<&Content>) -> Version {
+        let parents = op.parents.iter().filter_map(|op| self.made_at(*op, path));
+        let parents: Vec<_> = parents.collect::<BTreeSet<_>>().into_iter().collect();
+        let depths = parents.iter().map(|parent| self.versions[parent].depth);
+        Version {
+            id: VersionId::of(path, content, &parents),
+            path: path.clone(),
+            content: content.copied(),
+            depth: 1 + depths.max().unwrap_or(0),
+            parents,
+            ops: BTreeSet::new(),
+        }
+    }
+
+    /// The version that an op made at `path`, if it changed that path.
+    fn made_at(&self, op: OpId, path: &RelPath) -> Option<VersionId> {
+        let KnownOp { op, made } = &self.ops[&op];
+        let mut made = op.kind.results().zip(made);
+        made.find_map(|((changed, _), version)| (changed == path).then_some(*version))
+    }
+
+    fn add_version(&mut self, op: OpId, version: Version, counts: bool) {
+        let (id, path) = (version.id, version.path.clone());
+        let is_new = !self.versions.contains_key(&id);
+        let counted = !is_new && self.counts(&id);
+        self.versions.entry(id).or_insert(version).ops.insert(op);
+        let state = self.paths.entry(path.clone()).or_default();
+        state.versions.insert(id);
+        if !counts || counted {
+            return;
+        }
+        if !is_new {
+            return self.find_heads(&path);
+        }
+        // The common case, without a look at the whole history: nothing builds on the new version
+        // yet, so it is a head. The heads that it builds on no longer are.
+        let mut heads = std::mem::take(&mut state.heads);
+        let mut covered = self.versions[&id].parents.clone();
+        let mut seen = BTreeSet::new();
+        while let Some(version) = covered.pop() {
+            if !heads.remove(&version) && !self.counts(&version) && seen.insert(version) {
+                covered.extend(&self.versions[&version].parents);
+            }
+        }
+        heads.insert(id);
+        self.paths.entry(path).or_default().heads = heads;
+    }
+
+    /// Whether any op that made this version counts.
+    fn counts(&self, version: &VersionId) -> bool {
+        let ops = &self.versions[version].ops;
+        ops.iter().any(|op| !self.void.contains(op))
+    }
+
+    /// Works out the heads of a path from all its versions.
+    fn find_heads(&mut self, path: &RelPath) {
+        let Some(state) = self.paths.get(path) else {
+            return;
+        };
+        let mut versions: Vec<_> = state.versions.iter().map(|id| &self.versions[id]).collect();
+        // Children before parents.
+        versions.sort_by_key(|version| Reverse(version.depth));
+        let (mut heads, mut covered) = (BTreeSet::new(), BTreeSet::<VersionId>::new());
+        for version in versions {
+            let (counts, is_covered) = (self.counts(&version.id), covered.contains(&version.id));
+            if counts && !is_covered {
+                heads.insert(version.id);
+            }
+            if counts || is_covered {
+                covered.extend(&version.parents);
+            }
+        }
+        self.paths.entry(path.clone()).or_default().heads = heads;
+    }
+
+    /// Works out which ops of a removed device count. Returns the paths that changed.
+    fn recount(&mut self, writer: DeviceId) -> BTreeSet<RelPath> {
+        let (Some(log), Some(last)) = (self.logs.get(&writer), self.members.removed(writer)) else {
+            return BTreeSet::new();
+        };
+        // The branch of the log that ends with the last op that counts, if we have that op.
+        let mut branch = BTreeSet::new();
+        let mut next = last.filter(|last| log.ops.contains(last)).map(|tip| tip.op);
+        while let Some(op) = next {
+            branch.insert(op);
+            next = self.ops[&op].op.prev;
+        }
+        let mut changed = Vec::new();
+        for tip in &log.ops {
+            let counts = match last {
+                Some(last) if branch.is_empty() => tip.seq < last.seq,
+                _ => branch.contains(&tip.op),
+            };
+            let differs = match counts {
+                true => self.void.remove(&tip.op),
+                false => self.void.insert(tip.op),
+            };
+            if differs {
+                changed.push(tip.op);
+            }
+        }
+
+        let kinds = changed.iter().map(|op| &self.ops[op].op.kind);
+        let paths: BTreeSet<_> = kinds
+            .flat_map(OpKind::results)
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in &paths {
+            self.find_heads(path);
+        }
+        paths
+    }
+
+    pub fn op(&self, id: &OpId) -> Option<&Op> {
+        self.ops.get(id).map(|known| &known.op)
+    }
+
+    pub fn version(&self, id: &VersionId) -> Option<&Version> {
+        self.versions.get(id)
+    }
+
+    /// The versions at a path that nothing has replaced yet, the winner first. More than one means
+    /// that people wrote at the same time. A head can be a deletion.
+    pub fn heads(&self, path: &RelPath) -> Vec<&Version> {
+        match self.paths.get(path) {
+            Some(state) => self.ranked(state),
+            None => Vec::new(),
+        }
+    }
+
+    pub(crate) fn ranked(&self, state: &PathState) -> Vec<&Version> {
+        let mut heads: Vec<_> = state.heads.iter().map(|id| &self.versions[id]).collect();
+        heads.sort_by_cached_key(|version| Reverse(self.rank(version)));
+        heads
+    }
+
+    /// The order in which versions win: lamport time, writer, id.
+    pub(crate) fn rank(&self, version: &Version) -> (u64, DeviceId, VersionId) {
+        let (_, op) = self.maker(version);
+        (op.lamport, op.writer, version.id)
+    }
+
+    /// The op that stands for a version if several devices made the same one: the highest that
+    /// counts.
+    pub fn maker(&self, version: &Version) -> (OpId, &Op) {
+        let ops = version.ops.iter().map(|id| (*id, &self.ops[id].op));
+        ops.max_by_key(|(id, op)| (!self.void.contains(id), op.lamport, op.writer, *id))
+            .expect("every version was made by an op")
+    }
+
+    /// The nearest version that both build on, to merge against. The same on every peer, also when
+    /// there are several to choose from.
+    pub fn merge_base(&self, a: &VersionId, b: &VersionId) -> Option<VersionId> {
+        // Walks down from both, deepest first. All that builds on a version is visited before it.
+        let mut next = BTreeMap::new();
+        for (id, side) in [(a, [true, false]), (b, [false, true])] {
+            visit(&mut next, self.versions.get(id)?, side);
+        }
+        while let Some(((_, id), sides)) = next.pop_last() {
+            if sides == [true, true] {
+                return Some(id);
+            }
+            for parent in &self.versions[&id].parents {
+                visit(&mut next, &self.versions[parent], sides);
+            }
+        }
+        None
+    }
+
+    /// The last op of every writer. A writer has several if its log has forked.
+    pub fn frontier(&self) -> BTreeMap<DeviceId, Vec<Tip>> {
+        let tips = |log: &Log| log.tips.iter().copied().collect();
+        self.logs.iter().map(|(id, log)| (*id, tips(log))).collect()
+    }
+
+    /// Everything that happened to a file, latest first. Follows the file back through moves.
+    pub fn history(&self, path: &RelPath) -> Vec<LogEntry<'_>> {
+        let versions = self.paths.get(path).map(|state| &state.versions);
+        let mut next: Vec<_> = versions.into_iter().flatten().copied().collect();
+        let (mut seen, mut entries) = (BTreeSet::new(), Vec::new());
+        while let Some(id) = next.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let version = &self.versions[&id];
+            next.extend(&version.parents);
+            for id in &version.ops {
+                let op = &self.ops[id].op;
+                if let OpKind::Move { from, to, .. } = &op.kind
+                    && *to == version.path
+                {
+                    next.extend(op.parents.iter().filter_map(|op| self.made_at(*op, from)));
+                }
+                entries.push(LogEntry {
+                    id: *id,
+                    op,
+                    version,
+                    verified: self.members.vouches_for(op.writer, &op.author),
+                    counts: !self.void.contains(id),
+                });
+            }
+        }
+        entries.sort_by_key(|entry| Reverse((entry.op.lamport, entry.op.writer, entry.id)));
+        entries
+    }
+
+    /// A hash of everything that peers must agree on. Ops that wait are not part of it.
+    pub fn digest(&self) -> Hash {
+        let ids = |versions: Vec<&Version>| -> Vec<_> { versions.iter().map(|v| v.id).collect() };
+        let heads = self.paths.iter();
+        let heads: Vec<_> = heads.map(|(path, s)| (path, ids(self.ranked(s)))).collect();
+        let ops: Vec<_> = self.ops.keys().collect();
+        let record = (
+            self.genesis.id(),
+            &self.members,
+            ops,
+            &self.void,
+            heads,
+            self.tree(),
+        );
+        Hash::of_record("mylla 2026-12-14 state", &encode(&record))
+    }
+}
+
+/// Versions to visit, by depth, and which of two versions build on them.
+type Visits = BTreeMap<(u64, VersionId), [bool; 2]>;
+
+fn visit(next: &mut Visits, version: &Version, sides: [bool; 2]) {
+    let visited = next.entry((version.depth, version.id)).or_default();
+    *visited = [visited[0] || sides[0], visited[1] || sides[1]];
+}
