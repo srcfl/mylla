@@ -54,6 +54,10 @@ Targets, not measurements. Each has a test or a script, and results go in `docs/
 
 We tried T2 in a scratch program on 100 MB of random data: 1,231 chunks, and each of 8 inserts changed exactly 1 chunk. The chunk list itself was 39 KB, which is more than the "under 2 KiB of metadata" in spec §7 (see deviations).
 
+T1 without the watcher, measured once on 2026-12-14 in a debug build, between two nodes in one process over loopback: p50 2.8 ms, p95 3.6 ms, max 7.8 ms for 100 writes. T2 over the network: after one byte was inserted in the middle of a 30 MB file, the store of the other device grew by 90 KB.
+
+A new device, measured once in a release build on the same machine, where both ends share one disk: 10,000 ops took 0.7 s and their files of 2 KB 12 s (4 s in a file system in memory). A file of 500 MB took 4 s. All of it from two devices took 16 s. `cargo test --release -p mylla --test sync how_long -- --ignored --nocapture` repeats this.
+
 T6, measured once for the index alone, in a debug build with optimized dependencies: 1.1 s to open the index, check the signatures of 10,000 ops, work out the state and look at 10,000 files. The scan for new files is not in that number.
 
 ## 3. Pinned versions
@@ -79,7 +83,7 @@ Edition 2024, `rust-version = "1.91"` (required by iroh).
 | rustix | 1.1.6 | atomic swap, no-follow opens | |
 | rusqlite | 0.44.0 | index and op log | feature `bundled` |
 | tokio | 1.54.2 | async runtime | |
-| tokio-util | 0.7.20 | cancellation, codecs | |
+| tokio-util | 0.7.20 | cancellation, tracking tasks | |
 | axum | 0.8.9 | local API and passkey page | |
 | rmcp | 3.13.0 | MCP server | `server`, `transport-io` |
 | reqwest | 0.13.5 | Myllra API | `rustls-no-provider`, `json`; install `ring` at start, so aws-lc is not built |
@@ -115,14 +119,14 @@ crates/mylla-core/         pure: no tokio, iroh, rusqlite, std::fs, std::net, cl
   src/state.rs             oplog + version DAG: admit, draft, heads, merge base, digest
   src/project.rs           heads -> files on disk, conflict names
   src/merge.rs             three-way merge, insert rule, blame, diff
-  src/proto.rs             wire messages, limits
+  src/proto.rs             ALPN, messages, limits
   src/engine.rs            Event -> Effect
-  tests/common/            devices, writes and contents for the tests
-  tests/sim/               simulation: MemDisk, MemNet, checks, seeds
+  tests/common/            devices, writes, contents and an op store for the tests
+  tests/sim/               simulation: engines, links, faults, checks
 crates/mylla/              library + the `mylla` binary
-  src/store/               ContentStore trait; iroh.rs, mem.rs
+  src/store/               ContentStore trait; iroh.rs, mem.rs; transfer.rs, one blob over a stream
   src/index.rs             SQLite: op log, members, disk table, warm start
-  src/sync/                endpoint, ALPN handlers, peer sessions, fetch queue
+  src/sync/                Node and Folder; endpoint, connections, streams, fetching
   src/fs/                  watcher, scanner, ignore, atomic swap
   src/identity/            device key, presence, passkey relying party, certificates
   src/pair/                PAKE session, word list, rendezvous trait and implementations
@@ -214,7 +218,7 @@ Not synced in v0: symlinks, sockets, devices, empty directories, modification ti
 pub enum Admit {
     Applied(Changes),
     Duplicate,
-    Held(HeldReason),       // Unbound(device) | Missing(op)
+    Held(HeldReason),       // Unbound(device) | Missing(op) | Late(device)
     Dropped(DropReason),    // QueueFull | Newer(format): send it again later
     Invalid(OpError),
 }
@@ -233,10 +237,12 @@ impl FolderState {
     pub fn new(genesis: Genesis) -> Self;
     pub fn add_members(&mut self, members: MemberSet) -> Changes;       // a union, never a replacement
     pub fn admit(&mut self, op: SignedOp) -> Admit;
+    pub fn admit_from(&mut self, peer: DeviceId, op: SignedOp) -> Admit;
     pub fn draft(&self, writer: DeviceId, wall_ms: i64, write: LocalWrite) -> Result<Op, DraftError>;
     pub fn heads(&self, path: &RelPath) -> Vec<&Version>;               // winner first
     pub fn merge_base(&self, a: &VersionId, b: &VersionId) -> Option<VersionId>;
     pub fn frontier(&self) -> BTreeMap<DeviceId, Vec<Tip>>;             // tips per writer
+    pub fn lacking(&self, writer: DeviceId, theirs: &[Tip]) -> Option<Vec<OpId>>;  // what to send
     pub fn tree(&self) -> BTreeMap<RelPath, Vec<VersionId>>;            // what belongs on disk
     pub fn history(&self, path: &RelPath) -> Vec<LogEntry>;             // latest first, through moves
     pub fn digest(&self) -> Hash;                                       // equal state, equal digest
@@ -244,8 +250,8 @@ impl FolderState {
 ~~~
 
 - **Applying one op can apply others** that were waiting for it. `Changes::ops` has them all. Store them in that order, then pass on *all* of them, not only the one that came in. The simulation showed why: after a restored backup, the only copy of an op can be in another device's queue.
-- **The queue** holds at most 4,096 ops, in memory. At most half of them are by devices that are not bound, since anyone can make keys. If a peer sends ops in the order of its own store, and we know their writers, nothing has to wait. Core does not know which peer sent an op, so Sync has to limit how much each peer can put in the queue.
-- **`draft` refuses to fork the log** (D8). `Behind` means that later ops of this device are waiting here or were dropped, so its log is longer than what it has: fetch the rest from peers first. `Forked` means that it is too late, and the device needs a new key. `draft` cannot know about ops that no peer has sent yet, so the engine has to hear from a peer before the first write after a restored backup.
+- **The queue** holds at most 4,096 ops, in memory. At most half of them are by devices that are not bound, since anyone can make keys. One peer can put in at most 1,024, so `admit_from` has to know who sent an op. If a peer sends ops in the order of its own store, and we know their writers, nothing has to wait.
+- **`draft` refuses to fork the log** (D8). `Behind` means that later ops of this device are waiting here or were dropped, so its log is longer than what it has: fetch the rest from peers first. `Forked` means that it is too late, and the device needs a new key. `draft` cannot know about ops that no peer has sent yet, so the engine refuses to write while a peer says that it has later ops of ours (5.3), and the first write waits a moment for a peer (5.6).
 - **Winner:** highest lamport, then highest writer key, then highest version id.
 - **Conflict name:** agent and `wall_ms` (UTC) from the losing op. In the agent's name, everything but ASCII letters and digits becomes `-`. If the name is taken, the first 4 hex digits of the version id are added. A long name is cut, and if there is no room in the directory at all, the copy goes in the one above it.
 - **Equal content is shown once.** Heads of a path with the same content are one file, and `tree` gives all of their versions for it, highest first. A save or a deletion of that file has *all* of them as its base. If one is left out, its content comes back as a conflict copy. Such heads need no merge: the next write settles them.
@@ -259,44 +265,53 @@ impl FolderState {
 
 ### 5.3 Engine
 
+Built so far: ops and content. Files adds `Apply`, `Merge` and their results in the same way.
+
 ~~~rust
 impl<S: OpStore> Engine<S> {
-    pub fn open(store: S, key: DeviceKey, genesis: Genesis, rng_seed: u64) -> Result<Self>;
-    pub fn step(&mut self, now_ms: i64, event: Event) -> Vec<Effect>;
+    pub fn new(state: FolderState, store: S, key: DeviceKey) -> Self;      // `state` is what `store` has
+    pub fn step(&mut self, now_ms: u64, event: Event) -> Result<Vec<Effect>, S::Error>;
+    pub fn write(&mut self, wall_ms: i64, write: LocalWrite) -> Result<(OpId, Vec<Effect>), WriteError<S::Error>>;
+    pub fn wake_at(&self) -> Option<u64>;                                  // when it wants a Tick
     pub fn state(&self) -> &FolderState;
+    pub fn has_heard(&self) -> bool;                                       // from any peer, since the start
+    pub fn has(&self, content: &Content) -> bool;
 }
+pub struct Link(pub u64);                    // one stream to a peer; there can be two to one device
 pub enum Event {
-    Local(LocalWrite),                       // from the watcher or the API, see 5.2
-    PeerUp(DeviceId), PeerDown(DeviceId), PeerMsg(DeviceId, Msg),
+    Up(Link, DeviceId), Down(Link), Msg(Link, Msg),
     Members(MemberSet),
-    Fetched { content: Content, ok: bool },
+    Fetched(Content, Fetched),               // All | Some | Nothing
+    Tick,
+    // To come, in Files:
     Applied { path: RelPath, result: Applied },   // Done | Displaced(Content) | Blocked(reason)
     Merged { job: MergeJob, result: MergeOutcome },
-    Tick,
 }
 pub enum Effect {
-    Send(DeviceId, Msg),
-    Fetch { content: Content, from: Vec<DeviceId>, priority: Priority },
+    Send(Link, Msg),
+    Close(Link),
+    Fetch { content: Content, from: Vec<DeviceId> },   // in the order in which to ask them
+    // To come, in Files:
     Apply { path: RelPath, want: Option<Content>, expect: Option<Content> },
     Merge(MergeJob),                         // base, ours, theirs as Content
-    Notify(Notice),                          // for watch, summaries, status
-    WakeAt(i64),
 }
-/// In `op.rs`. Synchronous on purpose. `append` adds all ops or none, and returns only when they are
+/// In `op.rs`. Synchronous on purpose. Each call adds all or nothing, and returns only when it is
 /// durable (D8).
 pub trait OpStore {
     type Error;
+    fn add_members(&mut self, members: &MemberSet) -> Result<(), Self::Error>;
     fn append(&mut self, ops: &[SignedOp]) -> Result<(), Self::Error>;
-    fn all(&self) -> Result<Vec<SignedOp>, Self::Error>;                // in the order they were added
-    fn range(&self, writer: DeviceId, after: u64, limit: usize) -> Result<Vec<SignedOp>, Self::Error>;
 }
 ~~~
+
+- **A link is not a device.** Two devices can have two links for a while, when both connect at once or one has not noticed that the old one is dead. Each link has its own record of what the other side has. At worst, an op goes twice.
+- **`write` says `Behind`** while a peer has told us of later ops by this device (D8). The caller waits for them and tries again. The cost: a member that lies about our log can stop our writes for as long as it is connected.
+- **Content** is wanted for all heads of a path, and only for those. Older versions come when someone asks. The engine asks peers that have said what they have, the op's writer first. After a try that brought nothing, it waits 100 ms, doubling up to 30 s. A new peer ends the wait, since it may have what the others lack.
+- **After an error**, the engine is of no more use. Make a new one from the store.
 
 A version is shown on disk only when all its content has arrived. Until then the old version stays, and `status` says "waiting for content".
 
 **If `append` fails**, the state has ops that the store has not, and would take them for duplicates when they come again. Throw the state away and `load` it from the store. `append` also refuses an op if one that it builds on is not stored, so a caller that gets this wrong cannot damage the index.
-
-`range` never splits ops with the same number over two calls, so paging through a forked log misses none.
 
 **The index** (`mylla::index::Index`) is the `OpStore` of the daemon: one SQLite database per folder, with the genesis, the members, the ops and the disk table. Only one process can have it open, since two would both continue the same log. `load` gives the state back, or an error if a single op does not fit. Going on without an op could fork the log. For the same reason, store new members with `add_members` *before* the ops that were accepted because of them. Like the one of the state, it adds and never replaces.
 
@@ -328,51 +343,80 @@ pub trait ContentStore: Send + Sync + 'static {
     async fn has(&self, id: Hash) -> Result<bool>;
     async fn flush(&self) -> Result<()>;                                    // survives kill -9
     async fn size(&self) -> Result<u64>;
+    async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()>;  // answers one request for a blob
     // The same for all backends:
     async fn import(&self, source: Source, exec: bool) -> Result<Content>;  // chunk, hash, store, flush
     async fn missing(&self, c: &Content) -> Result<Vec<Hash>>;              // only the list, if that is missing or damaged
+    async fn damaged(&self, c: &Content) -> Result<Vec<Hash>>;              // also chunks that cannot be read; reads them all
     async fn export(&self, c: &Content, to: &mut dyn AsyncWrite) -> Result<()>;  // verifies chunks and root
     async fn read(&self, c: &Content, max: u64) -> Result<Bytes>;
-    // To come, in Sync:
-    async fn fetch(&self, c: &Content, from: Vec<DeviceId>) -> Result<FetchStats>;
     // To come, with retention (see section 9):
     async fn retain(&self, live: BTreeSet<Hash>) -> Result<u64>;            // bytes freed
 }
-pub struct FetchStats { pub chunks: u64, pub bytes: u64, pub providers: u32 }
+/// Asks a peer for one blob, and checks it. `None` if the peer does not have it.
+pub async fn request(to: SendStream, from: RecvStream, id: Hash, max: u64) -> Result<Option<Bytes>>;
 ~~~
 
-`IrohStore` is one `iroh_blobs` fs store per folder. `MemStore` is for tests. Splitting and checking live in `mylla-core` (`chunk.rs`), so they do not depend on the backend. Fetching an incomplete `Content` gets the chunk list first, then only missing chunks, split over providers (`SplitStrategy::Split`), with the op's writer tried first.
+`IrohStore` is one `iroh_blobs` fs store per folder. `MemStore` is for tests. Splitting and checking live in `mylla-core` (`chunk.rs`), so they do not depend on the backend. `request` and `serve` speak the protocol of iroh-blobs over a stream that the caller has opened and checked. Which blobs to ask whom for is up to `sync` (5.6).
 
 - An empty file has no chunks. Any other file under 16 KiB is one chunk.
 - A file is at most 64 GiB (`MAX_FILE`, a protocol constant). That bounds the chunk list, which is held in memory, to 128 MiB (D13). `ChunkList::max_len` gives the limit for one file. Ask it before fetching a list.
 - `import` returns when the content survives a crash of the process. iroh-blobs alone can lose blobs that it has acknowledged up to 500 ms earlier.
 - Reading a chunk that was damaged on disk fails with `BadBlob`, which names it. `missing` does not list it, since finding it means reading the whole file. A damaged chunk list is listed. Storing the blob again with `put` repairs it, and returns when it can be read again (at most 1 s, then an error).
 
-**For Sync: repair damaged chunks.** When `read` or `export` fails with `BadBlob(id)`, fetch that chunk from a peer into memory and `put` it. A normal iroh-blobs download does not help: it skips a blob that the store counts as complete, and ignores data written to one.
+**Damaged chunks.** When `read` or `export` fails with `BadBlob`, `Folder::read` in `sync` gets what `damaged` lists from a peer and stores it with `put`. A normal iroh-blobs download does not help: it skips a blob that the store counts as complete, and ignores data written to one.
 
 **Power loss.** In its default crash mode, iroh-blobs does not sync files to disk, so a power cut or kernel crash can lose the most recent chunks. If the machine goes down while the store is open, iroh-blobs marks every blob over 16 KiB as incomplete at the next start, until it has checked the blob's file. `IrohStore` triggers that check the first time it is asked for such a blob. Intact blobs are then complete again, and only what was really lost is missing. Measured once: checking a 400 MB file took 2 s. We accept the loss: the op is durable, so a missing blob is imported again from the file on disk or fetched from a peer. A power cut within seconds after a clean `close` is not noticed, and can leave damaged chunks as above.
 
-### 5.6 Protocol (`mylla/0` and `mylla-blobs/0`)
+### 5.6 Protocol (`mylla/0`)
 
-One QUIC connection per peer carries all shared folders. One stream per folder, postcard messages with a length prefix, at most 1 MiB.
+One QUIC connection between two devices carries everything about all folders that they share. Each stream starts with an `Open`, which names its folder. Messages are in postcard with a length of 4 bytes before them, at most 1 MiB. The version of the protocol is the one in the ALPN.
 
 ~~~rust
+pub enum Open {
+    Folder(FolderId),                                // `Msg`s both ways, for as long as both are connected
+    Blob { folder: FolderId, is_urgent: bool },      // then one request of iroh-blobs and its answer
+}
 pub enum Msg {
-    Hello { proto: u16, folder: FolderId, records: Vec<SignedRecord>, frontier: Frontier },
-    Records(Vec<SignedRecord>),
-    Ops(Vec<SignedOp>),              // at most 256 ops
-    Have(Frontier),                  // after admitting; tells the peer what to send next
-    WantLog { writer: DeviceId },    // tips do not match: send this writer's whole log
+    Have(Frontier),                  // what the sender has; always the first message
+    Ops(Vec<SignedOp>),              // at most 256 ops, and about 512 KiB
+    Ack,                             // done with one `Ops`; at most 4 are on their way
+    // To come, in Surface: Records(Vec<SignedRecord>)
 }
 pub struct Tip { pub seq: u64, pub op: OpId }
 pub type Frontier = BTreeMap<DeviceId, Vec<Tip>>;   // one tip, unless a log has forked
 ~~~
 
-- **Access:** the QUIC handshake proves the device key. The `Hello` may bring the peer's own binding. Without membership, the stream closes with one generic code (D10).
-- **Order:** records, then ops, then small files, then files an agent asked for, then the rest.
-- **Live:** newly admitted ops go to every connected peer whose `Have` lacks them. This also forwards through the seed when two laptops cannot reach each other.
-- **Blobs:** on a `mylla-blobs/0` connection, the client first sends the folder id on a stream. The server checks membership and then hands the connection to that folder's store. On the client side this is the connection pool's `on_connected` hook. The folder id never goes in the ALPN, which the relay could read.
-- **Addresses:** config chooses n0 DNS, none, or a custom server, and the relay is default, off or a URL. Tests use `RelayMode::Disabled` with `MemoryLookup`, and touch no network outside the machine.
+- **Access:** the QUIC handshake proves the device key. The device that gets a stream looks up whether the other one is a member of that folder, for every stream and so for every blob. If it is not, or if there is no such folder, the stream ends with the same code (D10). A device that shares no folder with us is cut off before it can say anything. When a device is removed, its stream for that folder ends at once, and it gets no more blobs.
+- **Order:** QUIC sends what has the highest priority first: ops, then blobs of small files (up to 1 MiB) and of files that someone asked for, then the rest. Up to 16 small files and 2 large ones are fetched at a time, and a large one never takes the place of a small one.
+- **Catching up:** `Have` names the last ops of each writer by hash. The other side works out what is missing, sends it in an order in which each op comes after what it builds on, and from then on passes on every op that it gets. This also forwards through a third device when two cannot reach each other. After a lost connection, the same `Have` starts it again from what was stored.
+- **If we do not know a tip**, we cannot tell what the other side lacks of that log. Either it is ahead, or the log has forked. It sends its part, and then we can tell. `lacking` also looks at ops that still wait, since otherwise both sides of a forked log could wait for each other.
+- **Blobs:** first the chunk list, then the chunks, from all connected members at once. Each device gets up to 16 requests per file, and takes the next chunk when it is done with one. So a fast device sends more. If nothing comes for 1 s, devices with nothing left to do are asked for what the others still owe us. One that fails to send 16 blobs in a row is left out of that round.
+- **Addresses:** `config.rs` chooses n0's DNS, none, or a custom server, and the relay is default, off or a URL. `Config::local()` uses neither and listens on loopback only. The tests use it, with addresses that they tell each other.
+- **One connection:** both sides dial. If that gives two connections, the device with the larger id closes the one that it dialed. A lost connection is dialed again after 250 ms, doubling up to 30 s, with some randomness. The side that dialed opens the streams for the folders, and every 5 s it asks again about those that were refused, since the other side may have learned about us in the meantime.
+
+~~~rust
+impl Node {
+    pub async fn start(key: DeviceKey, config: &Config) -> Result<Self, SyncError>;
+    pub fn address(&self) -> EndpointAddr;
+    pub fn add_address(&self, address: EndpointAddr);
+    pub fn connected(&self) -> Vec<DeviceId>;
+    pub async fn open_folder(&self, index: Index, store: Arc<dyn ContentStore>) -> Result<Folder, SyncError>;
+    pub async fn close(self);
+}
+impl Folder {                                         // cheap to clone
+    pub fn changes(&self) -> watch::Receiver<u64>;    // changes when there may be something new
+    pub async fn view<T>(&self, view: impl FnOnce(&Engine<Index>) -> T) -> Result<T, SyncError>;
+    pub async fn add_members(&self, members: MemberSet) -> Result<(), SyncError>;
+    pub async fn write(&self, write: LocalWrite) -> Result<OpId, SyncError>;
+    pub async fn read(&self, content: &Content, max: u64) -> Result<Bytes, SyncError>;
+    pub async fn repair(&self, content: &Content) -> Result<(), SyncError>;
+}
+~~~
+
+- The engine runs on its own thread, since the index waits for the disk.
+- **The first write** after a start waits up to 2 s for a peer to say what it has, if the folder has other members. A device whose log was rolled back learns of its later ops then (D8). A device that is alone writes after those 2 s. If it was rolled back *and* is alone, its log forks, as D8 allows. If a peer has later ops of ours, the write waits up to 10 s for them.
+- **If the index fails**, the folder closes, and every call on it fails. Open it again.
 
 ### 5.7 Membership
 
@@ -394,9 +438,13 @@ Core has the result of these records, without the proofs: `MemberSet`, with `bin
 
 **Readers.** A device may have several bindings: its own, and one by the owner with `role=reader` (spec §4.6). `Reader` wins in any order. `Reader(last)` names the last op that still counts from when the device was a writer, as a removal does. `Reader(None)` is for a device that never wrote: for any other one, it hides all that the device ever wrote. So when the owner makes a reader of a writer, Surface has to put the last op that the owner knows in the binding (`role=reader last=<seq>:<op>`). The owner itself is always a writer.
 
-Every peer stores and passes on a reader's ops, but they do not count. Refusing them would make the result depend on what came first, the binding or the op, and would block the log of a writer who had built on one. **For Sync:** take no new ops of a reader or a removed device from that device itself, only from others. That keeps it from filling our disk.
+Every peer stores and passes on a reader's ops, but they do not count. Refusing them would make the result depend on what came first, the binding or the op, and would block the log of a writer who had built on one. We store an op that a reader wrote after its cut-off only if another device sends it, or if another op builds on it. From the reader itself, it waits in the queue (`Late`), in memory. That keeps a reader from filling our disk. A removed device has no stream for the folder.
 
-The owner in `Genesis` is the root. The records are a set that only grows, so the result does not depend on order, and an `Unbind` always wins over a `Bind` for the same device. A device that returns, or may write again, gets a new key. The Sync phase uses a static source. Surface adds the channel, and Passkeys adds invitations and certificates.
+Since a late op only spreads when another device has taken it before the binding arrived, devices can have different late ops, and then their `digest` differs. Their files do not, nor do the ops that count.
+
+The owner in `Genesis` is the root. The records are a set that only grows, so the result does not depend on order, and an `Unbind` always wins over a `Bind` for the same device. A device that returns, or may write again, gets a new key. Sync takes whatever set it is given (`Folder::add_members`), and the tests give it a fixed one. Surface adds the channel, and Passkeys adds invitations and certificates.
+
+**For Surface:** when the owner removes a device, the last op that counts must be one whose content the owner has. Otherwise, the file can be lost with the device.
 
 ### 5.8 Files (`mylla::fs`)
 
@@ -478,9 +526,11 @@ After healing, each run checks:
 4. No reader ever saw a partial file, or content that nobody wrote.
 5. The same seed gives the same trace hash when run twice.
 
-`MYLLA_SIM_SEED=<n> cargo test -p mylla-core --test sim` replays one run. `MYLLA_SIM_SEEDS=<n>` tries that many seeds. A failing seed is added to `seeds.txt` with its fix. The in-memory disk and the real one pass the same test suite, so that the mock stays honest.
+`MYLLA_SIM_SEED=<n> cargo test -p mylla-core --test sim` replays one run. `MYLLA_SIM_SEEDS=<n>` tries that many seeds. A bug that it finds gets a small test of its own with the fix. A change to the simulation gives every seed another meaning, so the list of seeds in D20, `seeds.txt`, starts in the Sim phase. The in-memory disk and the real one pass the same test suite, so that the mock stays honest.
 
-Built so far, in Core: ops and members only, without content, files or a protocol. Four devices write, merge, lose and repeat messages, split up, restart, go back to a backup, are removed or made readers, and get new keys. A test run tries 100 seeds. 2,000 seeds passed on 2026-12-14.
+Built so far, in Core and Sync: four real engines write, merge and fetch content. Links are ordered, as in QUIC, but break at any time, and each end notices that on its own. Devices split up, crash between storing and sending, go back to a backup, lose files from their store, are removed or made readers, and get new keys. Ops that arrive in any order are in `tests/state.rs`. Still without files on disk, which come in Files. A test run tries 100 seeds. 10,000 seeds passed on 2026-12-14, in 13 minutes in a release build.
+
+Found by the simulation in Sync, each with a test of its own now: ops that build on a late op of a reader waited forever, if only the reader had it. The two sides of a forked log could each wait for the other. The rule for which ops are late was not quite the same in the two places that had it.
 
 **Other layers**
 
@@ -518,6 +568,9 @@ If time runs short, cut in this order: Git export, leases, `purge`, LAN discover
 - **Retention has no phase yet.** iroh-blobs 0.105 cannot delete a blob or collect garbage on demand. It only does so on a timer, with a callback that names what to keep. `retain` has to hand its live set to that callback. Until it exists, garbage collection is off, nothing is deleted, and the store only grows (Q10).
 - **Damage on disk shows only when a file is read.** Nothing checks old chunks in the background, so a damaged old version can go unnoticed until someone restores it. Sync repairs a damaged chunk if a peer still has it (5.5).
 - **Plain editors.** An editor that loaded an old version and saves over a newer one looks like a normal edit. The overwritten version stays in history. Only the API can do better (D2).
-- **A member can fork its own log without end.** Every branch is kept, and `frontier` names them all. Sync has to keep that within its message limit.
+- **A member can fork its own log without end.** Every branch is kept. A `Have` names at most 16 tips per writer, so with more branches than that, ops go over the wire that the other side already has.
+- **A lying member can stop our writes** for as long as it is connected, by claiming to have later ops of ours (5.3). The alternative is to fork our own log after a restored backup. The log shows which device it is, and the owner can remove it.
+- **Who may connect is checked after the handshake.** A stranger costs us a handshake each time, and nothing limits how many. It learns that this device speaks `mylla/0`, and nothing about folders.
+- **Ops can come twice.** A new device that is connected to several others gets the ops from each of them. Content is fetched only once.
 - **Members are trusted.** A member can write a script into the folder that someone else runs. Mylla shows who did it, but does not prevent it.
 - **8 GB build machine.** Two build jobs, and heavy tests one at a time.

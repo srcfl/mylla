@@ -18,14 +18,14 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | Q1 | Where does the always-on seed run? | Nowhere yet. A seed is the same daemon with `mylla daemon --seed`. It is a trusted member and stores plaintext, as the spec says | Start the daemon on the chosen machine |
 | Q2 | Which folder do we dogfood first? | A shared agent memory folder (story S2). Nothing real is shared yet | None in code |
 | Q3 | Name | "Mylla", a working name | The binary, the `mylla:` prefix, the protocol names and the state directory. Cheap now, expensive after the first real folder |
-| Q4 | Relays | n0's public relays, for development only. They see IP addresses, timing and volume, never content | Config: `relay = "default" \| "off" \| "<url>"` for our own `iroh-relay` |
+| Q4 | Relays | n0's public relays, for development only. They see IP addresses, timing and volume, never content | `Config::relay`: `default`, `off` or the URL of our own `iroh-relay` |
 
 ## New questions from planning and building
 
 | # | Question | Default in v0 | Why it matters |
 |---|---|---|---|
 | Q5 | **Which domain do passkeys belong to (RP ID)?** | `localhost`, configurable | A passkey is tied to its RP ID for good. Moving to a real domain later means that everyone registers again. With `localhost`, another local program that gets hold of the same port could ask for a signature. We have not checked how well `localhost` passkeys sync between devices. Worth deciding before real use |
-| Q6 | How do endpoints find each other's address? | n0's DNS server. It learns endpoint ids and home relays, never folders | Config: `lookup = "n0" \| "off" \| "<url>"`. Should follow the relay decision (Q4) |
+| Q6 | How do endpoints find each other's address? | n0's DNS server. It learns endpoint ids and home relays, never folders | `Config::lookup`: `n0`, `off` or the URL of a pkarr server. Should follow the relay decision (Q4) |
 | Q7 | Who may invite a new device? | Any writer, with fresh human presence | The alternative is only the owner |
 | Q8 | Where do two devices meet to pair when they share neither a LAN nor Myllra? | They don't. The CLI offers a ticket instead | The seed could host a small mailbox, which depends on Q1 |
 | Q9 | Does a Myllra sign-in count as human presence? | Only a browser sign-in that was just completed through `mylla login`, for 10 minutes. A stored agent key never counts | Otherwise, an agent could approve new agents |
@@ -52,6 +52,8 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | §4.5: a verifiable chain from person to op | The op is always verified. If its person or agent is not the one that the device was bound to, the op is kept and `log` marks it as unverified | Bindings can arrive after ops, so refusing them would make the result depend on the order |
 | §4.4: a conflict copy for the loser | None if its content equals the winner's. Also one for names that differ only in letter case, and for a file with the name of a directory | All peers show the same files, also on a Mac |
 | §4.2: gossip for live ops | Direct push to connected peers, which forward | Enough for 2 to 10 peers, and one dependency less |
+| §4.2: `Hello` with the folder id and version vectors, then ranges of ops per writer | A stream starts with the folder id. Then each side says what its last ops are, and gets the ones that it lacks | A range of numbers is not enough if a log has forked. The sender works out the set from the hashes |
+| §4.2: blobs come through iroh-blobs | Its store, its request and its check of what arrives, but over streams of our own connection, and we choose whom to ask | Its downloader makes its own connections. With one connection, we check membership for every blob, and ops can go before blobs |
 | §4.3: deduplication across folders | Within a folder only | With a shared store, knowing a hash from another folder could give access to its content |
 | §4.6: key in the macOS keychain or Secret Service | A 0600 file on both systems in v0 | Keychain later |
 | §5.2: nothing inside the synced folder | Short-lived temp files named `.mylla~*` | An atomic swap needs the same file system |
