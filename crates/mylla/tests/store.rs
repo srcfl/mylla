@@ -10,6 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use iroh::endpoint::{RecvStream, SendStream};
 use mylla::store::{ContentStore, IrohStore, MemStore, Result, StoreError};
 use mylla_core::{
     chunk::{Content, ContentError, MAX_CHUNK, MIN_CHUNK},
@@ -285,6 +286,9 @@ impl ContentStore for Bitrot {
     }
     async fn size(&self) -> Result<u64> {
         self.0.size().await
+    }
+    async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()> {
+        self.0.serve(to, from).await
     }
 }
 

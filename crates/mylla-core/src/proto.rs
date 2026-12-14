@@ -27,8 +27,17 @@ pub const MAX_MSG: usize = 1024 * 1024;
 pub enum Open {
     /// Both sides send [`Msg`]s about the folder, for as long as they are connected.
     Folder(FolderId),
-    /// One request for a blob of the folder follows, in the protocol of the content store.
-    Blob(FolderId),
+    /// One request for a blob follows, in the protocol of the content store. The answer to an
+    /// urgent one goes before the others. Ops go before them all.
+    Blob { folder: FolderId, is_urgent: bool },
+}
+
+impl Open {
+    pub fn folder(&self) -> FolderId {
+        match self {
+            Self::Folder(folder) | Self::Blob { folder, .. } => *folder,
+        }
+    }
 }
 
 /// The last ops of every writer that a device has. See
@@ -63,7 +72,9 @@ mod tests {
         }
         let folder = FolderId(Hash([0xf0; 32]));
         assert_eq!(hex(&Open::Folder(folder)), format!("00{}", "f0".repeat(32)));
-        assert_eq!(hex(&Open::Blob(folder)), format!("01{}", "f0".repeat(32)));
+        let is_urgent = true;
+        let blob = Open::Blob { folder, is_urgent };
+        assert_eq!(hex(&blob), format!("01{}01", "f0".repeat(32)));
 
         let tip = Tip {
             seq: 300,

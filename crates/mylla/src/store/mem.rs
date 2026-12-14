@@ -3,11 +3,13 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
+use ::iroh::endpoint::{RecvStream, SendStream};
 use async_trait::async_trait;
 use bytes::Bytes;
+use iroh_blobs::store::readonly_mem::ReadonlyMemStore;
 use mylla_core::id::Hash;
 
-use super::{ContentStore, Result, StoreError};
+use super::{ContentStore, Result, StoreError, transfer};
 
 /// A content store in memory, for tests.
 #[derive(Default)]
@@ -44,5 +46,14 @@ impl ContentStore for MemStore {
 
     async fn size(&self) -> Result<u64> {
         Ok(self.blobs().values().map(|blob| blob.len() as u64).sum())
+    }
+
+    async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()> {
+        let request = transfer::Request::read(to, from).await?;
+        let blob = self.blobs().get(&request.id()).cloned();
+        match blob {
+            Some(blob) => request.answer(&ReadonlyMemStore::new([blob])).await,
+            None => Ok(()),
+        }
     }
 }

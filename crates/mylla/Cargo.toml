@@ -12,6 +12,7 @@ publish.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 data-encoding.workspace = true
+iroh.workspace = true
 iroh-blobs.workspace = true
 mylla-core.workspace = true
 postcard.workspace = true
@@ -20,12 +21,14 @@ rusqlite.workspace = true
 serde.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
 
 [dev-dependencies]
 blake3.workspace = true
 redb.workspace = true
-tokio = { workspace = true, features = ["fs", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["fs", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

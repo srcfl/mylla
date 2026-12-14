@@ -2,6 +2,8 @@
 //!
 //! This crate does the I/O. What to do is decided in `mylla-core`.
 
+pub mod config;
 pub mod identity;
 pub mod index;
 pub mod store;
+pub mod sync;

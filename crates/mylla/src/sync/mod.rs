@@ -1,0 +1,391 @@
+//! Keeps the folders of this device the same as on their other devices, over iroh.
+//!
+//! Two devices have one connection for all folders that they share. Each folder has a stream for
+//! ops, and each blob comes on a stream of its own. Every stream names its folder, and the device
+//! must be a member of it (decision D10).
+
+mod endpoint;
+mod fetch;
+mod folder;
+mod peers;
+mod wire;
+
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use iroh::{
+    Endpoint, EndpointAddr, EndpointId,
+    address_lookup::memory::MemoryLookup,
+    endpoint::{Connection, RecvStream, SendStream},
+};
+use mylla_core::{
+    engine::Link,
+    id::{DeviceId, FolderId},
+    op::DeviceKey,
+    proto::{ALPN, Open},
+    state::DraftError,
+};
+use tokio::{
+    select,
+    sync::watch,
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::debug;
+
+pub use self::folder::Folder;
+use self::{
+    folder::Context,
+    peers::{DONE, Peers, REFUSED, device},
+};
+use crate::{
+    config::Config,
+    index::{Index, IndexError},
+    store::{ContentStore, StoreError},
+};
+
+/// How long a device may take to connect, or to say what a stream is for.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// The wait before we try to reach a device again. It doubles up to the longest, and starts again
+/// after a connection that lasted longer than that.
+const FIRST_RETRY: Duration = Duration::from_millis(250);
+const LAST_RETRY: Duration = Duration::from_secs(30);
+/// How often to ask a connected device about the folders that it did not share the last time. It
+/// may have learned since that we are a member.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error("cannot open the network endpoint: {0}")]
+    Endpoint(String),
+    #[error("this folder is already open")]
+    AlreadyOpen,
+    #[error("the folder is closed")]
+    Closed,
+    #[error("no connected device has all of this file")]
+    NotThere,
+    #[error(transparent)]
+    Draft(#[from] DraftError),
+    #[error(transparent)]
+    Index(#[from] IndexError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// This device on the network. When it is dropped, all its folders are closed, but
+/// [`close`](Self::close) also waits for that.
+pub struct Node(Arc<Shared>);
+
+struct Shared {
+    endpoint: Endpoint,
+    /// Addresses that we were told.
+    known: MemoryLookup,
+    folders: Mutex<BTreeMap<FolderId, Folder>>,
+    /// For the number of the next stream about a folder.
+    links: AtomicU64,
+    context: Context,
+}
+
+impl Node {
+    pub async fn start(key: DeviceKey, config: &Config) -> Result<Self, SyncError> {
+        let known = MemoryLookup::new();
+        let endpoint = endpoint::bind(&key, config, known.clone()).await?;
+        let context = Context {
+            peers: Arc::new(Peers::new(key.id())),
+            key,
+            changed: watch::Sender::new(()),
+            cancel: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+        };
+        let shared = Arc::new(Shared {
+            endpoint,
+            known,
+            folders: Mutex::default(),
+            links: AtomicU64::new(0),
+            context,
+        });
+        shared.spawn(shared.clone().accept());
+        shared.spawn(shared.clone().keep_connected());
+        Ok(Self(shared))
+    }
+
+    pub fn id(&self) -> DeviceId {
+        self.0.context.key.id()
+    }
+
+    /// Where other devices can reach this one.
+    pub fn address(&self) -> EndpointAddr {
+        self.0.endpoint.addr()
+    }
+
+    /// Tells this device where another one can be reached, if there is no server to ask.
+    pub fn add_address(&self, address: EndpointAddr) {
+        self.0.known.add_endpoint_info(address);
+        // Whoever was looking for it can stop waiting.
+        self.0.context.changed.send_replace(());
+    }
+
+    /// Devices that we have a connection to now.
+    pub fn connected(&self) -> Vec<DeviceId> {
+        let peers = &self.0.context.peers;
+        let mut devices = peers.devices();
+        devices.retain(|device| peers.get(*device).is_some());
+        devices
+    }
+
+    /// Starts to sync a folder.
+    pub async fn open_folder(
+        &self,
+        index: Index,
+        store: Arc<dyn ContentStore>,
+    ) -> Result<Folder, SyncError> {
+        let folder = Folder::open(index, store, self.0.context.clone()).await?;
+        match self.0.folders().entry(folder.id()) {
+            // The index is locked while it is open, so this is another copy of the folder.
+            Entry::Occupied(_) => {
+                folder.close();
+                return Err(SyncError::AlreadyOpen);
+            }
+            Entry::Vacant(entry) => entry.insert(folder.clone()),
+        };
+        self.0.context.changed.send_replace(());
+        Ok(folder)
+    }
+
+    /// Ends all connections and closes all folders. After this, their indexes and stores can be
+    /// opened again.
+    pub async fn close(self) {
+        let Context { cancel, tasks, .. } = &self.0.context;
+        cancel.cancel();
+        self.0.endpoint.close().await;
+        tasks.close();
+        tasks.wait().await;
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.0.context.cancel.cancel();
+    }
+}
+
+impl Shared {
+    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+        let Context { cancel, tasks, .. } = &self.context;
+        tasks.spawn(cancel.clone().run_until_cancelled_owned(task));
+    }
+
+    fn folders(&self) -> MutexGuard<'_, BTreeMap<FolderId, Folder>> {
+        self.folders.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The folders that the device is a member of, as far as we know.
+    fn shared_with(&self, device: DeviceId) -> Vec<Folder> {
+        let folders = self.folders();
+        let shared = folders.values().filter(|folder| folder.has_member(device));
+        shared.cloned().collect()
+    }
+
+    async fn accept(self: Arc<Self>) {
+        while let Some(incoming) = self.endpoint.accept().await {
+            let shared = self.clone();
+            self.spawn(async move {
+                match timeout(PATIENCE, incoming).await {
+                    Ok(Ok(connection)) => shared.serve(connection, false).await,
+                    Ok(Err(error)) => debug!(%error, "a device could not connect"),
+                    Err(_) => debug!("a device took too long to connect"),
+                }
+            });
+        }
+    }
+
+    /// Looks after one connection until it ends.
+    async fn serve(self: Arc<Self>, connection: Connection, is_dialed: bool) {
+        let device = device(&connection);
+        let mut changed = self.context.changed.subscribe();
+        // The folders that have a stream on this connection.
+        let sessions = Arc::new(Mutex::new(BTreeSet::new()));
+        let mut ask_again = interval(ASK_AGAIN);
+        ask_again.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        self.context.peers.add(connection.clone(), is_dialed);
+        debug!(%device, is_dialed, "connected");
+        let reason = loop {
+            if self.shared_with(device).is_empty() {
+                break REFUSED;
+            }
+            select! {
+                streams = connection.accept_bi() => match streams {
+                    Ok((to, from)) => {
+                        let shared = self.clone();
+                        self.spawn(shared.answer(device, sessions.clone(), to, from));
+                    }
+                    Err(error) => {
+                        debug!(%device, %error, "disconnected");
+                        break DONE;
+                    }
+                },
+                _ = changed.changed() => ask_again.reset_immediately(),
+                // One side is enough, and this is the one that surely knows the other.
+                _ = ask_again.tick(), if is_dialed => {
+                    for folder in self.shared_with(device) {
+                        if let Some(session) = Session::start(&sessions, folder) {
+                            let link = self.next_link();
+                            self.spawn(session.ask(link, connection.clone()));
+                        }
+                    }
+                }
+            }
+        };
+        self.context.peers.remove(&connection);
+        connection.close(reason, b"");
+    }
+
+    fn next_link(&self) -> Link {
+        Link(self.links.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Does what a stream that the device has opened is for.
+    async fn answer(
+        self: Arc<Self>,
+        device: DeviceId,
+        sessions: Arc<Mutex<BTreeSet<FolderId>>>,
+        mut to: SendStream,
+        mut from: RecvStream,
+    ) {
+        let open = timeout(PATIENCE, wire::read::<Open>(&mut from, wire::MAX_OPEN)).await;
+        let folder = match &open {
+            Ok(Ok(open)) => self.folders().get(&open.folder()).cloned(),
+            _ => None,
+        };
+        // We look at this for each blob, so that a device that was removed gets no more of them.
+        let folder = folder.filter(|folder| folder.has_member(device));
+        match (open, folder) {
+            (Ok(Ok(Open::Folder(_))), Some(folder)) => {
+                // With many streams for one folder, a device could use up our memory.
+                if let Some(session) = Session::start(&sessions, folder) {
+                    return session.run(self.next_link(), device, to, from).await;
+                }
+            }
+            (Ok(Ok(Open::Blob { is_urgent, .. })), Some(folder)) => {
+                let _ = to.set_priority(i32::from(is_urgent));
+                if let Err(error) = folder.store().serve(to, from).await {
+                    debug!(%device, %error, "a blob was not sent");
+                }
+                return;
+            }
+            _ => {}
+        }
+        let _ = to.reset(REFUSED);
+        let _ = from.stop(REFUSED);
+    }
+
+    /// Has a task for each device that we share a folder with.
+    async fn keep_connected(self: Arc<Self>) {
+        let mut devices = BTreeMap::new();
+        let mut changed = self.context.changed.subscribe();
+        loop {
+            let mut wanted: BTreeSet<_> =
+                self.folders().values().flat_map(Folder::members).collect();
+            wanted.remove(&self.context.key.id());
+            devices.retain(|device, _| wanted.contains(device));
+            for device in wanted {
+                if let Entry::Vacant(entry) = devices.entry(device) {
+                    let cancel = self.context.cancel.child_token();
+                    entry.insert(cancel.clone().drop_guard());
+                    let shared = self.clone();
+                    let dial = async move {
+                        cancel
+                            .run_until_cancelled(shared.keep_dialing(device))
+                            .await;
+                    };
+                    self.spawn(dial);
+                }
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Connects to a device, and again whenever the connection is lost.
+    async fn keep_dialing(self: Arc<Self>, device: DeviceId) {
+        let Ok(id) = EndpointId::from_bytes(&device.0) else {
+            return debug!(%device, "not a key that can connect");
+        };
+        let mut changed = self.context.changed.subscribe();
+        let mut wait = FIRST_RETRY;
+        loop {
+            let start = Instant::now();
+            let connection = match self.context.peers.get(device) {
+                // It has connected to us.
+                Some(connection) => Some(connection),
+                None => match timeout(PATIENCE, self.endpoint.connect(id, ALPN)).await {
+                    Ok(Ok(connection)) => {
+                        self.spawn(self.clone().serve(connection.clone(), true));
+                        Some(connection)
+                    }
+                    Ok(Err(error)) => {
+                        debug!(%device, %error, "cannot connect");
+                        None
+                    }
+                    Err(_) => None,
+                },
+            };
+            if let Some(connection) = connection {
+                // It may not know yet that we are a member, and end it at once.
+                connection.closed().await;
+                if start.elapsed() > LAST_RETRY {
+                    wait = FIRST_RETRY;
+                }
+            }
+            // Not all at once, when a device that many others look for comes back.
+            let jitter = rand::random_range(0.5..1.5);
+            select! {
+                () = sleep(wait.mul_f64(jitter)) => wait = (wait * 2).min(LAST_RETRY),
+                _ = changed.changed() => wait = FIRST_RETRY,
+            }
+        }
+    }
+}
+
+/// A folder that has a stream on a connection. There is one at a time.
+struct Session {
+    folder: Folder,
+    sessions: Arc<Mutex<BTreeSet<FolderId>>>,
+}
+
+impl Session {
+    fn start(sessions: &Arc<Mutex<BTreeSet<FolderId>>>, folder: Folder) -> Option<Self> {
+        let mut running = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        running.insert(folder.id()).then(|| Self {
+            folder,
+            sessions: sessions.clone(),
+        })
+    }
+
+    async fn ask(self, link: Link, connection: Connection) {
+        let open = Open::Folder(self.folder.id());
+        if let Ok((to, from)) = wire::open(&connection, &open).await {
+            self.run(link, device(&connection), to, from).await;
+        }
+    }
+
+    async fn run(self, link: Link, device: DeviceId, to: SendStream, from: RecvStream) {
+        if let Err(error) = self.folder.session(link, device, to, from).await {
+            debug!(%device, folder = %self.folder.id(), %error, "the stream ended");
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut running = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        running.remove(&self.folder.id());
+    }
+}

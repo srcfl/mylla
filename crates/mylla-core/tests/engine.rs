@@ -103,6 +103,13 @@ impl Net {
         self.step(b, 0, Event::Up(Link(link), key(a).id()));
     }
 
+    /// Device `n` gets a link to device `other`, which has nothing.
+    fn up(&mut self, n: u32, now: u64, link: u64, other: u32) {
+        self.ends.insert(Link(link), [n, other]);
+        self.step(n, now, Event::Up(Link(link), key(other).id()));
+        self.step(n, now, Event::Msg(Link(link), Msg::Have(BTreeMap::new())));
+    }
+
     /// Delivers messages until there are none.
     fn run(&mut self) {
         while let Some((to, link, msg)) = self.wire.pop_front() {
@@ -527,8 +534,7 @@ mod content {
     fn wrote(text: &str) -> (Net, Device, Op) {
         let mut net = Net::new(&writers(3), &[0]);
         for n in [1, 2] {
-            net.ends.insert(Link(n.into()), [0, n]);
-            net.step(0, 0, Event::Up(Link(n.into()), key(n).id()));
+            net.up(0, 0, n.into(), n);
         }
         let mut writer = Device::new(2, &writers(3));
         let op = writer.write(put("a.md", text));
@@ -594,9 +600,26 @@ mod content {
             None,
             "there is nobody to ask"
         );
+        net.up(0, 0, 3, 1);
+        assert_eq!(fetches(&mut net), [(content("1"), vec![key(1).id()])]);
+    }
+
+    /// It may not share the folder with us, and then it ends the stream.
+    #[test]
+    fn a_peer_is_asked_once_it_has_answered() {
+        let (mut net, ..) = wrote("1");
+        net.step(0, 0, Event::Fetched(content("1"), Fetched::Nothing));
+        fetches(&mut net);
         net.ends.insert(Link(3), [0, 1]);
         net.step(0, 0, Event::Up(Link(3), key(1).id()));
-        assert_eq!(fetches(&mut net), [(content("1"), vec![key(1).id()])]);
+        assert_eq!(fetches(&mut net), []);
+        for link in [1, 2] {
+            net.step(0, 0, Event::Down(Link(link)));
+        }
+        net.step(0, 100, Event::Tick);
+        assert_eq!(fetches(&mut net), [(content("1"), vec![])]);
+        net.step(0, 100, Event::Fetched(content("1"), Fetched::Nothing));
+        assert_eq!(net.nodes[&0].engine.wake_at(), None);
     }
 
     /// The new one may be about to get it.
@@ -609,8 +632,7 @@ mod content {
         }
         assert_eq!(net.nodes[&0].engine.wake_at(), Some(1_500));
         net.step(0, 1_500, Event::Tick);
-        net.ends.insert(Link(3), [0, 1]);
-        net.step(0, 1_600, Event::Up(Link(3), key(1).id()));
+        net.up(0, 1_600, 3, 1);
         net.step(0, 1_700, Event::Fetched(content("1"), Fetched::Nothing));
         assert_eq!(net.nodes[&0].engine.wake_at(), Some(1_800));
     }

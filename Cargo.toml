@@ -25,6 +25,7 @@ caseless = "=0.2.2"
 data-encoding = "=2.11.1"
 ed25519-dalek = "=3.0.0"
 fastcdc = "=5.0.0"
+iroh = "=1.7.0"
 iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
 postcard = { version = "=1.2.0", features = ["use-std"] }
 proptest = "=1.12.0"
@@ -36,6 +37,8 @@ serde = { version = "=1.0.230", features = ["derive"] }
 tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 tokio = "=1.54.2"
+tokio-util = "=0.7.20"
+tracing = "=0.1.44"
 unicode-normalization = "=0.1.26"
 
 # Chunking and hashing are far too slow without optimisation, also in tests.

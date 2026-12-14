@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use ::iroh::endpoint::{RecvStream, SendStream};
 use async_trait::async_trait;
 use bytes::Bytes;
 use iroh_blobs::{
@@ -13,7 +14,7 @@ use iroh_blobs::{
 use mylla_core::{chunk::ContentError, id::Hash};
 use tokio::{task::spawn_blocking, time::sleep};
 
-use super::{ContentStore, Result, StoreError};
+use super::{ContentStore, Result, StoreError, transfer};
 
 /// A content store on disk.
 ///
@@ -33,8 +34,8 @@ impl IrohStore {
         })
     }
 
-    /// Writes everything down and releases the directory.
-    pub async fn close(self) -> Result<()> {
+    /// Writes everything down and releases the directory. After this, every other call fails.
+    pub async fn close(&self) -> Result<()> {
         self.blobs.shutdown().await.map_err(backend)
     }
 
@@ -118,10 +119,21 @@ impl ContentStore for IrohStore {
             .await
             .map_err(io::Error::from)??)
     }
+
+    async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()> {
+        let request = transfer::Request::read(to, from).await?;
+        match self.has(request.id()).await? {
+            true => request.answer(&self.blobs).await,
+            // To end the stream here means that there is no such blob. iroh-blobs would call it an
+            // internal error.
+            false => Ok(()),
+        }
+    }
 }
 
 fn backend(error: impl std::fmt::Display) -> StoreError {
-    StoreError::Backend(error.to_string())
+    // With its causes: on its own, it says little.
+    StoreError::Backend(format!("{error:#}"))
 }
 
 fn disk_usage(dir: &Path) -> io::Result<u64> {

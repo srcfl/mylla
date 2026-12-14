@@ -5,12 +5,14 @@
 
 mod iroh;
 mod mem;
+mod transfer;
 
 use std::{
     collections::BTreeSet,
     io::{self, Read},
 };
 
+use ::iroh::endpoint::{RecvStream, SendStream};
 use async_trait::async_trait;
 use bytes::Bytes;
 use mylla_core::{
@@ -23,7 +25,7 @@ use tokio::{
     task::spawn_blocking,
 };
 
-pub use self::{iroh::IrohStore, mem::MemStore};
+pub use self::{iroh::IrohStore, mem::MemStore, transfer::request};
 
 /// What to import: an open file or bytes from the API.
 pub type Source = Box<dyn Read + Send>;
@@ -42,6 +44,8 @@ pub enum StoreError {
     Io(#[from] io::Error),
     #[error("the content store failed: {0}")]
     Backend(String),
+    #[error("a transfer failed: {0}")]
+    Transfer(String),
 }
 
 /// A backend stores blobs. Chunking and checking are the same for all of them.
@@ -62,6 +66,9 @@ pub trait ContentStore: Send + Sync + 'static {
 
     /// The number of bytes that the store takes up.
     async fn size(&self) -> Result<u64>;
+
+    /// Answers one [`request`]. Whether the peer may have the blob is for the caller to check.
+    async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()>;
 
     /// Reads `source` to its end and stores it. The result survives a crash of this process, so an
     /// op may refer to it.
@@ -90,8 +97,7 @@ pub trait ContentStore: Send + Sync + 'static {
     /// that is the only one we know of.
     ///
     /// A chunk that was damaged on disk is not among them, since finding it means reading the whole
-    /// file. Reading fails with [`ContentError::BadBlob`], which names it. Then fetch that chunk
-    /// and [`put`](Self::put) it, which repairs it.
+    /// file. That is what [`damaged`](Self::damaged) does.
     async fn missing(&self, content: &Content) -> Result<Vec<Hash>> {
         let list = match chunk_list(self, content).await {
             Err(StoreError::Missing(id) | StoreError::Content(ContentError::BadBlob(id))) => {
@@ -106,6 +112,22 @@ pub trait ContentStore: Send + Sync + 'static {
             }
         }
         Ok(missing)
+    }
+
+    /// The same as [`missing`](Self::missing), and also the chunks that cannot be read as they were
+    /// stored. To [`put`](Self::put) such a chunk repairs it.
+    async fn damaged(&self, content: &Content) -> Result<Vec<Hash>> {
+        let mut damaged = self.missing(content).await?;
+        if damaged != [content.chunks] {
+            let (list, mut seen) = (chunk_list(self, content).await?, BTreeSet::new());
+            for &id in list.ids().iter().filter(|id| seen.insert(**id)) {
+                match self.get(id, MAX_CHUNK as u64).await {
+                    Err(StoreError::Content(ContentError::BadBlob(_))) => damaged.push(id),
+                    chunk => drop(chunk?),
+                }
+            }
+        }
+        Ok(damaged)
     }
 
     /// Writes the file to `to` and checks all of it. After an error, throw away what was written.

@@ -152,6 +152,11 @@ impl<S: OpStore> Engine<S> {
         self.heard
     }
 
+    /// How many streams to peers there are.
+    pub fn links(&self) -> usize {
+        self.peers.len()
+    }
+
     /// Whether all of some content is here. Only known for what is or was the latest of a file.
     pub fn has(&self, content: &Content) -> bool {
         matches!(self.contents.get(&blobs(content)), Some(Arrival::Here))
@@ -246,17 +251,6 @@ impl<S: OpStore> Engine<S> {
         };
         self.peers.insert(link, peer);
         self.effects.push(Effect::Send(link, self.frontier()));
-        // It may have what nobody else did, or get it soon.
-        let mut wanted = Vec::new();
-        for (content, arrival) in &mut self.contents {
-            if let Arrival::Wanted { wait, .. } = arrival {
-                *wait = 0;
-                wanted.push(*content);
-            }
-        }
-        for content in wanted {
-            self.fetch(content);
-        }
     }
 
     fn frontier(&self) -> Msg {
@@ -279,6 +273,17 @@ impl<S: OpStore> Engine<S> {
         peer.ahead = ours.map(|writer| (writer, Vec::new())).collect();
         peer.ahead.extend(theirs);
         peer.compare(&self.state);
+        // It may have what nobody else did, or get it soon.
+        let mut wanted = Vec::new();
+        for (content, arrival) in &mut self.contents {
+            if let Arrival::Wanted { wait, .. } = arrival {
+                *wait = 0;
+                wanted.push(*content);
+            }
+        }
+        for content in wanted {
+            self.fetch(content);
+        }
     }
 
     fn ops(&mut self, link: Link, ops: Vec<SignedOp>) -> Result<(), S::Error> {
@@ -421,7 +426,8 @@ impl<S: OpStore> Engine<S> {
             return;
         }
         *is_running = true;
-        let devices: BTreeSet<_> = self.peers.values().map(|peer| peer.device).collect();
+        let ready = self.peers.values().filter(|peer| peer.ready);
+        let devices: BTreeSet<_> = ready.map(|peer| peer.device).collect();
         // Who wrote it has it. The others may still be fetching it themselves.
         let (mut from, others): (Vec<_>, Vec<_>) = devices
             .into_iter()
@@ -448,7 +454,7 @@ impl<S: OpStore> Engine<S> {
             Fetched::Nothing => (*wait * 2).clamp(FIRST_RETRY, LAST_RETRY),
         };
         // Without a peer, there is nothing to do until one comes.
-        if !self.peers.is_empty() {
+        if self.peers.values().any(|peer| peer.ready) {
             self.retries.insert((now_ms + *wait, content));
         }
     }
