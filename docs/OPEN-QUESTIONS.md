@@ -29,8 +29,9 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | Q7 | Who may invite a new device? | Any writer, with fresh human presence | The alternative is only the owner |
 | Q8 | Where do two devices meet to pair when they share neither a LAN nor Myllra? | They don't. The CLI offers a ticket instead | The seed could host a small mailbox, which depends on Q1 |
 | Q9 | Does a Myllra sign-in count as human presence? | Only a browser sign-in that was just completed through `mylla login`, for 10 minutes. A stored agent key never counts | Otherwise, an agent could approve new agents |
-| Q10 | How long do we keep old content? | Everything is kept for now. Nothing deletes content yet, and no phase in the plan builds it (PLAN section 9). Ops are kept forever in any case | The store only grows. Once deletion is built, the default is the spec's 90 days, with `retention_days` in the config and 0 for forever |
+| Q10 | How long do we keep old content? | Every device keeps the content of all versions, also of those that were replaced while it was away: it fetches them after everything else. Nothing deletes content yet, and no phase in the plan builds it (PLAN section 9). Ops are kept forever in any case | The store only grows. Once deletion is built, the default is the spec's 90 days, with `retention_days` in the config and 0 for forever |
 | Q11 | How large may a file be? | 64 GiB | Not config: `MAX_FILE` in `crates/mylla-core/src/chunk.rs`. All members need the same value. A larger limit lets a peer make us hold a larger chunk list in memory |
+| Q12 | How long does the first write after a start wait for members that are not connected? | Up to 10 s, or 2 s without a relay and lookup (`Config::first_write_wait`) | A member that is switched off delays the first write of every start by this much. With a shorter wait, a device that went back to a backup forks its log more often, and then needs a new key |
 
 ## Deviations from the spec
 
@@ -54,6 +55,11 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | §4.2: gossip for live ops | Direct push to connected peers, which forward | Enough for 2 to 10 peers, and one dependency less |
 | §4.2: `Hello` with the folder id and version vectors, then ranges of ops per writer | A stream starts with the folder id. Then each side says what its last ops are, and gets the ones that it lacks | A range of numbers is not enough if a log has forked. The sender works out the set from the hashes |
 | §4.2: blobs come through iroh-blobs | Its store, its request and its check of what arrives, but over streams of our own connection, and we choose whom to ask | Its downloader makes its own connections. With one connection, we check membership for every blob, and ops can go before blobs |
+| §4.2: content is fetched for every new head version | Also for all older versions, after everything else | The v0 promise is that every past version is one command away. Without this, a version that was replaced while a device was away could disappear with the laptop that wrote it. The cost is disk space and traffic, until Q10 is settled |
+| §4.3: a bad peer gets disconnected | It stays. What it sent is thrown away, it is asked after the others from then on, and the log says so | It may just have a damaged disk, and its ops are still good. The owner can remove a device |
+| §4.3: rarest-first when 3 or more peers serve a large transfer | Not built. Each device gets the next chunk in the order of the file | It helps when many devices fetch the same large file at once. With 2 to 10 devices, we first want to see that it matters |
+| §4.3: endgame for the last chunks of a large file | Only if nothing has come for 1 s, or from a device that was slow before | Otherwise, the last chunks would often come twice |
+| §4.3: bandwidth caps per peer | Not built. The number of open requests to one device is limited, and QUIC shares the line | Nobody has asked for a cap yet. It belongs in the config, with the daemon |
 | §4.3: deduplication across folders | Within a folder only | With a shared store, knowing a hash from another folder could give access to its content |
 | §4.6: key in the macOS keychain or Secret Service | A 0600 file on both systems in v0 | Keychain later |
 | §5.2: nothing inside the synced folder | Short-lived temp files named `.mylla~*` | An atomic swap needs the same file system |
