@@ -243,6 +243,7 @@ impl FolderState {
     pub fn merge_base(&self, a: &VersionId, b: &VersionId) -> Option<VersionId>;
     pub fn frontier(&self) -> BTreeMap<DeviceId, Vec<Tip>>;             // tips per writer
     pub fn lacking(&self, writer: DeviceId, theirs: &[Tip]) -> Option<Vec<OpId>>;  // what to send
+    pub fn ask_again(&mut self) -> BTreeSet<DeviceId>;                  // who should send again what had no room
     pub fn tree(&self) -> BTreeMap<RelPath, Vec<VersionId>>;            // what belongs on disk
     pub fn history(&self, path: &RelPath) -> Vec<LogEntry>;             // latest first, through moves
     pub fn digest(&self) -> Hash;                                       // equal state, equal digest
@@ -251,6 +252,7 @@ impl FolderState {
 
 - **Applying one op can apply others** that were waiting for it. `Changes::ops` has them all. Store them in that order, then pass on *all* of them, not only the one that came in. The simulation showed why: after a restored backup, the only copy of an op can be in another device's queue.
 - **The queue** holds at most 4,096 ops, in memory. At most half of them are by devices that are not bound, since anyone can make keys. One peer can put in at most 1,024, so `admit_from` has to know who sent an op. If a peer sends ops in the order of its own store, and we know their writers, nothing has to wait.
+- **If the queue is full**, late ops of readers (5.7) give way first, and then ops that nobody waits for, the newest ones first. `ask_again` names the peers to ask again for what had no room, once there is some or something new is needed. So a reader can have added any number of ops that others build on: 4,500 late ops arrived after 9,657 were sent, in the worst order that we tried.
 - **`draft` refuses to fork the log** (D8). `Behind` means that later ops of this device are waiting here or were dropped, so its log is longer than what it has: fetch the rest from peers first. `Forked` means that it is too late, and the device needs a new key. `draft` cannot know about ops that no peer has sent yet, so the engine refuses to write while a peer says that it has later ops of ours (5.3), and the first write waits a moment for the other members (5.6).
 - **Winner:** highest lamport, then highest writer key, then highest version id.
 - **Conflict name:** agent and `wall_ms` (UTC) from the losing op. In the agent's name, everything but ASCII letters and digits becomes `-`. If the name is taken, the first 4 hex digits of the version id are added. A long name is cut, and if there is no room in the directory at all, the copy goes in the one above it.
@@ -274,6 +276,8 @@ impl<S: OpStore> Engine<S> {
     pub fn write(&mut self, wall_ms: i64, write: LocalWrite) -> Result<(OpId, Vec<Effect>), WriteError<S::Error>>;
     pub fn wake_at(&self) -> Option<u64>;                                  // when it wants a Tick
     pub fn state(&self) -> &FolderState;
+    pub fn stop_waiting(&mut self);                                        // a write has waited long enough for peers that are gone
+    pub fn ready(&self) -> BTreeMap<Link, DeviceId>;                       // peers that can be asked for content
     pub fn has_heard_from_all(&self) -> bool;                              // from all other members, since the start
     pub fn has(&self, content: &Content) -> bool;
     pub fn wanted(&self) -> usize;                                         // contents of files that are not here yet
@@ -292,7 +296,7 @@ pub enum Event {
 pub enum Effect {
     Send(Link, Msg),
     Close(Link),
-    Fetch { content: Content, by: DeviceId, is_old: bool, from: Vec<DeviceId> },   // `from` in the order in which to ask them
+    Fetch { content: Content, priority: Priority, writers: BTreeSet<DeviceId> },   // from all that are `ready`, also later
     // To come, in Files:
     Apply { path: RelPath, want: Option<Content>, expect: Option<Content> },
     Merge(MergeJob),                         // base, ours, theirs as Content
@@ -307,8 +311,10 @@ pub trait OpStore {
 ~~~
 
 - **A link is not a device.** Two devices can have two links for a while, when both connect at once or one has not noticed that the old one is dead. Each link has its own record of what the other side has. At worst, an op goes twice.
-- **`write` says `Behind`** while a peer has told us of later ops by this device (D8). The caller waits for them and tries again. The cost: a member that lies about our log can stop our writes for as long as it is connected.
-- **Content** is wanted for every op that counts: first for the heads, and then for older versions (`is_old`). Otherwise, the only copy of a version that was replaced while a device was away could disappear with the writer's laptop. The engine asks peers that have said what they have, the op's writer first. After a try that brought nothing, it waits 100 ms, doubling up to 30 s, or up to an hour for an older version, which may be gone for good. A new peer ends the wait, since it may have what the others lack. An old version that is needed again, after a restore for example, is asked for at once.
+- **`write` says `Behind`** while a peer has told us of later ops by this device (D8). That does not end when the link breaks: the peer may be back in a second, and a write in between would fork the log. The caller waits for the ops and tries again. When it has waited for long enough, it calls `stop_waiting`, which forgets what peers have said that are gone by now. The cost: a member that lies about our log can stop our writes for as long as it is connected, and hold up one more when it has gone.
+- **Content** is wanted for every op that counts: for the heads, and also for older versions. Otherwise, the only copy of a version that was replaced while a device was away could disappear with the writer's laptop. After a try that brought nothing, the engine waits 100 ms, doubling up to 30 s, or up to an hour for an older version, which may be gone for good. A new peer ends the wait, since it may have what the others lack. An old version that is needed again, after a restore for example, is asked for at once.
+- **Turns.** Up to 16 small files (up to 1 MiB), 2 large ones and 4 older versions are fetched at a time *for each device that wrote them*. So if nobody can send us the files of one device, only the files of that device wait. Whether something is still a head is looked up when its turn comes, so the newest version does not wait for those that it has replaced. An older version that becomes a head again while it is on its way starts over with its new priority, and keeps the blobs that it has.
+- **Whom to ask** is not up to the engine. It only says who wrote the content. The caller asks all peers that are `ready`, also those that come while a fetch is running.
 - **After an error**, the engine is of no more use. Make a new one from the store.
 
 A version is shown on disk only when all its content has arrived. Until then the old version stays, and `status` says "waiting for content".
@@ -359,7 +365,7 @@ pub trait ContentStore: Send + Sync + 'static {
 pub async fn request(to: SendStream, from: RecvStream, id: Hash, max: u64) -> Result<Option<Bytes>>;
 ~~~
 
-`IrohStore` is one `iroh_blobs` fs store per folder. `MemStore` is for tests. Splitting and checking live in `mylla-core` (`chunk.rs`), so they do not depend on the backend. `request` and `serve` speak the protocol of iroh-blobs over a stream that the caller has opened and checked. Which blobs to ask whom for is up to `sync` (5.6).
+`IrohStore` is one `iroh_blobs` fs store per folder. `MemStore` is for tests. Splitting and checking live in `mylla-core` (`chunk.rs`), so they do not depend on the backend. `request` and `serve` speak the protocol of iroh-blobs over a stream that the caller has opened and checked. Which blobs to ask whom for, and when to give up on a device, is up to `sync` (5.6). `request` alone only gives up after a minute, and later for a large blob.
 
 - An empty file has no chunks. Any other file under 16 KiB is one chunk.
 - A file is at most 64 GiB (`MAX_FILE`, a protocol constant). That bounds the chunk list, which is held in memory, to 128 MiB (D13). `ChunkList::max_len` gives the limit for one file. Ask it before fetching a list.
@@ -379,7 +385,7 @@ pub enum Open {
     Folder(FolderId),                                // `Msg`s both ways, for as long as both are connected
     Blob { folder: FolderId, priority: Priority },   // then one request of iroh-blobs and its answer
 }
-pub enum Priority { Old, Large, Urgent }             // urgent: small files, and what someone waits for
+pub enum Priority { Old, Large, Small, Asked }       // asked: someone waits for the file
 pub enum Msg {
     Have(Frontier),                  // what the sender has; always the first message
     Ops(Vec<SignedOp>),              // at most 256 ops, and about 512 KiB
@@ -391,13 +397,14 @@ pub type Frontier = BTreeMap<DeviceId, Vec<Tip>>;   // one tip, unless a log has
 ~~~
 
 - **Access:** the QUIC handshake proves the device key. The device that gets a stream looks up whether the other one is a member of that folder, for every stream and so for every blob. If it is not, or if there is no such folder, the stream ends with the same code (D10). A device that shares no folder with us is cut off before it can say anything. A request is for exactly one whole blob and at most 64 bytes long, and all others that iroh-blobs knows are refused. When a device is removed, its streams for that folder end at once, also in the middle of a blob.
-- **Order:** QUIC sends what has the highest priority first: ops, then blobs of small files (up to 1 MiB) and of files that someone asked for, then large files, then older versions.
-- **Turns:** up to 16 small files, 2 large ones and 4 older versions are fetched at a time *for each device that wrote them*. So if nobody can send us the files of one device, only the files of that device wait.
-- **Limits for one device:** at most 32 requests for urgent blobs, 32 for large files and 16 for older versions are open to one device at a time, over all folders. Together, that is about 6 MB. It has to fit in the send window of the connection (10 MB), or the order above does not hold. On a slow line, more requests at once would mean that none is done in time.
+- **Order:** QUIC sends what has the highest priority first: ops, then files that someone waits for (`Folder::read`, `write` and `repair`), then small files (up to 1 MiB), then large ones, then older versions.
+- **Limits for one device:** there can be up to 16 requests open to one device for files that someone waits for, 32 for small files, 32 for large ones and 16 for older versions, over all folders. Each of the four has its own limit, so a file that someone waits for does not stand in line behind the others. Together, that is about 7 MB. It has to fit in the send window of the connection (10 MB), or the order above does not hold.
+- **The limits follow the line.** Each one starts at 8. It grows while blobs take less than 1 s, and shrinks, down to 2, when one takes more than 2 s. Otherwise, a slow device would sit on the last blobs of a file while a faster one has nothing to do.
 - **Catching up:** `Have` names the last ops of each writer by hash. The other side works out what is missing, sends it in an order in which each op comes after what it builds on, and from then on passes on every op that it gets. This also forwards through a third device when two cannot reach each other. After a lost connection, the same `Have` starts it again from what was stored.
 - **If we do not know a tip**, we cannot tell what the other side lacks of that log. Either it is ahead, or the log has forked. It sends its part, and then we can tell. `lacking` also looks at ops that still wait, since otherwise both sides of a forked log could wait for each other.
-- **Blobs:** first the chunk list, then the chunks, from all connected members at once. Each device gets up to 16 requests per file, and takes the next chunk when it is done with one. So a fast device sends more. One that fails to send 16 blobs in a row is left out of that round. There is another round for as long as the last one brought something, so it does not matter who has which part.
-- **A device that does not answer:** it has 10 s to let us open a stream, and 10 s to say whether it has the blob. If nothing comes for 1 s, the other devices are asked for what it still owes us. From then on it is asked last, and others take over its share at once, until it answers again. So `Folder::read` and `repair` end 10 to 20 s after the last device that could help went silent, or after up to a minute if it stopped in the middle of a chunk.
+- **Blobs:** first the chunk list, then the chunks, from all connected members at once. Each device gets up to 16 requests per file, and takes the next chunk when it has a free turn. So a fast device sends more, and a chunk never waits for a busy device while another one is free. A device that connects later takes part at once. The device that wrote the file is asked first, unless it has more to do than others. One that fails to send 16 blobs in a row is left out of that round. There is another round for as long as the last one brought something, so it does not matter who has which part.
+- **A device that does not answer** is one that owes us something and has sent *nothing at all* for 1 s. A slow line is no such sign, since something comes all the time. The other devices are then asked for what it still owes us, and for all of its share from then on, until something comes from it again. After 10 s without anything, the requests to it are given up. So `Folder::read` and `repair` end 10 to 20 s after the last device that could help went silent.
+- **A device that sends other things, but not this blob**, is noticed after 10 s. Then the blob is also asked for from a device that has a free turn. When a blob has come, the other requests for it end.
 - **Addresses:** `config.rs` chooses n0's DNS, none, or a custom server, and the relay is default, off or a URL. `Config::local()` uses neither and listens on loopback only. The tests use it, with addresses that they tell each other.
 - **One connection:** both sides dial. If that gives two connections, the device with the larger id closes the one that it dialed. A lost connection is dialed again after 250 ms, doubling up to 30 s, with some randomness. If a device goes silent without a word, as a laptop does that is closed, QUIC notices after 30 s. The side that dialed opens the streams for the folders, and every 5 s it asks again about those that were refused, since the other side may have learned about us in the meantime.
 
@@ -420,8 +427,8 @@ impl Folder {                                         // cheap to clone
 }
 ~~~
 
-- The engine runs on its own thread, since the index waits for the disk.
-- **The first write** after a start waits until all other members have said what they have, for up to 10 s, or 2 s with `Config::local()`. Two new devices that only had each other's key took 3.3 to 5.9 s to find each other through the public servers of n0, in five tries on 2026-12-14. A device whose log was rolled back learns of its later ops then (D8). It waits for all of them, since the first one that it meets may have been away itself. If a member with the later ops is not there in time, the log forks, as D8 allows: both branches are kept, and the device needs a new key. If a peer has later ops of ours, the write waits up to 10 s for them.
+- The engine runs on its own thread, since the index waits for the disk. `view` runs there as well, and so does the choice of what to fetch next. So keep it short: a test that loaded 10,000 ops in a loop made the sync of as many files take twice as long. Files has to mind this with `tree`.
+- **The first write** after a start waits until all other members have said what they have, for up to 10 s, or 2 s with `Config::local()`. Two new devices that only had each other's key took 3.3 to 5.9 s to find each other through the public servers of n0, in five tries on 2026-12-14. A device whose log was rolled back learns of its later ops then (D8). It waits for all of them, since the first one that it meets may have been away itself. If a member with the later ops is not there in time, the log forks, as D8 allows: both branches are kept, and the device needs a new key. If a peer has later ops of ours, or had some when it left, the write waits up to 10 s for them.
 - **A write needs its content.** If it is not in the store, `write` fetches it as `read` does, or fails. Otherwise, a restore could replace a good version with one that nobody can read.
 - **If the index fails**, or the thread of the engine panics, the folder closes, and every call on it fails. Open it again.
 
@@ -445,7 +452,7 @@ Core has the result of these records, without the proofs: `MemberSet`, with `bin
 
 **Readers.** A device may have several bindings: its own, and one by the owner with `role=reader` (spec §4.6). `Reader` wins in any order. `Reader(last)` names the last op that still counts from when the device was a writer, as a removal does. `Reader(None)` is for a device that never wrote: for any other one, it hides all that the device ever wrote. So when the owner makes a reader of a writer, Surface has to put the last op that the owner knows in the binding (`role=reader last=<seq>:<op>`). The owner itself is always a writer.
 
-Every peer stores and passes on a reader's ops, but they do not count. Refusing them would make the result depend on what came first, the binding or the op, and would block the log of a writer who had built on one. We store an op that a reader wrote after its cut-off only if another device sends it, or if another op builds on it. From the reader itself, it waits in the queue (`Late`), in memory. That keeps a reader from filling our disk. A removed device has no stream for the folder.
+Every peer stores and passes on a reader's ops, but they do not count. Refusing them would make the result depend on what came first, the binding or the op, and would block the log of a writer who had built on one. We store an op that a reader wrote after its cut-off only if another device sends it, or if another op builds on it. From the reader itself, it waits in the queue (`Late`), in memory. That keeps a reader from filling our disk. If a later op of its log is needed, we take what comes before it as well, but only one op for each place in the log. A removed device has no stream for the folder.
 
 Since a late op only spreads when another device has taken it before the binding arrived, devices can have different late ops, and then their `digest` differs. Their files do not, nor do the ops that count.
 
@@ -537,6 +544,8 @@ After healing, each run checks:
 
 Built so far, in Core and Sync: four real engines write, merge and fetch content. Links are ordered, as in QUIC, but break at any time, and each end notices that on its own. Devices split up, crash between storing and sending, go back to a backup, lose files from their store, are removed or made readers, and get new keys. Ops that arrive in any order are in `tests/state.rs`. Still without files on disk, which come in Files. A test run tries 100 seeds. Each run checks that every device ends up with the content of the whole history, not only of the latest versions. 10,000 seeds passed on 2026-12-14, in 15 minutes in a release build.
 
+It also checks that no more content is on its way than there are turns, and that a device that was told of later ops of its own does not write before it has them, unless it has waited for long enough.
+
 Found by the simulation in Sync, each with a test of its own now: ops that build on a late op of a reader waited forever, if only the reader had it. The two sides of a forked log could each wait for the other. The rule for which ops are late was not quite the same in the two places that had it.
 
 **Other layers**
@@ -576,8 +585,8 @@ If time runs short, cut in this order: Git export, leases, `purge`, LAN discover
 - **Damage on disk shows only when a file is read.** Nothing checks old chunks in the background, so a damaged old version can go unnoticed until someone restores it. Sync repairs a damaged chunk if a peer still has it (5.5).
 - **Plain editors.** An editor that loaded an old version and saves over a newer one looks like a normal edit. The overwritten version stays in history. Only the API can do better (D2).
 - **A member can fork its own log without end.** Every branch is kept. A `Have` names at most 16 tips per writer, so with more branches than that, ops go over the wire that the other side already has.
-- **A lying member can stop our writes** for as long as it is connected, by claiming to have later ops of ours (5.3). The alternative is to fork our own log after a restored backup. The log shows which device it is, and the owner can remove it.
+- **A lying member can stop our writes** for as long as it is connected, by claiming to have later ops of ours (5.3). Each time that it comes and goes, it can also hold up one write for 10 s. The alternative is to fork our own log after a restored backup. The log shows which device it is, and the owner can remove it.
 - **Who may connect is checked after the handshake.** A stranger costs us a handshake each time, and nothing limits how many. It learns that this device speaks `mylla/0`, and nothing about folders.
-- **Ops can come twice.** A new device that is connected to several others gets the ops from each of them. Content is fetched only once.
+- **Ops can come twice.** A new device that is connected to several others gets the ops from each of them. A blob only comes twice if a device went silent or took more than 10 s for it, and then sent it after all.
 - **Members are trusted.** A member can write a script into the folder that someone else runs. Mylla shows who did it, but does not prevent it.
 - **8 GB build machine.** Two build jobs, and heavy tests one at a time.
