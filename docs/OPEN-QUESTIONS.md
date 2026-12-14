@@ -1,0 +1,55 @@
+# Open questions, defaults and deviations
+
+Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs` or the config file, unless the table says otherwise.
+
+## Decided by Fredrik (2026-12-14)
+
+| Question | Decision |
+|---|---|
+| Language | Rust |
+| License | AGPL-3.0, open source from the start, the same as Myllra. The repo is public |
+| Passkeys | Native passkeys (WebAuthn) in Mylla itself are a first-class part of v0. Myllra/Google sign-in stays as an alternative. No change to Myllra's core |
+| Pairing | Short-code pairing in the style of magic-wormhole (`mylla pair`), alongside passkeys |
+
+## Open, with the default we build on
+
+| # | Question | Default in v0 | If the answer changes |
+|---|---|---|---|
+| Q1 | Where does the always-on seed run? | Nowhere yet. A seed is the same daemon with `mylla daemon --seed`. It is a trusted member and stores plaintext, as the spec says | Start the daemon on the chosen machine |
+| Q2 | Which folder do we dogfood first? | A shared agent memory folder (story S2). Nothing real is shared yet | None in code |
+| Q3 | Name | "Mylla", a working name | The binary, the `mylla:` prefix, the protocol names and the state directory. Cheap now, expensive after the first real folder |
+| Q4 | Relays | n0's public relays, for development only. They see IP addresses, timing and volume, never content | Config: `relay = "default" \| "off" \| "<url>"` for our own `iroh-relay` |
+
+## New questions from the planning phase
+
+| # | Question | Default in v0 | Why it matters |
+|---|---|---|---|
+| Q5 | **Which domain do passkeys belong to (RP ID)?** | `localhost`, configurable | A passkey is tied to its RP ID for good. Moving to a real domain later means that everyone registers again. With `localhost`, another local program that gets hold of the same port could ask for a signature. We have not checked how well `localhost` passkeys sync between devices. Worth deciding before real use |
+| Q6 | How do endpoints find each other's address? | n0's DNS server. It learns endpoint ids and home relays, never folders | Config: `lookup = "n0" \| "off" \| "<url>"`. Should follow the relay decision (Q4) |
+| Q7 | Who may invite a new device? | Any writer, with fresh human presence | The alternative is only the owner |
+| Q8 | Where do two devices meet to pair when they share neither a LAN nor Myllra? | They don't. The CLI offers a ticket instead | The seed could host a small mailbox, which depends on Q1 |
+| Q9 | Does a Myllra sign-in count as human presence? | Only a browser sign-in that was just completed through `mylla login`, for 10 minutes. A stored agent key never counts | Otherwise, an agent could approve new agents |
+| Q10 | Retention of old content | 90 days, the spec's default. Ops are kept forever | Config: `retention_days`, 0 means forever |
+
+## Deviations from the spec
+
+[SPEC.md](SPEC.md) is unchanged. These are the places where we knowingly build something else.
+
+| Spec | What we do | Why |
+|---|---|---|
+| §4.6, §8: native passkeys and passkey-signed bindings in v1 | In v0 | Fredrik's decision |
+| §4.4: appends to notes "merge cleanly" | We add a rule that keeps both insertions in note-like files | A standard three-way merge reports a conflict when two sides append at the same place. We tested it |
+| §4.2: version vectors of max `seq` | Log tips with a hash | A number alone cannot show that a log has forked, for example after a restored backup |
+| §4.1: `lamport` is not defined in detail | `1 + max(prev op, parents)`, checked by all peers | Otherwise, one device could win every conflict |
+| §4.2: gossip for live ops | Direct push to connected peers, which forward | Enough for 2 to 10 peers, and one dependency less |
+| §4.3: deduplication across folders | Within a folder only | With a shared store, knowing a hash from another folder could give access to its content |
+| §4.6: key in the macOS keychain or Secret Service | A 0600 file on both systems in v0 | Keychain later |
+| §5.2: nothing inside the synced folder | Short-lived temp files named `.mylla~*` | An atomic swap needs the same file system |
+| §5.2: `purge` | Not planned for this build unless time allows | Not in the phase list |
+| §7: a 1-byte edit in 100 MB costs under 2 KiB of metadata | About 40 to 50 KB, the chunk list at 32 bytes per chunk | The list is one blob. A two-level list would fix it later |
+
+## Answered during planning
+
+- **Does iroh offer a post-quantum hybrid handshake (§4.7, §10)?** Yes. iroh 1.7.0 negotiates X25519MLKEM768 between two endpoints with default features, and upstream has a test for exactly that. We read the test but did not run it.
+- **Weak hash in Syncthing (§9).** The spec links issue #6674, a proposal closed in 2020. The removal is [PR #10005](https://github.com/syncthing/syncthing/pull/10005) from March 2025.
+- **"iroh 1.0" (§5.1).** We pin 1.7.0, the current release in the same stable 1.x line.
