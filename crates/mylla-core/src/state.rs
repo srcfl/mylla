@@ -21,6 +21,10 @@ use crate::{
 /// and to about twice that in memory.
 pub const MAX_HELD: usize = 4096;
 
+/// How many of these may be by devices that are not bound. Anyone can make keys, so the rest of the
+/// queue is for the members.
+pub const MAX_STRANGERS: usize = MAX_HELD / 2;
+
 /// What one path held at some point: content, or a deletion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Version {
@@ -33,7 +37,7 @@ pub struct Version {
     /// One more than the greatest depth of the parents. Unlike the lamport time of an op, it
     /// follows from the id.
     pub depth: u64,
-    /// The ops that made this version. More than one if several devices merged the same way.
+    /// The ops that made this version. One, unless several devices did the same merge.
     pub ops: BTreeSet<OpId>,
 }
 
@@ -52,8 +56,8 @@ pub enum Admit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum HeldReason {
-    /// The device is not bound as a writer, as far as we know.
-    NotAWriter(DeviceId),
+    /// The device is not bound to this folder, as far as we know.
+    Unbound(DeviceId),
     /// The op builds on one that we do not have.
     Missing(OpId),
 }
@@ -99,6 +103,10 @@ pub enum DraftError {
     /// has them, the device needs a new key.
     #[error("this device's log has later ops, which are not here yet")]
     Behind,
+    /// Write the same thing in steps: the first op names [`Op::MAX_PARENTS`] versions, and each one
+    /// after it names the version before it and some of the rest.
+    #[error("one op cannot replace more than {} versions", Op::MAX_PARENTS)]
+    TooManyVersions,
     /// The device needs a new key (decision D8).
     #[error("this device's log has forked, so it cannot continue")]
     Forked,
@@ -115,7 +123,7 @@ pub struct LogEntry<'a> {
     /// Whether the person and agent in the op are the ones that the device was bound to. If not,
     /// the op only claims them.
     pub verified: bool,
-    /// Whether the op counts. It does not if its device was removed before it.
+    /// Whether the op counts. It does not if its device could no longer write.
     pub counts: bool,
 }
 
@@ -126,9 +134,12 @@ pub struct FolderState {
     logs: BTreeMap<DeviceId, Log>,
     versions: BTreeMap<VersionId, Version>,
     pub(crate) paths: BTreeMap<RelPath, PathState>,
-    /// The ops that do not count, since their device was removed before them.
+    /// The ops that do not count, since their device could no longer write.
     void: BTreeSet<OpId>,
     held: BTreeMap<HeldReason, BTreeMap<OpId, Pending>>,
+    /// The last op of a writer that was dropped, so that this device knows that its own log is
+    /// longer than what it has. Not part of the state that peers agree on.
+    dropped: BTreeMap<DeviceId, Tip>,
 }
 
 struct KnownOp {
@@ -170,7 +181,7 @@ impl From<OpError> for Refused {
 }
 
 impl FolderState {
-    /// A folder without any ops. Until [`set_members`](Self::set_members), only the owner writes.
+    /// A folder without any ops. Until [`add_members`](Self::add_members), only the owner writes.
     pub fn new(genesis: Genesis) -> Self {
         Self {
             members: MemberSet::new(&genesis),
@@ -181,6 +192,7 @@ impl FolderState {
             paths: BTreeMap::new(),
             void: BTreeSet::new(),
             held: BTreeMap::new(),
+            dropped: BTreeMap::new(),
         }
     }
 
@@ -192,15 +204,16 @@ impl FolderState {
         &self.members
     }
 
-    /// Takes a set that has grown. A member set never shrinks.
-    pub fn set_members(&mut self, members: MemberSet) -> Changes {
-        self.members = members;
+    /// Adds what `members` knows to what this folder knows. So a set that is not up to date does no
+    /// harm, and cannot bring a removed device back.
+    pub fn add_members(&mut self, members: MemberSet) -> Changes {
+        self.members.merge(members);
         let mut changes = Changes::default();
         for writer in self.logs.keys().copied().collect::<Vec<_>>() {
             changes.paths.append(&mut self.recount(writer));
         }
         let bound = |reason: &HeldReason| match reason {
-            HeldReason::NotAWriter(device) => self.members.is_writer(*device),
+            HeldReason::Unbound(device) => self.members.get(*device).is_some(),
             HeldReason::Missing(_) => false,
         };
         let reasons: Vec<_> = self.held.keys().copied().filter(bound).collect();
@@ -216,10 +229,22 @@ impl FolderState {
         if self.ops.contains_key(&id) {
             return Admit::Duplicate;
         }
-        let op = match signed.open() {
-            Ok(op) => op,
-            Err(OpError::Newer(v)) => return Admit::Dropped(DropReason::Newer(v)),
-            Err(error) => return Admit::Invalid(error),
+        let op = match (signed.open(), signed.header()) {
+            (Ok(op), _) => op,
+            (Err(OpError::Newer(_)), Ok(header)) if header.folder != self.genesis.id() => {
+                return Admit::Invalid(OpError::OtherFolder);
+            }
+            (Err(OpError::Newer(v)), Ok(header)) => {
+                self.remember_dropped(
+                    header.writer,
+                    Tip {
+                        seq: header.seq,
+                        op: id,
+                    },
+                );
+                return Admit::Dropped(DropReason::Newer(v));
+            }
+            (Err(error), _) => return Admit::Invalid(error),
         };
         match self.place(&op) {
             Ok(()) => {
@@ -230,7 +255,14 @@ impl FolderState {
             }
             Err(Refused::Held(reason)) => {
                 let waits = self.held.get(&reason).is_some_and(|w| w.contains_key(&id));
-                if !waits && self.held() >= MAX_HELD {
+                if !waits && self.is_full(&reason) {
+                    self.remember_dropped(
+                        op.writer,
+                        Tip {
+                            seq: op.seq,
+                            op: id,
+                        },
+                    );
                     return Admit::Dropped(DropReason::QueueFull);
                 }
                 self.hold(reason, Pending { id, op, signed });
@@ -247,7 +279,7 @@ impl FolderState {
         wall_ms: i64,
         write: LocalWrite,
     ) -> Result<Op, DraftError> {
-        if !self.members.is_member(writer) || !self.members.is_writer(writer) {
+        if !self.members.is_writer(writer) {
             return Err(DraftError::NotAWriter);
         }
         let mut tips = self.logs.get(&writer).into_iter().flat_map(|log| &log.tips);
@@ -256,7 +288,10 @@ impl FolderState {
             return Err(DraftError::Forked);
         }
         let mut waiting = self.held.values().flat_map(BTreeMap::values);
-        if waiting.any(|pending| pending.op.writer == writer) {
+        let dropped = self.dropped.get(&writer);
+        if waiting.any(|pending| pending.op.writer == writer)
+            || dropped.is_some_and(|tip| !self.ops.contains_key(&tip.op))
+        {
             return Err(DraftError::Behind);
         }
         let mut parents = BTreeSet::new();
@@ -264,6 +299,9 @@ impl FolderState {
             let version = self.versions.get(base);
             let version = version.ok_or(DraftError::UnknownVersion(*base))?;
             parents.insert(self.maker(version).0);
+        }
+        if parents.len() > Op::MAX_PARENTS {
+            return Err(DraftError::TooManyVersions);
         }
         let mut op = Op {
             v: Op::VERSION,
@@ -295,10 +333,10 @@ impl FolderState {
         if op.folder != self.genesis.id() {
             return Err(OpError::OtherFolder.into());
         }
-        // Without this, anyone could fill our disk. The ops of a removed device are still taken,
-        // since a member may have built on them before it heard.
-        if !self.members.is_writer(op.writer) {
-            return Err(Refused::Held(HeldReason::NotAWriter(op.writer)));
+        // Without this, anyone could fill our disk. The ops of a reader or a removed device do not
+        // count, but they are taken, since a writer may have built on them before it heard.
+        if self.members.get(op.writer).is_none() {
+            return Err(Refused::Held(HeldReason::Unbound(op.writer)));
         }
         if let Some(missing) = op.names().find(|id| !self.ops.contains_key(id)) {
             return Err(Refused::Held(HeldReason::Missing(missing)));
@@ -314,6 +352,12 @@ impl FolderState {
             if !changed.any(|path| self.made_at(*parent, path).is_some()) {
                 return Err(OpError::BadParents.into());
             }
+        }
+        // Without this, a plain write could pass for a merge, and be lost like one.
+        if let OpKind::Merge { path, .. } = &op.kind
+            && self.replaced(op, path).len() < 2
+        {
+            return Err(OpError::NothingToMerge.into());
         }
         if let OpKind::Restore { of, content, .. } = &op.kind
             && self.ops[of].op.kind.content() != Some(content)
@@ -335,6 +379,23 @@ impl FolderState {
     /// The number of ops that wait for something.
     pub fn held(&self) -> usize {
         self.held.values().map(BTreeMap::len).sum()
+    }
+
+    fn is_full(&self, reason: &HeldReason) -> bool {
+        let strangers = self.held.iter().filter_map(|(reason, ops)| match reason {
+            HeldReason::Unbound(_) => Some(ops.len()),
+            HeldReason::Missing(_) => None,
+        });
+        self.held() >= MAX_HELD
+            || matches!(reason, HeldReason::Unbound(_)) && strangers.sum::<usize>() >= MAX_STRANGERS
+    }
+
+    fn remember_dropped(&mut self, writer: DeviceId, tip: Tip) {
+        // Bounded, since anyone can make keys.
+        if self.members.get(writer).is_some() || self.dropped.len() < MAX_HELD {
+            let last = self.dropped.entry(writer).or_insert(tip);
+            *last = tip.max(*last);
+        }
     }
 
     fn hold(&mut self, reason: HeldReason, pending: Pending) {
@@ -381,8 +442,8 @@ impl FolderState {
         log.tips.insert(tip);
         log.ops.insert(tip);
 
-        let removed = self.members.removed(writer);
-        let counts = match removed {
+        let last_op = self.members.last_op(writer);
+        let counts = match last_op {
             None => true,
             Some(None) => false,
             Some(Some(last)) => {
@@ -398,7 +459,7 @@ impl FolderState {
         let versions: Vec<_> = op
             .kind
             .results()
-            .map(|(path, content)| self.version_after(&op, path, content))
+            .map(|(path, content)| self.version_after(id, &op, path, content))
             .collect();
         let made = versions.iter().map(|version| version.id).collect();
         let mut paths: BTreeSet<_> = versions.iter().map(|v| v.path.clone()).collect();
@@ -407,19 +468,34 @@ impl FolderState {
             self.add_version(id, version, counts);
         }
         // Now we know which branch of the log counts.
-        if removed == Some(Some(tip)) {
+        if last_op == Some(Some(tip)) {
             paths.append(&mut self.recount(writer));
         }
         paths
     }
 
+    /// The versions at `path` that `op` replaces.
+    fn replaced(&self, op: &Op, path: &RelPath) -> BTreeSet<VersionId> {
+        let parents = op.parents.iter();
+        parents.filter_map(|op| self.made_at(*op, path)).collect()
+    }
+
     /// The version that `op` leaves at `path`.
-    fn version_after(&self, op: &Op, path: &RelPath, content: Option<&Content>) -> Version {
-        let parents = op.parents.iter().filter_map(|op| self.made_at(*op, path));
-        let parents: Vec<_> = parents.collect::<BTreeSet<_>>().into_iter().collect();
+    fn version_after(
+        &self,
+        id: OpId,
+        op: &Op,
+        path: &RelPath,
+        content: Option<&Content>,
+    ) -> Version {
+        let parents: Vec<_> = self.replaced(op, path).into_iter().collect();
         let depths = parents.iter().map(|parent| self.versions[parent].depth);
+        let by = match op.kind {
+            OpKind::Merge { .. } => None,
+            _ => Some(id),
+        };
         Version {
-            id: VersionId::of(path, content, &parents),
+            id: VersionId::of(path, content, &parents, by),
             path: path.clone(),
             content: content.copied(),
             depth: 1 + depths.max().unwrap_or(0),
@@ -489,9 +565,10 @@ impl FolderState {
         self.paths.entry(path.clone()).or_default().heads = heads;
     }
 
-    /// Works out which ops of a removed device count. Returns the paths that changed.
+    /// Works out which ops count, for a device that can no longer write. Returns the paths that
+    /// changed.
     fn recount(&mut self, writer: DeviceId) -> BTreeSet<RelPath> {
-        let (Some(log), Some(last)) = (self.logs.get(&writer), self.members.removed(writer)) else {
+        let (Some(log), Some(last)) = (self.logs.get(&writer), self.members.last_op(writer)) else {
             return BTreeSet::new();
         };
         // The branch of the log that ends with the last op that counts, if we have that op.
@@ -556,7 +633,7 @@ impl FolderState {
         (op.lamport, op.writer, version.id)
     }
 
-    /// The op that stands for a version if several devices made the same one: the highest that
+    /// The op that stands for a version if several devices did the same merge: the highest that
     /// counts.
     pub fn maker(&self, version: &Version) -> (OpId, &Op) {
         let ops = version.ops.iter().map(|id| (*id, &self.ops[id].op));

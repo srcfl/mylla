@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::*;
 use mylla_core::{
-    id::{FolderId, Hash, OpId, VersionId},
-    member::Role,
+    id::{DeviceId, FolderId, Hash, OpId, VersionId},
+    member::{MemberSet, Role},
     op::{Op, OpError, OpKind, SignedOp, Tip},
-    state::{Admit, DraftError, DropReason, FolderState, HeldReason, MAX_HELD, Version},
+    state::{
+        Admit, Changes, DraftError, DropReason, FolderState, HeldReason, MAX_HELD, MAX_STRANGERS,
+    },
 };
 use proptest::prelude::*;
 
@@ -103,6 +105,37 @@ mod refused {
         assert_eq!(wrong, Admit::Invalid(OpError::BadParents));
     }
 
+    /// It would be the same version as another such write, and be replaced together with it.
+    #[test]
+    fn a_merge_of_less_than_two_versions() {
+        for parents in 0..2 {
+            let wrong = changed(|op, ops| {
+                op.kind = merge("a.md", "three");
+                op.parents = ops[..parents].iter().map(SignedOp::id).collect();
+            });
+            assert_eq!(wrong, Admit::Invalid(OpError::NothingToMerge));
+        }
+        // Two ops that did the same merge are one version.
+        let members = writers(2);
+        let mut devices = [0, 1].map(|n| Device::new(n, &members));
+        let forks = devices
+            .each_mut()
+            .map(|d| d.write(put("a.md", &d.n.to_string())));
+        devices.iter_mut().for_each(|d| d.take(&forks));
+        let merges = devices.each_mut().map(|d| d.write(merge("a.md", "01")));
+        let [a, _] = &mut devices;
+        a.take(&merges);
+        let mut op = a.draft(put("a.md", "x"), &[]).unwrap();
+        op.parents = merges.iter().map(SignedOp::id).collect();
+        op.parents.sort();
+        applied(a.state.admit(a.key.sign(&op)));
+        op.kind = merge("a.md", "x");
+        assert_eq!(
+            a.state.admit(a.key.sign(&op)),
+            Admit::Invalid(OpError::NothingToMerge)
+        );
+    }
+
     #[test]
     fn another_folder() {
         let wrong = changed(|op, _| op.folder = FolderId(Hash::of(b"other")));
@@ -188,8 +221,34 @@ fn writes_at_the_same_time_are_both_heads() {
     assert_eq!(a.state.heads(&path("a.md")).len(), 1);
 }
 
-/// Why `parents` are ops: the two ops that made this version have different lamport times, and a
-/// peer that knows only one of them must accept what was written after it.
+/// More heads than one op can name.
+#[test]
+fn a_conflict_with_many_heads_is_settled_in_steps() {
+    let mut a = Device::new(0, &writers(1));
+    for i in 0..40 {
+        a.write_on(put("a.md", &i.to_string()), &[]);
+    }
+    let heads = |a: &Device| -> Vec<_> {
+        let heads = a.state.heads(&path("a.md")).into_iter();
+        heads.map(|head| head.id).collect()
+    };
+    let seen = heads(&a);
+    let refused = a.draft(put("a.md", "x"), &seen);
+    assert_eq!(refused, Err(DraftError::TooManyVersions));
+
+    // The same write again and again. Each one replaces the one before it and 15 more.
+    let (first, rest) = seen.split_at(Op::MAX_PARENTS);
+    a.write_on(put("a.md", "x"), first);
+    for more in rest.chunks(Op::MAX_PARENTS - 1) {
+        let before = heads(&a)[0];
+        a.write_on(put("a.md", "x"), &[&[before], more].concat());
+    }
+    assert_eq!(heads(&a).len(), 1);
+    assert_eq!(a.files(&["x"]), [("a.md".into(), "x".into())]);
+}
+
+/// Why `parents` are ops: the two ops that did this merge have different lamport times, and a peer
+/// that knows only one of them must accept what was written after it.
 #[test]
 fn the_same_merge_by_two_devices_is_one_version() {
     let members = writers(3);
@@ -201,7 +260,7 @@ fn the_same_merge_by_two_devices_is_one_version() {
     c.take(&forks);
     // `b` has been busy elsewhere, so its clock is ahead.
     let busy = [b.write(put("b.md", "x")), b.write(put("b.md", "y"))];
-    let (by_a, by_b) = (a.write(put("a.md", "12")), b.write(put("a.md", "12")));
+    let (by_a, by_b) = (a.write(merge("a.md", "12")), b.write(merge("a.md", "12")));
     assert_ne!(
         a.state.op(&by_a.id()).unwrap().lamport,
         b.state.op(&by_b.id()).unwrap().lamport
@@ -234,57 +293,85 @@ mod members {
         let ops = [b.write(put("a.md", "1")), b.write(put("a.md", "2"))];
 
         let mut a = state(&writers(1));
-        let reason = HeldReason::NotAWriter(b.key.id());
+        let reason = HeldReason::Unbound(b.key.id());
         for op in &ops {
             assert_eq!(a.admit(op.clone()), Admit::Held(reason));
         }
         assert_eq!(a.tree(), [].into());
-        let changes = a.set_members(writers(2));
+        let changes = a.add_members(writers(2));
         assert_eq!(changes.ops, ops);
         assert_eq!(a.digest(), b.state.digest());
     }
 
+    /// A device can no longer write after `last`: it was removed, or the owner made it a reader.
+    type Stop = fn(&mut MemberSet, DeviceId, Option<Tip>);
+    const STOPS: [Stop; 2] = [MemberSet::remove, |members, device, last| {
+        members.bind(device, member(1, Role::Reader(last)));
+    }];
+
+    /// Its ops are taken but do not count. The owner may have made it a reader after it had written
+    /// and someone had built on that.
     #[test]
     fn readers_cannot_write() {
         let mut members = writers(1);
-        members.bind(key(1).id(), member(1, Role::Reader));
+        members.bind(key(1).id(), member(1, Role::Reader(None)));
         let reader = Device::new(1, &members);
         let refused = reader.draft(put("a.md", "1"), &[]);
         assert_eq!(refused, Err(DraftError::NotAWriter));
 
         // It thinks that it may.
         let op = Device::new(1, &writers(2)).write(put("a.md", "1"));
-        let reason = HeldReason::NotAWriter(reader.key.id());
-        assert_eq!(state(&members).admit(op), Admit::Held(reason));
+        let mut a = Device::new(0, &members);
+        applied(a.state.admit(op));
+        assert_eq!(a.files(&["1"]), []);
+        assert!(!a.state.history(&path("a.md"))[0].counts);
     }
 
     #[test]
-    fn a_removed_devices_later_ops_do_not_count() {
-        let mut b = Device::new(1, &writers(2));
-        let ops = ["1", "2", "3"].map(|text| b.write(put("a.md", text)));
-        let mut members = writers(2);
-        members.remove(b.key.id(), Some(tip(&ops[1])));
+    fn later_ops_do_not_count() {
+        for stop in STOPS {
+            let mut b = Device::new(1, &writers(2));
+            let ops = ["1", "2", "3"].map(|text| b.write(put("a.md", text)));
+            let mut members = writers(2);
+            stop(&mut members, b.key.id(), Some(tip(&ops[1])));
 
-        let mut after = Device::new(0, &writers(2));
-        after.take(&ops);
-        let changes = after.state.set_members(members.clone());
-        assert_eq!(changes.paths, [path("a.md")].into());
-        let mut before = Device::new(0, &members);
-        before.take(&ops);
+            let mut after = Device::new(0, &writers(2));
+            after.take(&ops);
+            let changes = after.state.add_members(members.clone());
+            assert_eq!(changes.paths, [path("a.md")].into());
+            let mut before = Device::new(0, &members);
+            before.take(&ops);
 
-        for a in [&after, &before] {
-            let files = a.files(&["1", "2", "3"]);
-            assert_eq!(files, [("a.md".into(), "2".into())]);
-            // Kept, but marked.
-            let history = a.state.history(&path("a.md"));
-            let counts: Vec<_> = history.iter().map(|entry| entry.counts).collect();
-            assert_eq!(counts, [false, true, true]);
+            for a in [&after, &before] {
+                let files = a.files(&["1", "2", "3"]);
+                assert_eq!(files, [("a.md".into(), "2".into())]);
+                // Kept, but marked.
+                let history = a.state.history(&path("a.md"));
+                let counts: Vec<_> = history.iter().map(|entry| entry.counts).collect();
+                assert_eq!(counts, [false, true, true]);
+            }
+            assert_eq!(after.state.digest(), before.state.digest());
+
+            b.state.add_members(members);
+            let refused = b.draft(put("a.md", "4"), &[]);
+            assert_eq!(refused, Err(DraftError::NotAWriter));
         }
-        assert_eq!(after.state.digest(), before.state.digest());
+    }
 
-        b.state.set_members(members);
-        let refused = b.draft(put("a.md", "4"), &[]);
-        assert_eq!(refused, Err(DraftError::NotAWriter));
+    /// Bindings come from several places, so a set may not have all that the folder knows.
+    #[test]
+    fn an_old_set_does_not_bring_a_device_back() {
+        for stop in STOPS {
+            let mut b = Device::new(1, &writers(2));
+            let op = b.write(put("a.md", "1"));
+            let mut members = writers(2);
+            stop(&mut members, b.key.id(), None);
+            let mut a = state(&members);
+            applied(a.admit(op));
+            let before = a.digest();
+            assert_eq!(a.add_members(writers(2)), Changes::default());
+            assert_eq!((a.digest(), a.members()), (before, &members));
+        }
     }
 
     /// `a` had seen the late op and built on it, so its content is part of what counts.
@@ -303,7 +390,7 @@ mod members {
             for i in order {
                 match [&early, &late, &built].get(i) {
                     Some(op) => c.take([*op]),
-                    None => drop(c.state.set_members(members.clone())),
+                    None => drop(c.state.add_members(members.clone())),
                 }
             }
             // One head: the first version is not shown next to the one that replaced it.
@@ -317,7 +404,7 @@ mod members {
         let op = b.write(put("a.md", "1"));
         let mut members = writers(2);
         members.remove(b.key.id(), None);
-        b.state.set_members(members);
+        b.state.add_members(members);
         assert_eq!(b.state.tree(), [].into());
         assert!(b.state.op(&op.id()).is_some());
     }
@@ -342,7 +429,7 @@ mod members {
             for i in order {
                 match ops.get(i) {
                     Some(op) => c.take([*op]),
-                    None => drop(c.state.set_members(members.clone())),
+                    None => drop(c.state.add_members(members.clone())),
                 }
             }
             let files = c.files(&["1", "good"]);
@@ -353,24 +440,30 @@ mod members {
         assert_eq!(digests.len(), 1);
     }
 
-    /// Both made the same version, and the removed device did so at a later lamport time. That must
-    /// not help the version to win.
+    /// Both did the same merge, and the removed device did so at a later lamport time. That must not
+    /// help the merge to win.
     #[test]
     fn an_op_that_does_not_count_wins_no_conflict() {
         let members = writers(3);
         let mut devices = [0, 1, 2].map(|n| Device::new(n, &members));
+        let forks = devices
+            .each_mut()
+            .map(|d| d.write(put("a.md", &d.n.to_string())));
         let [a, removed, c] = &mut devices;
-        let mut ops = vec![a.write(put("a.md", "same"))];
+        a.take(&forks[..2]);
+        removed.take(&forks[..2]);
+        let mut ops = vec![a.write(merge("a.md", "same"))];
         ops.extend(["x", "y", "z"].map(|at| removed.write(put(at, "1"))));
-        ops.push(removed.write(put("a.md", "same")));
-        ops.extend([c.write(put("x", "2")), c.write(put("a.md", "other"))]);
+        ops.push(removed.write(merge("a.md", "same")));
+        ops.extend([c.write(put("a.md", "3")), c.write(put("a.md", "other"))]);
 
+        a.take(&forks);
         a.take(&ops);
         let winner = |d: &Device| d.state.heads(&path("a.md"))[0].content.unwrap();
         assert_eq!(winner(a), content("same"));
         let mut members = members.clone();
-        members.remove(key(1).id(), None);
-        a.state.set_members(members);
+        members.remove(key(1).id(), Some(tip(&forks[1])));
+        a.state.add_members(members);
         assert_eq!(a.state.heads(&path("a.md")).len(), 2);
         assert_eq!(winner(a), content("other"));
     }
@@ -387,7 +480,7 @@ mod members {
             for i in order {
                 match ops.get(i) {
                     Some(op) => drop(c.admit(op.clone())),
-                    None => drop(c.set_members(members.clone())),
+                    None => drop(c.add_members(members.clone())),
                 }
             }
             c.digest()
@@ -444,6 +537,51 @@ mod restored_backup {
         restored.write(put("a.md", "4"));
     }
 
+    /// Its later op came, and there was no room to keep it or no program to read it.
+    #[test]
+    fn a_device_remembers_that_its_op_was_dropped() {
+        let mut a = Device::new(1, &writers(2));
+        let ops = ["1", "2", "3"].map(|text| a.write(put("a.md", text)));
+        let mut newer = a.draft(put("a.md", "4"), &[]).unwrap();
+        newer.v = 2;
+        let newer = a.key.sign(&newer);
+
+        let mut full = Device::new(1, &writers(2));
+        let mut owner = Device::new(0, &writers(2));
+        owner.write(put("b.md", "not sent"));
+        for i in 0..MAX_HELD {
+            let op = owner.write_on(put("b.md", &i.to_string()), &[]);
+            assert!(matches!(full.state.admit(op), Admit::Held(_)));
+        }
+        full.take([&ops[0]]);
+        let dropped = Admit::Dropped(DropReason::QueueFull);
+        assert_eq!(full.state.admit(ops[2].clone()), dropped);
+        let refused = full.draft(put("a.md", "x"), &[]);
+        assert_eq!(refused, Err(DraftError::Behind));
+        // Now it comes again, after the one that was missing.
+        full.take(&ops[1..]);
+        full.write(put("a.md", "4"));
+
+        let mut old = Device::new(1, &writers(2));
+        old.take(&ops);
+        let dropped = Admit::Dropped(DropReason::Newer(2));
+        assert_eq!(old.state.admit(newer), dropped);
+        let refused = old.draft(put("a.md", "x"), &[]);
+        assert_eq!(refused, Err(DraftError::Behind));
+    }
+
+    /// A device has one key for all its folders. What it wrote in another one is no news here.
+    #[test]
+    fn a_newer_op_for_another_folder_changes_nothing() {
+        let mut a = Device::new(0, &writers(1));
+        let mut op = a.draft(put("a.md", "1"), &[]).unwrap();
+        op.v = 2;
+        op.folder = FolderId(Hash::of(b"other"));
+        let refused = a.state.admit(a.key.sign(&op));
+        assert_eq!(refused, Admit::Invalid(OpError::OtherFolder));
+        a.write(put("a.md", "1"));
+    }
+
     #[test]
     fn if_the_log_forks_both_branches_stay() {
         let mut a = Device::new(0, &writers(1));
@@ -467,26 +605,59 @@ mod restored_backup {
     }
 }
 
+/// Ops by a device that is not bound.
+fn strangers_ops(count: usize) -> Vec<SignedOp> {
+    let mut stranger = Device::new(1, &writers(2));
+    (0..count)
+        .map(|i| stranger.write_on(put(&i.to_string(), "x"), &[]))
+        .collect()
+}
+
 #[test]
 fn the_queue_is_bounded() {
-    let mut a = state(&writers(1));
-    let mut stranger = Device::new(1, &writers(2));
-    let mut ops: Vec<_> = (0..=MAX_HELD)
-        .map(|i| stranger.write_on(put(&i.to_string(), "x"), &[]))
+    let mut a = Device::new(0, &writers(1));
+    let first = a.write(put("a.md", "0"));
+    let ops: Vec<_> = (0..=MAX_HELD)
+        .map(|i| a.write(put("a.md", &i.to_string())))
         .collect();
+    let (one_too_many, ops) = ops.split_last().unwrap();
+
+    let mut b = state(&writers(1));
+    for op in ops {
+        assert!(matches!(b.admit(op.clone()), Admit::Held(_)));
+    }
+    let full = Admit::Dropped(DropReason::QueueFull);
+    assert_eq!(b.admit(one_too_many.clone()), full);
+    // It still knows the ones that wait.
+    assert!(matches!(b.admit(ops[7].clone()), Admit::Held(_)));
+    assert_eq!(b.held(), MAX_HELD);
+
+    // Ops that fit do not need the queue.
+    assert_eq!(applied(b.admit(first)).ops.len(), 1 + MAX_HELD);
+    applied(b.admit(one_too_many.clone()));
+    assert_eq!(b.digest(), a.state.digest());
+}
+
+/// Anyone can make keys, and a member can pass on what they sign. That must not fill the queue for
+/// the members.
+#[test]
+fn strangers_get_a_part_of_the_queue() {
+    let mut a = state(&writers(1));
+    let mut ops = strangers_ops(MAX_STRANGERS + 1);
     let one_too_many = ops.pop().unwrap();
     for op in &ops {
         assert!(matches!(a.admit(op.clone()), Admit::Held(_)));
     }
     let full = Admit::Dropped(DropReason::QueueFull);
     assert_eq!(a.admit(one_too_many.clone()), full);
-    // It still knows the ones that wait.
     assert!(matches!(a.admit(ops[7].clone()), Admit::Held(_)));
 
-    // Ops that fit do not need the queue.
-    applied(a.admit(Device::new(0, &writers(1)).write(put("a.md", "1"))));
-    assert_eq!(a.held(), MAX_HELD);
-    assert_eq!(a.set_members(writers(2)).ops, ops);
+    let mut owner = Device::new(0, &writers(1));
+    let by_owner = [owner.write(put("a.md", "1")), owner.write(put("a.md", "2"))];
+    assert!(matches!(a.admit(by_owner[1].clone()), Admit::Held(_)));
+    assert_eq!(a.held(), MAX_STRANGERS + 1);
+
+    assert_eq!(a.add_members(writers(2)).ops, ops);
     applied(a.admit(one_too_many));
 }
 
@@ -654,14 +825,16 @@ fn run(steps: &[Step]) -> Vec<SignedOp> {
                 of,
                 content: *content,
             },
+            (3 | 4, _) if device.state.heads(&path(at)).len() > 1 => merge(at, &text),
             _ => put(at, &text),
         };
+        let is_merge = matches!(kind, OpKind::Merge { .. });
         let heads = kind
             .results()
             .flat_map(|(path, _)| device.state.heads(path));
         let seen = heads
             .enumerate()
-            .filter(|(i, _)| step.saw >> (i % 8) & 1 == 1);
+            .filter(|(i, _)| is_merge || step.saw >> (i % 8) & 1 == 1);
         let base: Vec<_> = seen
             .map(|(_, head)| head.id)
             .take(Op::MAX_PARENTS)
@@ -713,13 +886,18 @@ proptest! {
         order in any::<u64>(),
         twice in any::<prop::sample::Index>(),
         last in 0..5u64,
+        is_removed in any::<bool>(),
     ) {
         let ops = run(&steps);
         let device = key(2).id();
         let is_last = |tip: &Tip| tip.seq == last;
         let by_device = ops.iter().filter(|op| op.header().unwrap().writer == device);
+        let last = by_device.map(tip).find(is_last);
         let mut members = writers(3);
-        members.remove(device, by_device.map(tip).find(is_last));
+        match is_removed {
+            true => members.remove(device, last),
+            false => members.bind(device, member(2, Role::Reader(last))),
+        }
 
         let mut first = state(&members);
         for op in &ops {
@@ -736,16 +914,16 @@ proptest! {
         let mut stored = Vec::new();
         for (i, op) in shuffled.iter().enumerate() {
             if i == at / 2 {
-                stored.extend(second.set_members(writers(3)).ops);
+                stored.extend(second.add_members(writers(3)).ops);
             }
             if i == at {
-                stored.extend(second.set_members(members.clone()).ops);
+                stored.extend(second.add_members(members.clone()).ops);
             }
             if let Admit::Applied(changes) = second.admit(op.clone()) {
                 stored.extend(changes.ops);
             }
         }
-        stored.extend(second.set_members(members.clone()).ops);
+        stored.extend(second.add_members(members.clone()).ops);
         prop_assert_eq!(second.held(), 0);
         prop_assert_eq!(second.digest(), first.digest());
 
@@ -767,16 +945,20 @@ proptest! {
             applied(a.admit(op));
         }
         let tree = a.tree();
-        let files: Vec<_> = tree.values().map(|id| a.version(id).unwrap()).collect();
-        for path in PATHS.map(path) {
-            for head in a.heads(&path).iter().filter(|head| head.content.is_some()) {
-                let same = |file: &&Version| file.path == path && file.content == head.content;
-                prop_assert!(files.iter().any(same), "{:?} is not shown", head);
-            }
+        // Each head with content belongs to one file, which has that content.
+        let mut shown = Vec::new();
+        for versions in tree.values() {
+            let versions: Vec<_> = versions.iter().map(|id| a.version(id).unwrap()).collect();
+            let first = (&versions[0].path, versions[0].content);
+            prop_assert!(versions.iter().all(|v| (&v.path, v.content) == first));
+            shown.extend(versions.iter().map(|v| v.id));
         }
-        for file in &files {
-            prop_assert!(a.heads(&file.path).contains(file), "{:?} is no head", file);
-        }
+        shown.sort();
+        let heads = PATHS.map(path);
+        let heads = heads.iter().flat_map(|path| a.heads(path));
+        let mut heads: Vec<_> = heads.filter(|v| v.content.is_some()).map(|v| v.id).collect();
+        heads.sort();
+        prop_assert_eq!(shown, heads);
         let names: Vec<_> = tree.keys().map(|name| name.as_str().to_lowercase()).collect();
         for (i, a) in names.iter().enumerate() {
             for b in &names[..i] {

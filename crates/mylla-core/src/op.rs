@@ -18,7 +18,7 @@ use crate::{
 /// What a folder starts from. Its hash is the id of the folder, so every member agrees on the owner.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Genesis {
-    /// The version of this format: 1.
+    /// The version of this format, [`Genesis::VERSION`].
     pub v: u8,
     pub owner: DeviceId,
     pub name: String,
@@ -27,9 +27,32 @@ pub struct Genesis {
 }
 
 impl Genesis {
+    pub const VERSION: u8 = 1;
+
+    /// A genesis from a peer has to pass this, and its id has to be the folder that we asked for.
+    pub fn check(&self) -> Result<(), GenesisError> {
+        if self.v != Self::VERSION {
+            return Err(GenesisError::OtherFormat(self.v));
+        }
+        // People see the name, and a new member may get a directory with that name. So it has to be
+        // safe as one part of a path (decision D12).
+        match RelPath::parse(&self.name) {
+            Ok(path) if path.as_str() == self.name && !self.name.contains('/') => Ok(()),
+            _ => Err(GenesisError::BadName),
+        }
+    }
+
     pub fn id(&self) -> FolderId {
         FolderId(Hash::of_record("mylla 2026-12-14 genesis", &encode(self)))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum GenesisError {
+    #[error("this program does not know format {0} of a folder")]
+    OtherFormat(u8),
+    #[error("the name of the folder cannot be a file name")]
+    BadName,
 }
 
 /// One change to a folder, by one device.
@@ -52,8 +75,8 @@ pub struct Op {
     pub kind: OpKind,
     /// The ops that made the versions which the writer saw at the paths it changes. Sorted.
     ///
-    /// Ops and not versions, because two devices can make the same version, at different lamport
-    /// times. The state finds the versions.
+    /// Ops and not versions, because two devices can do the same merge, at different lamport times.
+    /// The state finds the versions.
     pub parents: Vec<OpId>,
     pub author: Author,
     pub precision: Precision,
@@ -84,15 +107,24 @@ pub enum OpKind {
         of: OpId,
         content: Content,
     },
+    /// What the versions in `parents` give when a program merges them, by fixed rules. Two devices
+    /// that do this make the same version, so there is nothing left to resolve.
+    ///
+    /// Only for that. If a person or an agent had a say in the content, it is a [`Put`](Self::Put):
+    /// a write that is the same as another one is still a write of its own.
+    Merge {
+        path: RelPath,
+        content: Content,
+    },
 }
 
 impl OpKind {
     /// What this op leaves at each path that it changes. `None` means deleted.
     pub fn results(&self) -> impl Iterator<Item = (&RelPath, Option<&Content>)> {
         let (first, second) = match self {
-            Self::Put { path, content } | Self::Restore { path, content, .. } => {
-                ((path, Some(content)), None)
-            }
+            Self::Put { path, content }
+            | Self::Restore { path, content, .. }
+            | Self::Merge { path, content } => ((path, Some(content)), None),
             Self::Delete { path } => ((path, None), None),
             Self::Move { from, to, content } => ((from, None), Some((to, Some(content)))),
         };
@@ -223,6 +255,11 @@ impl SignedOp {
         }
     }
 
+    /// Reads the op and checks nothing. Use it for ops that were checked before.
+    pub fn read(&self) -> Result<Op, OpError> {
+        postcard::from_bytes(&self.body).map_err(|_| OpError::Malformed)
+    }
+
     /// Checks the signature, the encoding and the limits. What the op says about other ops is for
     /// [`FolderState`](crate::state::FolderState) to check.
     pub fn open(&self) -> Result<Op, OpError> {
@@ -236,7 +273,7 @@ impl SignedOp {
         if header.v > Op::VERSION {
             return Err(OpError::Newer(header.v));
         }
-        let op: Op = postcard::from_bytes(&self.body).map_err(|_| OpError::Malformed)?;
+        let op = self.read()?;
         // Postcard also reads longer forms of a number, and ignores bytes after the end.
         if encode(&op) != self.body {
             return Err(OpError::Malformed);
@@ -268,6 +305,8 @@ pub enum OpError {
     BadParents,
     #[error("a file cannot move to its own name")]
     MoveToItself,
+    #[error("a merge needs two versions or more")]
+    NothingToMerge,
     #[error("no file can have this content")]
     BadContent,
     #[error("the op is for another folder")]
@@ -325,8 +364,13 @@ impl fmt::Debug for DeviceKey {
 pub trait OpStore {
     type Error;
 
-    /// Returns when the ops would survive a power cut. Only then may a peer see them (decision D8).
-    /// An op that is already there is left alone.
+    /// Adds all of the ops or none. Returns when they would survive a power cut. Only then may a
+    /// peer see them (decision D8). An op that is already there is left alone. An op that builds on
+    /// one that is not there is an error, since the store could never be read back.
+    ///
+    /// After an error, the [`FolderState`](crate::state::FolderState) that admitted the ops is no
+    /// longer of use: it would take them for duplicates when they come again, and they would never
+    /// be stored. Throw it away and make a new one from the store.
     fn append(&mut self, ops: &[SignedOp]) -> Result<(), Self::Error>;
 
     /// All ops, in the order they were added.
@@ -343,15 +387,21 @@ pub trait OpStore {
 }
 
 impl VersionId {
-    /// Leaves out who wrote the version. When two devices merge the same versions, they get the
-    /// same result under the same id, and there is nothing left to resolve.
+    /// What the op `by` leaves at `path`. A write is a version of its own, also if someone else
+    /// writes the same at the same time. Otherwise, whoever replaces one of the two would replace
+    /// the other one without having seen it.
     ///
-    /// For the same reason, the same content on the same parents is an old version if it has been
-    /// replaced or deleted since. So whoever writes after a deletion has to name it as a parent.
+    /// A merge leaves out `by`. Nobody wrote anything, so nothing is lost if the same merge by
+    /// someone else has been replaced.
     ///
     /// `parents` are sorted.
-    pub(crate) fn of(path: &RelPath, content: Option<&Content>, parents: &[VersionId]) -> Self {
-        let record = encode(&(path, content, parents));
+    pub(crate) fn of(
+        path: &RelPath,
+        content: Option<&Content>,
+        parents: &[VersionId],
+        by: Option<OpId>,
+    ) -> Self {
+        let record = encode(&(path, content, parents, by));
         Self(Hash::of_record("mylla 2026-12-14 version", &record))
     }
 }
@@ -473,16 +523,86 @@ mod tests {
         );
 
         let path = RelPath::parse("a/b.md").unwrap();
-        let first = VersionId::of(&path, Some(&content()), &[]);
+        let by = |n| Some(OpId(Hash([n; 32])));
+        let first = VersionId::of(&path, Some(&content()), &[], by(0xb1));
         assert_eq!(
             first.to_string(),
-            "c42408f089454b48edb8314e51bbb1273760c798d8fe09be37d7ce6af613818d"
+            "9ba30d0a81d4e0e40e27eabaf75fe251a10db92852e1fb03beaab8169ddddb2b"
         );
-        let deleted = VersionId::of(&path, None, &[first]);
+        let deleted = VersionId::of(&path, None, &[first], by(0xb2));
         assert_eq!(
             deleted.to_string(),
-            "213eb16f54b9a382fce5eb8f7e0a3430ac9c32f442be47a1436e9c5d44e9b4f4"
+            "bbfff784e964d9b5ed0bc201671e030c4c846836c8adee0dd154233aaf0e07a6"
         );
+        let mut both = [first, deleted];
+        both.sort();
+        let merged = VersionId::of(&path, Some(&content()), &both, None);
+        assert_eq!(
+            merged.to_string(),
+            "d38925b4fc4ad9b74bb7bbe894afb1c1175d81320f93c74508dfd8ae1685422f"
+        );
+    }
+
+    #[test]
+    fn a_genesis_from_a_peer_is_checked() {
+        let with = |v, name: &str| {
+            let genesis = Genesis {
+                v,
+                owner: key().id(),
+                name: name.into(),
+                nonce: [9; 16],
+            };
+            genesis.check()
+        };
+        for name in ["notes", "Säljmöten 2026", "a.b", &"x".repeat(255)] {
+            assert_eq!(with(1, name), Ok(()), "{name}");
+        }
+        let long = "x".repeat(256);
+        for name in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "/x",
+            "a/b",
+            "a\n",
+            "\u{1b}[2J",
+            ".git",
+            "a\u{30a}",
+            &long,
+        ] {
+            assert_eq!(with(1, name), Err(GenesisError::BadName), "{name:?}");
+        }
+        for v in [0, 2] {
+            assert_eq!(with(v, "notes"), Err(GenesisError::OtherFormat(v)));
+        }
+    }
+
+    /// The number of a kind is part of the encoding.
+    #[test]
+    fn kinds_keep_their_numbers() {
+        let (path, of) = (RelPath::parse("a").unwrap(), OpId(Hash([0; 32])));
+        let (to, content) = (RelPath::parse("b").unwrap(), content());
+        let numbers = [
+            OpKind::Put {
+                path: path.clone(),
+                content,
+            },
+            OpKind::Delete { path: path.clone() },
+            OpKind::Move {
+                from: path.clone(),
+                to,
+                content,
+            },
+            OpKind::Restore {
+                path: path.clone(),
+                of,
+                content,
+            },
+            OpKind::Merge { path, content },
+        ]
+        .map(|kind| encode(&kind)[0]);
+        assert_eq!(numbers, [0, 1, 2, 3, 4]);
     }
 
     /// Target T5 in docs/PLAN.md.

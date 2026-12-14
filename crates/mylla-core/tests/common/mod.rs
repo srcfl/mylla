@@ -67,12 +67,19 @@ pub fn writers(count: u32) -> MemberSet {
 
 pub fn state(members: &MemberSet) -> FolderState {
     let mut state = FolderState::new(genesis());
-    state.set_members(members.clone());
+    state.add_members(members.clone());
     state
 }
 
 pub fn put(at: &str, text: &str) -> OpKind {
     OpKind::Put {
+        path: path(at),
+        content: content(text),
+    }
+}
+
+pub fn merge(at: &str, text: &str) -> OpKind {
+    OpKind::Merge {
         path: path(at),
         content: content(text),
     }
@@ -160,8 +167,8 @@ impl Device {
                 .filter(|text| Some(self::content(text)) == content);
             texts.next().unwrap_or(&"?").to_string()
         };
-        let files = self.state.tree().into_iter().map(|(path, version)| {
-            let version = self.state.version(&version).unwrap();
+        let files = self.state.tree().into_iter().map(|(path, versions)| {
+            let version = self.state.version(&versions[0]).unwrap();
             (path.as_str().to_owned(), text(version.content))
         });
         files.collect()

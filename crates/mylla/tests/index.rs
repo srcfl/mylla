@@ -36,6 +36,14 @@ fn path(path: &str) -> RelPath {
     RelPath::parse(path).unwrap()
 }
 
+fn member(person: &str) -> Member {
+    Member {
+        role: Role::Writer,
+        person: person.into(),
+        agent: format!("{person}-codex"),
+    }
+}
+
 /// Writes on top of what `state` has, and returns the op.
 fn write(state: &mut FolderState, key: &DeviceKey, at: &str, text: &str) -> SignedOp {
     let path = path(at);
@@ -80,14 +88,9 @@ fn a_folder_is_the_same_after_a_restart() {
 
     // Another device, which is removed later.
     let mut members = state.members().clone();
-    let member = Member {
-        role: Role::Writer,
-        person: "bob".into(),
-        agent: "bob-codex".into(),
-    };
-    members.bind(key(1).id(), member);
-    state.set_members(members.clone());
-    index.set_members(&members).unwrap();
+    members.bind(key(1).id(), member("bob"));
+    state.add_members(members.clone());
+    index.add_members(&members).unwrap();
 
     let mut ops = Vec::new();
     for (device, at) in [
@@ -103,8 +106,8 @@ fn a_folder_is_the_same_after_a_restart() {
     index.append(&ops[2..]).unwrap();
     let seq_1 = state.frontier()[&key(1).id()][0];
     members.remove(key(1).id(), Some(seq_1));
-    state.set_members(members.clone());
-    index.set_members(&members).unwrap();
+    state.add_members(members.clone());
+    index.add_members(&members).unwrap();
     drop(index);
 
     let index = Index::open(&path).unwrap();
@@ -145,18 +148,83 @@ fn adding_an_op_twice_changes_nothing() {
     assert_eq!(index.all().unwrap(), ops);
 }
 
+/// After a write that failed, for example on a full disk, the state has an op that the index has not.
+/// What builds on it must not get in, or the folder could never be loaded again.
+#[test]
+fn an_op_without_the_ones_before_it_is_refused() {
+    let (_dir, _, mut index) = create();
+    let mut state = index.load().unwrap();
+    let mut members = state.members().clone();
+    members.bind(key(1).id(), member("bob"));
+    state.add_members(members.clone());
+    index.add_members(&members).unwrap();
+    let ops = [
+        write(&mut state, &key(0), "a.md", "1"),
+        // Builds on the first one as a parent, and then as the one before it in the log.
+        write(&mut state, &key(1), "a.md", "2"),
+        write(&mut state, &key(0), "b.md", "3"),
+    ];
+    for op in &ops[1..] {
+        let error = index.append(std::slice::from_ref(op)).unwrap_err();
+        let expected = (op.id(), ops[0].id());
+        assert!(
+            matches!(error, IndexError::Hole { op, missing } if (op, missing) == expected),
+            "{error}"
+        );
+    }
+    // All or nothing.
+    let other = write(&mut index.load().unwrap(), &key(0), "c.md", "4");
+    assert!(index.append(&[other, ops[1].clone()]).is_err());
+    assert_eq!(index.all().unwrap(), []);
+
+    index.append(&ops).unwrap();
+    assert_eq!(index.load().unwrap().digest(), state.digest());
+}
+
 /// Without the missing op, this device would write another op number 1.
 #[test]
 fn a_hole_in_the_log_is_an_error() {
-    let (_dir, _, mut index) = create();
+    let (_dir, path, mut index) = create();
     let mut state = index.load().unwrap();
     let ops = ["1", "2"].map(|text| write(&mut state, &key(0), "a.md", text));
-    index.append(&ops[1..]).unwrap();
-    let error = index.load().err().unwrap();
+    index.append(&ops).unwrap();
+    drop(index);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM ops WHERE seq = 1", []).unwrap();
+    drop(db);
+    let error = Index::open(&path).unwrap().load().err().unwrap();
     assert!(
         matches!(error, IndexError::BadOp(id) if id == ops[1].id()),
         "{error}"
     );
+}
+
+/// Otherwise, a removed device would be back after a restart.
+#[test]
+fn an_old_set_of_members_does_not_replace_a_newer_one() {
+    let (_dir, path, mut index) = create();
+    let mut old = index.load().unwrap().members().clone();
+    old.bind(key(1).id(), member("bob"));
+    let mut new = old.clone();
+    new.remove(key(1).id(), None);
+    index.add_members(&new).unwrap();
+    index.add_members(&old).unwrap();
+    drop(index);
+    let state = Index::open(&path).unwrap().load().unwrap();
+    assert_eq!(state.members(), &new);
+}
+
+#[test]
+fn a_folder_with_a_bad_name_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let bad = Genesis {
+        name: "../notes".into(),
+        ..genesis()
+    };
+    let error = Index::create(&path, &bad).err().unwrap();
+    assert!(matches!(error, IndexError::Genesis(_)), "{error}");
+    assert!(!path.exists());
 }
 
 #[test]
@@ -240,7 +308,7 @@ fn tracked(root: &Path, spelling: &str) -> DiskEntry {
     DiskEntry {
         path: path(spelling),
         spelling: spelling.into(),
-        version: VersionId(Hash::of(spelling.as_bytes())),
+        versions: vec![VersionId(Hash::of(spelling.as_bytes()))],
         stamp: Stamp::of(&fs::metadata(&file).unwrap()),
         read_ns: now_ns(),
     }
@@ -356,7 +424,8 @@ fn unusual_numbers_survive() {
     let entry = DiskEntry {
         path: path("a.md"),
         spelling: "a.md".into(),
-        version: VersionId(Hash([0xff; 32])),
+        // Two devices wrote the same.
+        versions: [0xff, 0].map(|byte| VersionId(Hash([byte; 32]))).into(),
         stamp: Stamp {
             size: u64::MAX,
             mtime_ns: i64::MIN,
@@ -385,9 +454,9 @@ fn warm_start_with_10_000_files() {
     for i in 0..FILES {
         let name = format!("{}/{i}.md", i % 100);
         ops.push(write(&mut state, &key(0), &name, &name));
-        let version = state.heads(&path(&name))[0].id;
+        let versions = vec![state.heads(&path(&name))[0].id];
         entries.push(DiskEntry {
-            version,
+            versions,
             ..tracked(&root, &name)
         });
     }

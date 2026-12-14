@@ -1,6 +1,6 @@
 //! Who may write to a folder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use serde::{Deserialize, Serialize};
 
@@ -9,34 +9,37 @@ use crate::{
     op::{Author, Genesis, Tip},
 };
 
-/// What a device was bound as. It is bound once: a device that comes back gets a new key.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// What a device was bound as.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub role: Role,
     pub person: String,
     pub agent: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
-    Reader,
     Writer,
+    /// May only read. If the device was a writer before, this is its last op that counts. With
+    /// `None`, none of them do, and all that it ever wrote is gone from the folder.
+    Reader(Option<Tip>),
 }
 
 /// The devices that were ever bound to a folder or removed from it.
 ///
 /// It only grows, and the order in which it learns things does not matter, so all peers end up with
-/// the same set (decision D9). Whether a device may be bound or removed at all is for the caller to
-/// check.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// the same set (decision D9). So what was taken from a device is never given back: to write again,
+/// it needs a new key. Whether a device may be bound or removed at all is for the caller to check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemberSet {
+    owner: DeviceId,
     bound: BTreeMap<DeviceId, Member>,
     /// The last op that counts, for devices that were removed.
     removed: BTreeMap<DeviceId, Option<Tip>>,
 }
 
 impl MemberSet {
-    /// The owner may always write. Their names come with a [`bind`](Self::bind).
+    /// The names of the owner come with a [`bind`](Self::bind).
     pub fn new(genesis: &Genesis) -> Self {
         let owner = Member {
             role: Role::Writer,
@@ -44,16 +47,25 @@ impl MemberSet {
             agent: String::new(),
         };
         Self {
+            owner: genesis.owner,
             bound: BTreeMap::from([(genesis.owner, owner)]),
             removed: BTreeMap::new(),
         }
     }
 
-    /// If a device is bound twice, the greater [`Member`] counts. That is arbitrary, but the same
-    /// for everyone.
-    pub fn bind(&mut self, device: DeviceId, member: Member) {
-        let bound = self.bound.entry(device).or_insert_with(|| member.clone());
-        *bound = member.max(bound.clone());
+    /// Binds a device, or adds to what it was bound as. Once someone has made it a reader, it is
+    /// one, whatever else comes or came before. That way, the owner can make a reader of a device
+    /// that has bound itself as a writer. The owner is always a writer.
+    ///
+    /// If the names differ, the greater ones count. That is arbitrary, but the same for everyone.
+    pub fn bind(&mut self, device: DeviceId, mut member: Member) {
+        if device == self.owner {
+            member.role = Role::Writer;
+        }
+        match self.bound.entry(device) {
+            Entry::Vacant(entry) => drop(entry.insert(member)),
+            Entry::Occupied(mut entry) => entry.get_mut().merge(member),
+        }
     }
 
     /// Removes a device for good. Its ops up to and including `last` still count, or none of them
@@ -61,6 +73,19 @@ impl MemberSet {
     pub fn remove(&mut self, device: DeviceId, last: Option<Tip>) {
         let removed = self.removed.entry(device).or_insert(last);
         *removed = last.min(*removed);
+    }
+
+    /// Adds all that `other` knows. A set of another folder, with another owner, adds nothing.
+    pub fn merge(&mut self, other: Self) {
+        if other.owner != self.owner {
+            return;
+        }
+        for (device, member) in other.bound {
+            self.bind(device, member);
+        }
+        for (device, last) in other.removed {
+            self.remove(device, last);
+        }
     }
 
     /// The device as it was bound, also after it was removed.
@@ -73,21 +98,42 @@ impl MemberSet {
         self.bound.contains_key(&device) && !self.removed.contains_key(&device)
     }
 
-    /// Whether the device is or was a writer.
+    /// Whether the device may write now.
     pub fn is_writer(&self, device: DeviceId) -> bool {
-        self.get(device)
-            .is_some_and(|member| member.role == Role::Writer)
+        let role = self.get(device).map(|member| member.role);
+        self.is_member(device) && role == Some(Role::Writer)
     }
 
-    /// The last op that counts, if the device was removed.
-    pub(crate) fn removed(&self, device: DeviceId) -> Option<Option<Tip>> {
-        self.removed.get(&device).copied()
+    /// The last op that counts, if the device may no longer write.
+    pub(crate) fn last_op(&self, device: DeviceId) -> Option<Option<Tip>> {
+        let reader = match self.get(device)?.role {
+            Role::Writer => None,
+            Role::Reader(last) => Some(last),
+        };
+        let removed = self.removed.get(&device).copied();
+        reader.into_iter().chain(removed).min()
     }
 
-    /// Whether `author` is the person and agent that the device was bound to.
+    /// Whether `author` is the person and agent that the device was bound to. Until we know who
+    /// they are, nobody is.
     pub(crate) fn vouches_for(&self, device: DeviceId, author: &Author) -> bool {
-        self.get(device)
-            .is_some_and(|m| m.person == author.person && m.agent == author.agent)
+        self.get(device).is_some_and(|m| {
+            let has_names = !m.person.is_empty() && !m.agent.is_empty();
+            has_names && m.person == author.person && m.agent == author.agent
+        })
+    }
+}
+
+impl Member {
+    fn merge(&mut self, other: Self) {
+        let role = match (self.role, other.role) {
+            (Role::Reader(a), Role::Reader(b)) => Role::Reader(a.min(b)),
+            (Role::Writer, role) | (role, Role::Writer) => role,
+        };
+        if (&other.person, &other.agent) > (&self.person, &self.agent) {
+            *self = other;
+        }
+        self.role = role;
     }
 }
 
@@ -126,24 +172,62 @@ mod tests {
         assert!(set.is_member(owner) && set.is_writer(owner));
         set.bind(owner, member(Role::Writer, "alice-claude"));
         assert_eq!(set.get(owner).unwrap().agent, "alice-claude");
-        set.bind(owner, member(Role::Reader, "alice-claude"));
+        set.bind(owner, member(Role::Reader(None), "alice-claude"));
         assert!(set.is_writer(owner));
+        assert_eq!(set.last_op(owner), None);
+    }
+
+    /// Until the owner is bound, its names are empty. An op without names must not match them.
+    #[test]
+    fn nobody_is_verified_without_a_name() {
+        let (mut set, owner) = (set(), DeviceId([1; 32]));
+        let mut author = Author::default();
+        assert!(!set.vouches_for(owner, &author));
+        set.bind(owner, member(Role::Writer, ""));
+        author.person = "alice".into();
+        assert!(!set.vouches_for(owner, &author));
+        set.bind(owner, member(Role::Writer, "alice-claude"));
+        assert!(!set.vouches_for(owner, &author));
+        author.agent = "alice-claude".into();
+        assert!(set.vouches_for(owner, &author));
     }
 
     #[test]
     fn readers_and_strangers_do_not_write() {
         let (mut set, device) = (set(), DeviceId([2; 32]));
         assert!(!set.is_member(device) && !set.is_writer(device));
-        set.bind(device, member(Role::Reader, "bob"));
+        set.bind(device, member(Role::Reader(None), "bob"));
         assert!(set.is_member(device) && !set.is_writer(device));
+    }
+
+    /// Spec §4.6: the device binds itself, and the owner makes it a reader.
+    #[test]
+    fn the_owner_can_make_a_reader_of_a_writer() {
+        let device = DeviceId([2; 32]);
+        let itself = member(Role::Writer, "bob");
+        let by_owner = member(Role::Reader(Some(tip(4))), "bob");
+        for roles in [[&itself, &by_owner], [&by_owner, &itself]] {
+            let mut set = set();
+            for role in roles {
+                set.bind(device, role.clone());
+            }
+            assert!(set.is_member(device) && !set.is_writer(device));
+            assert_eq!(set.last_op(device), Some(Some(tip(4))));
+            // Removed later, as of an op that no longer counts.
+            set.remove(device, Some(tip(6)));
+            assert_eq!(set.last_op(device), Some(Some(tip(4))));
+            assert!(!set.is_member(device));
+        }
     }
 
     #[test]
     fn order_does_not_matter() {
         let device = DeviceId([2; 32]);
-        let steps: [fn(&mut MemberSet, DeviceId); 5] = [
+        let steps: [fn(&mut MemberSet, DeviceId); 7] = [
             |set, d| set.bind(d, member(Role::Writer, "bob")),
-            |set, d| set.bind(d, member(Role::Reader, "carol")),
+            |set, d| set.bind(d, member(Role::Reader(Some(tip(8))), "carol")),
+            |set, d| set.bind(d, member(Role::Reader(Some(tip(5))), "bob")),
+            |set, d| set.bind(d, member(Role::Writer, "dave")),
             |set, d| set.remove(d, Some(tip(7))),
             |set, d| set.remove(d, Some(tip(4))),
             |set, d| set.remove(d, Some(tip(9))),
@@ -153,19 +237,41 @@ mod tests {
             order.iter().for_each(|&i| steps[i](&mut set, device));
             set
         };
-        let expected = after(&[0, 1, 2, 3, 4]);
-        assert_eq!(expected.removed(device), Some(Some(tip(4))));
-        assert!(expected.is_writer(device) && !expected.is_member(device));
-        for order in [[4, 3, 2, 1, 0], [2, 0, 4, 1, 3], [3, 1, 0, 4, 2]] {
+        let expected = after(&[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(expected.last_op(device), Some(Some(tip(4))));
+        assert_eq!(expected.get(device).unwrap().agent, "dave");
+        assert_eq!(after(&[3, 2, 1]).last_op(device), Some(Some(tip(5))));
+        for order in [[6, 5, 4, 3, 2, 1, 0], [2, 0, 4, 1, 3, 6, 5]] {
             assert_eq!(after(&order), expected);
+            // Also when two peers each know a part, and then tell each other.
+            for at in 0..order.len() {
+                let (a, b) = order.split_at(at);
+                let mut both = after(a);
+                both.merge(after(b));
+                assert_eq!(both, expected);
+            }
         }
+    }
+
+    #[test]
+    fn a_set_of_another_folder_adds_nothing() {
+        let mut set = set();
+        let before = set.clone();
+        set.merge(MemberSet::new(&Genesis {
+            v: 1,
+            owner: DeviceId([2; 32]),
+            name: "other".into(),
+            nonce: [0; 16],
+        }));
+        assert_eq!(set, before);
     }
 
     #[test]
     fn a_device_can_be_removed_with_all_its_ops() {
         let (mut set, device) = (set(), DeviceId([2; 32]));
+        set.bind(device, member(Role::Writer, "bob"));
         set.remove(device, Some(tip(4)));
         set.remove(device, None);
-        assert_eq!(set.removed(device), Some(None));
+        assert_eq!(set.last_op(device), Some(None));
     }
 }

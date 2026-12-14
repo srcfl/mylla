@@ -48,7 +48,7 @@ id! {
     OpId(Hash)
 }
 id! {
-    /// The hash of a version: path, content and parents, but not who wrote it.
+    /// The hash of a version: path, content, parents and, unless it is a merge, the op.
     VersionId(Hash)
 }
 

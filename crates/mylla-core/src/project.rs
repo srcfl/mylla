@@ -6,60 +6,73 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use caseless::Caseless;
+use unicode_normalization::UnicodeNormalization;
+
 use crate::{
     id::VersionId,
     path::RelPath,
     state::{FolderState, Version},
 };
 
+/// Heads of one path with the same content, highest first.
+type File<'a> = Vec<&'a Version>;
+
 impl FolderState {
     /// All files of the folder, conflict copies included. The same on every peer.
     ///
-    /// It fits on every file system we know: no two names differ only in letter case, as in
+    /// Each file comes with the versions that it shows, highest first: all heads of one path with
+    /// the same content. Whoever saves or deletes the file has seen them all, so all of them are
+    /// the base of that write (decision D2). If one is left out, it comes back as a conflict copy.
+    ///
+    /// The names fit on every file system we know: no two differ only in letter case, as in
     /// `Notes.md` and `notes.md`, and no file has the name of a directory.
     ///
     /// It goes through all paths, since a file can take the name of another path's conflict copy.
     /// Call it once for a batch of ops.
-    pub fn tree(&self) -> BTreeMap<RelPath, VersionId> {
+    pub fn tree(&self) -> BTreeMap<RelPath, Vec<VersionId>> {
         // Names that are in use, folded: of directories first, then of files.
         let mut taken = BTreeSet::new();
-        let mut winners: BTreeMap<String, Vec<&Version>> = BTreeMap::new();
+        let mut winners: BTreeMap<String, Vec<File>> = BTreeMap::new();
         let mut copies = Vec::new();
         for (path, state) in &self.paths {
             let heads = self.ranked(state);
-            if heads.iter().all(|head| head.content.is_none()) {
+            let mut files: Vec<File> = Vec::new();
+            for head in heads.iter().filter(|head| head.content.is_some()) {
+                match files.iter_mut().find(|f| f[0].content == head.content) {
+                    Some(file) => file.push(head),
+                    None => files.push(vec![head]),
+                }
+            }
+            if files.is_empty() {
                 continue;
             }
             let name = fold(path.as_str());
             let parents = name.match_indices('/').map(|(i, _)| name[..i].to_owned());
             taken.extend(parents);
-            for (i, head) in heads.iter().enumerate() {
-                if i == 0 && head.content.is_some() {
-                    winners.entry(name.clone()).or_default().push(head);
-                // The same content again is nothing to look at.
-                } else if head.content.is_some()
-                    && heads[..i].iter().all(|other| other.content != head.content)
-                {
-                    copies.push(*head);
-                }
+            let mut files = files.into_iter();
+            if heads[0].content.is_some() {
+                winners.entry(name).or_default().extend(files.next());
             }
+            copies.extend(files);
         }
 
+        let ids = |file: File| file.iter().map(|version| version.id).collect();
         let mut tree = BTreeMap::new();
-        for (name, mut versions) in winners {
-            versions.sort_by_cached_key(|version| self.rank(version));
+        for (name, mut files) in winners {
+            files.sort_by_cached_key(|file| self.rank(file[0]));
             if !taken.contains(&name)
-                && let Some(winner) = versions.pop()
+                && let Some(winner) = files.pop()
             {
-                tree.insert(winner.path.clone(), winner.id);
+                tree.insert(winner[0].path.clone(), ids(winner));
                 taken.insert(name);
             }
-            copies.extend(versions);
+            copies.extend(files);
         }
-        for version in copies {
-            let mut names = (0..).map(|attempt| self.copy_name(version, attempt));
+        for file in copies {
+            let mut names = (0..).map(|attempt| self.copy_name(file[0], attempt));
             let name = names.find(|name| taken.insert(fold(name.as_str())));
-            tree.extend(name.map(|name| (name, version.id)));
+            tree.extend(name.map(|name| (name, ids(file))));
         }
         tree
     }
@@ -84,22 +97,12 @@ impl FolderState {
 }
 
 /// Two names that are the same file on a Mac, and on other systems that ignore letter case, fold to
-/// the same string.
+/// the same string. This is canonical caseless matching, from section 3.13 of the Unicode standard.
+///
+/// Every peer needs the same tables, so they come from crates with a fixed version. Those in `std`
+/// change with the compiler.
 fn fold(name: &str) -> String {
-    let mut folded = String::with_capacity(name.len());
-    for c in name.chars() {
-        match c {
-            // Its capital is `I`, like that of `i`, but the two are different letters.
-            'ı' => folded.push(c),
-            // Down, up and down again, so that `ß` meets `ẞ` and `ss`, and `σ` meets `ς`.
-            _ => folded.extend(
-                c.to_lowercase()
-                    .flat_map(char::to_uppercase)
-                    .flat_map(char::to_lowercase),
-            ),
-        }
-    }
-    folded
+    name.nfd().default_case_fold().nfd().collect()
 }
 
 /// A time as `yyyymmddThhmm`, in UTC.
@@ -146,9 +149,35 @@ mod tests {
         ] {
             assert_eq!(fold(a), fold(b), "{a} and {b}");
         }
+        // Two spellings that are the same letters once the case is gone.
+        for (a, b) in [
+            ("\u{1fb3}", "\u{1fbc}"),
+            ("\u{390}", "\u{1fd3}"),
+            ("\u{1f0}\u{323}", "J\u{323}\u{30c}"),
+            ("\u{3b1}\u{345}\u{301}", "\u{391}\u{301}\u{345}"),
+        ] {
+            assert_eq!(fold(a), fold(b), "{a:?} and {b:?}");
+        }
         // Two Turkish words: a border and a nerve.
         assert_ne!(fold("sınır"), fold("sinir"));
         assert_ne!(fold("a"), fold("å"));
+    }
+
+    /// Peers with other tables would show other files. So if this test fails, the protocol has
+    /// changed. It covers the tables of both crates, also what [`RelPath`] uses.
+    #[test]
+    fn the_unicode_tables_are_fixed() {
+        let mut all = String::new();
+        for c in '\0'..=char::MAX {
+            all += &fold(c.encode_utf8(&mut [0; 4]));
+            all.extend(c.nfc());
+            all.push('\n');
+        }
+        let hash = crate::id::Hash::of(all.as_bytes()).to_string();
+        assert_eq!(
+            hash,
+            "2611287e8b15c92de16e24fb77cd9ce54c5ff5b3841edf1ec726ab1a67053672"
+        );
     }
 
     #[test]

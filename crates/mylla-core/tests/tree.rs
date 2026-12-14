@@ -68,7 +68,7 @@ fn a_copy_is_not_in_the_log_and_goes_when_the_conflict_is_settled() {
     }]);
     assert_eq!(a.state.tree().len(), 2);
     for file in a.state.tree().values() {
-        assert_eq!(a.state.version(file).unwrap().path, path("a.md"));
+        assert_eq!(a.state.version(&file[0]).unwrap().path, path("a.md"));
     }
     a.write(put("a.md", "three"));
     assert_eq!(files(&a), names(&[("a.md", "three")]));
@@ -123,6 +123,32 @@ fn the_same_content_is_shown_once() {
         vec![d.write(OpKind::Put { path, content })]
     }]);
     assert_eq!(a.state.tree().len(), 2);
+}
+
+/// Whoever deletes or saves a file has seen all the versions that it shows. If the write left one of
+/// them out, that one would come back as a conflict copy.
+#[test]
+fn a_file_names_all_versions_that_it_shows() {
+    let same = || {
+        meet([
+            &|d| vec![d.write(put("a.md", "one"))],
+            &|d| vec![d.write(put("a.md", "one"))],
+            &|d| vec![d.write(put("a.md", "base")), d.write(delete("a.md"))],
+        ])
+    };
+    for (kind, left) in [(delete("a.md"), vec![]), (put("a.md", "two"), vec!["two"])] {
+        let mut a = same();
+        // The deletion won, so the file has the name of a copy.
+        let tree = a.state.tree();
+        let (name, shown) = tree.first_key_value().unwrap();
+        assert!(name.as_str().starts_with("a.conflict-agent"), "{name:?}");
+        assert_eq!((tree.len(), shown.len()), (1, 2));
+        let heads: Vec<_> = a.state.heads(&path("a.md")).iter().map(|v| v.id).collect();
+        assert_eq!(shown[..], heads[1..], "the highest first");
+        a.write_on(kind, shown);
+        let files = files(&a).into_iter().map(|(_, text)| text);
+        assert_eq!(files.collect::<Vec<_>>(), left);
+    }
 }
 
 /// On a Mac, these are the same file.
@@ -198,29 +224,109 @@ fn copies_never_take_the_name_of_another_file() {
     }
 }
 
-/// Device 1 never saw the file, and creates one with the same content. That is the version which
-/// device 0 has since replaced, so there is no conflict.
-#[test]
-fn the_same_file_made_twice_is_one_version() {
-    let a = meet([
-        &|d| vec![d.write(put("a.md", "one")), d.write(put("a.md", "two"))],
-        &|d| vec![d.write(put("a.md", "one"))],
-    ]);
-    assert_eq!(files(&a), names(&[("a.md", "two")]));
-    assert_eq!(a.state.history(&path("a.md")).len(), 3);
+/// Two devices do the same, and then one of them goes on. It never saw the other one's write, so it
+/// has not replaced it.
+mod the_same_write_twice {
+    use super::*;
+
+    #[test]
+    fn a_new_file() {
+        // Device 0 changed its file again.
+        let a = meet([
+            &|d| vec![d.write(put("a.md", "one")), d.write(put("a.md", "two"))],
+            &|d| vec![d.write(put("a.md", "one"))],
+        ]);
+        let expected = [
+            ("a.md", "two"),
+            ("a.conflict-agent1-20261214T1200.md", "one"),
+        ];
+        assert_eq!(files(&a), names(&expected));
+
+        // Device 0 deleted its file, and device 1 has the higher lamport time.
+        let a = meet([
+            &|d| vec![d.write(put("a.md", "one")), d.write(delete("a.md"))],
+            &|d| {
+                let mut ops = ["base", "two"].map(|text| d.write(put("x", text))).to_vec();
+                ops.push(d.write(put("a.md", "one")));
+                ops
+            },
+        ]);
+        assert_eq!(files(&a), names(&[("a.md", "one"), ("x", "two")]));
+    }
+
+    #[test]
+    fn an_edit() {
+        let base = Device::new(0, &writers(2)).write(put("status", "base"));
+        let a = meet([
+            // There and back again.
+            &|d| {
+                ["base", "one", "base"]
+                    .map(|text| d.write(put("status", text)))
+                    .to_vec()
+            },
+            &|d| {
+                d.take([&base]);
+                vec![d.write(put("status", "one"))]
+            },
+        ]);
+        let expected = [
+            ("status", "base"),
+            ("status.conflict-agent1-20261214T1200", "one"),
+        ];
+        assert_eq!(files(&a), names(&expected));
+    }
+
+    /// The file is not at `a.md` any more, so it has to be at `b.md` (decision D7).
+    #[test]
+    fn a_move() {
+        let base = Device::new(0, &writers(2)).write(put("a.md", "one"));
+        let a = meet([
+            &|d| {
+                let ops = [put("a.md", "one"), rename("a.md", "b.md", "one")];
+                ops.map(|kind| d.write(kind)).to_vec()
+            },
+            &|d| {
+                d.take([&base]);
+                let ops = [put("b.md", "one"), put("b.md", "two"), delete("b.md")];
+                ops.map(|kind| d.write(kind)).to_vec()
+            },
+        ]);
+        let expected = [("b.conflict-agent0-20261214T1200.md", "one")];
+        assert_eq!(files(&a), names(&expected));
+    }
+
+    /// Settling a conflict by hand is a write like any other.
+    #[test]
+    fn settling_a_conflict() {
+        let forks = [0, 1].map(|n| Device::new(n, &writers(2)).write(put("a.md", &n.to_string())));
+        let a = meet([
+            &|d| {
+                d.take(&forks);
+                let ops = [put("a.md", "one"), put("a.md", "two")];
+                [&forks[..], &ops.map(|kind| d.write(kind))].concat()
+            },
+            &|d| {
+                d.take(&forks);
+                vec![d.write(put("a.md", "one"))]
+            },
+        ]);
+        let expected = [
+            ("a.md", "two"),
+            ("a.conflict-agent1-20261214T1200.md", "one"),
+        ];
+        assert_eq!(files(&a), names(&expected));
+    }
 }
 
-/// Why a writer that saw a deletion has to say so, also when it knows of no file.
 #[test]
 fn a_file_can_come_back_after_a_deletion() {
     let mut a = Device::new(0, &writers(1));
-    a.write(put("a.md", "one"));
-    a.write(delete("a.md"));
-    let deletion = a.state.heads(&path("a.md"))[0].id;
-    a.write_on(put("a.md", "one"), &[]);
-    assert_eq!(files(&a), []);
-    a.write_on(put("a.md", "one"), &[deletion]);
-    assert_eq!(files(&a), names(&[("a.md", "one")]));
+    for _ in 0..3 {
+        a.write(put("a.md", "one"));
+        assert_eq!(files(&a), names(&[("a.md", "one")]));
+        a.write(delete("a.md"));
+        assert_eq!(files(&a), []);
+    }
 }
 
 /// The name of the agent is only a claim by the writer.

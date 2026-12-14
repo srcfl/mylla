@@ -9,9 +9,9 @@ use std::{
 };
 
 use mylla_core::{
-    id::{DeviceId, Hash, OpId, VersionId},
+    id::{DeviceId, OpId, VersionId},
     member::MemberSet,
-    op::{Genesis, OpError, OpStore, SignedOp},
+    op::{Genesis, GenesisError, OpError, OpStore, SignedOp},
     path::RelPath,
     state::{Admit, FolderState},
 };
@@ -39,7 +39,7 @@ const TABLES: &str = "
     CREATE TABLE disk (
         path TEXT PRIMARY KEY,
         spelling TEXT NOT NULL,
-        version BLOB NOT NULL,
+        versions BLOB NOT NULL,
         size INTEGER NOT NULL,
         mtime_ns INTEGER NOT NULL,
         inode INTEGER NOT NULL,
@@ -62,8 +62,12 @@ pub enum IndexError {
     /// number, and our log would fork (decision D8).
     #[error("op {0} in the index does not fit the ones before it")]
     BadOp(OpId),
+    #[error("op {op} builds on {missing}, which is not in the index")]
+    Hole { op: OpId, missing: OpId },
     #[error("the index is damaged: {0}")]
     Damaged(&'static str),
+    #[error(transparent)]
+    Genesis(#[from] GenesisError),
     #[error(transparent)]
     Op(#[from] OpError),
     #[error("the index failed: {0}")]
@@ -89,7 +93,9 @@ pub struct DiskEntry {
     pub path: RelPath,
     /// The name as it is on disk. A Mac may have it in another Unicode form or letter case.
     pub spelling: String,
-    pub version: VersionId,
+    /// The versions that the file shows, as [`FolderState::tree`] gives them. Together, they are the
+    /// base of the next write to it.
+    pub versions: Vec<VersionId>,
     pub stamp: Stamp,
     /// When we started to read or write the file, in nanoseconds since 1970.
     pub read_ns: i64,
@@ -139,6 +145,7 @@ impl DiskEntry {
 impl Index {
     /// Makes the index of a new folder.
     pub fn create(path: &Path, genesis: &Genesis) -> Result<Self> {
+        genesis.check()?;
         let mut db = connect(path, OpenFlags::SQLITE_OPEN_CREATE)?;
         // All or nothing, so that we can try again after a crash.
         let tx = db.transaction()?;
@@ -169,8 +176,10 @@ impl Index {
         let (genesis, members): (Vec<u8>, Vec<u8>) =
             self.0
                 .query_row("SELECT genesis, members FROM folder", [], folder)?;
-        let mut state = FolderState::new(decode(&genesis, "genesis")?);
-        state.set_members(decode(&members, "members")?);
+        let genesis: Genesis = decode(&genesis, "genesis")?;
+        genesis.check()?;
+        let mut state = FolderState::new(genesis);
+        state.add_members(decode(&members, "members")?);
         for op in self.all()? {
             let id = op.id();
             if !matches!(state.admit(op), Admit::Applied(_)) {
@@ -180,16 +189,21 @@ impl Index {
         Ok(state)
     }
 
-    /// Call this before adding ops that were accepted because of these members.
-    pub fn set_members(&mut self, members: &MemberSet) -> Result<()> {
-        let sql = "UPDATE folder SET members = ?";
-        self.0.execute(sql, [encode(members)])?;
-        Ok(())
+    /// Adds what `members` knows to what is stored. Call this before adding ops that were accepted
+    /// because of these members.
+    pub fn add_members(&mut self, members: &MemberSet) -> Result<()> {
+        let tx = self.0.transaction()?;
+        let sql = "SELECT members FROM folder";
+        let stored: Vec<u8> = tx.query_row(sql, [], |row| row.get(0))?;
+        let mut all: MemberSet = decode(&stored, "members")?;
+        all.merge(members.clone());
+        tx.execute("UPDATE folder SET members = ?", [encode(&all)])?;
+        Ok(tx.commit()?)
     }
 
     /// The files that Mylla knows on disk.
     pub fn disk(&self) -> Result<Vec<DiskEntry>> {
-        let sql = "SELECT path, spelling, version, size, mtime_ns, inode, exec, read_ns
+        let sql = "SELECT path, spelling, versions, size, mtime_ns, inode, exec, read_ns
                    FROM disk ORDER BY path";
         let mut query = self.0.prepare_cached(sql)?;
         let entries = query.query_and_then([], |row| {
@@ -197,7 +211,7 @@ impl Index {
             Ok(DiskEntry {
                 path: RelPath::parse(&path).map_err(|_| IndexError::Damaged("path"))?,
                 spelling: row.get(1)?,
-                version: VersionId(Hash(row.get(2)?)),
+                versions: decode(&row.get::<_, Vec<u8>>(2)?, "versions")?,
                 stamp: Stamp {
                     size: row.get::<_, i64>(3)?.cast_unsigned(),
                     mtime_ns: row.get(4)?,
@@ -219,7 +233,7 @@ impl Index {
             insert.execute(params![
                 entry.path.as_str(),
                 entry.spelling,
-                entry.version.as_ref(),
+                encode(&entry.versions),
                 entry.stamp.size.cast_signed(),
                 entry.stamp.mtime_ns,
                 entry.stamp.inode.cast_signed(),
@@ -255,17 +269,23 @@ impl OpStore for Index {
         let sql = "INSERT INTO ops (id, writer, seq, body, sig) VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT (id) DO NOTHING";
         let mut insert = tx.prepare_cached(sql)?;
-        for op in ops {
-            let header = op.header()?;
+        let mut find = tx.prepare_cached("SELECT 1 FROM ops WHERE id = ?")?;
+        for signed in ops {
+            let (id, op) = (signed.id(), signed.read()?);
+            for missing in op.names() {
+                if !find.exists([missing.as_ref()])? {
+                    return Err(IndexError::Hole { op: id, missing });
+                }
+            }
             insert.execute(params![
-                op.id().as_ref(),
-                header.writer.as_ref(),
-                header.seq.cast_signed(),
-                &op.body[..],
-                op.sig,
+                id.as_ref(),
+                op.writer.as_ref(),
+                op.seq.cast_signed(),
+                &signed.body[..],
+                signed.sig,
             ])?;
         }
-        drop(insert);
+        drop((insert, find));
         Ok(tx.commit()?)
     }
 

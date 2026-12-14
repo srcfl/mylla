@@ -22,7 +22,7 @@ use mylla_core::{
     id::{Hash, OpId, VersionId},
     member::{MemberSet, Role},
     op::{Op, OpKind, SignedOp},
-    state::{Admit, Changes, DraftError, FolderState},
+    state::{Admit, Changes, DraftError, FolderState, LogEntry},
 };
 use rand::{RngExt, SeedableRng, rngs::ChaCha8Rng, seq::IndexedRandom};
 
@@ -124,7 +124,8 @@ impl World {
         let j = (i + self.rng.random_range(1..PEERS)) % PEERS;
         let action = self.rng.random_range(0..100);
         match action {
-            0..35 => self.write(i),
+            0..32 => self.write(i),
+            32..35 => self.merge(i),
             35..80 => (0..8).for_each(|_| self.deliver()),
             80..87 => self.send_all(i, j),
             87..91 => self.tell_members(i),
@@ -132,7 +133,7 @@ impl World {
             93..96 => self.restart(i),
             96..97 => self.peers[i].backup = self.peers[i].disk.clone(),
             97..98 => self.restore_backup(i),
-            98..99 => self.remove(i),
+            98..99 => self.stop(i),
             _ => self.peers[i].device.now += self.rng.random_range(-90_000..90_000),
         }
         self.trace.update(&[action, i as u8]);
@@ -173,8 +174,24 @@ impl World {
             );
         }
         base.truncate(Op::MAX_PARENTS);
+        self.sign(i, kind, &base);
+    }
 
-        let op = match device.draft(kind, &base) {
+    /// Merges the first two heads of a path, as any device would do it.
+    fn merge(&mut self, i: usize) {
+        let state = &self.peers[i].device.state;
+        let paths = PATHS.map(|at| (at, state.heads(&path(at))));
+        let mut forks = paths.iter().filter(|(_, heads)| heads.len() > 1);
+        if let Some((at, heads)) = forks.next() {
+            let text = format!("{:?} + {:?}", heads[0].content, heads[1].content);
+            let base = [heads[0].id, heads[1].id];
+            self.sign(i, merge(at, &text), &base);
+        }
+    }
+
+    fn sign(&mut self, i: usize, kind: OpKind, base: &[VersionId]) {
+        let device = &self.peers[i].device;
+        let op = match device.draft(kind, base) {
             Ok(op) => device.key.sign(&op),
             Err(DraftError::Forked | DraftError::NotAWriter) => return self.new_key(i),
             // Its missing ops may still come. After a restart, it no longer knows of them.
@@ -241,7 +258,7 @@ impl World {
     fn tell_members(&mut self, i: usize) {
         let Peer { device, disk, .. } = &mut self.peers[i];
         disk.members = self.members.clone();
-        let changes = device.state.set_members(self.members.clone());
+        let changes = device.state.add_members(self.members.clone());
         self.applied(i, changes);
     }
 
@@ -271,10 +288,10 @@ impl World {
         self.saw("restored");
     }
 
-    /// The owner removes a device that it thinks is lost, as of some op that the owner knows.
-    fn remove(&mut self, i: usize) {
+    /// The owner removes a device or makes it a reader, as of some op that the owner knows.
+    fn stop(&mut self, i: usize) {
         let id = self.peers[i].device.key.id();
-        if i == 0 || !self.members.is_member(id) {
+        if i == 0 || !self.members.is_writer(id) {
             return;
         }
         let owner = &self.peers[0].disk.ops;
@@ -283,8 +300,14 @@ impl World {
             .collect::<Vec<_>>()
             .choose(&mut self.rng)
             .map(|op| tip(op));
-        self.members.remove(id, last);
-        self.saw("removed");
+        if self.rng.random() {
+            self.members.remove(id, last);
+            self.saw("removed");
+        } else {
+            let reader = member(self.peers[i].device.n, Role::Reader(last));
+            self.members.bind(id, reader);
+            self.saw("made a reader");
+        }
     }
 
     /// A device that cannot go on gets a new key, as if it were new.
@@ -339,7 +362,7 @@ impl World {
 
         let tree = state.tree();
         let mut shown: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for file in tree.values().map(|id| state.version(id).unwrap()) {
+        for file in tree.values().map(|ids| state.version(&ids[0]).unwrap()) {
             shown.entry(&file.path).or_default().push(file.content);
         }
         for path in PATHS.map(path) {
@@ -354,18 +377,40 @@ impl World {
                     "{head:?} is not shown"
                 );
             }
-            let mut below: Vec<VersionId> = heads.iter().map(|head| head.id).collect();
-            let mut reachable = BTreeSet::new();
-            while let Some(id) = below.pop() {
-                if reachable.insert(id) {
-                    below.extend(&state.version(&id).unwrap().parents);
+            // Every op that counts is shown, unless someone who saw it replaced it. This is worked
+            // out from the ops and not from the versions, since those are what is being checked.
+            let mut history = state.history(&path);
+            history.retain(|entry| entry.version.path == path);
+            let mut replaced = BTreeSet::new();
+            // An op comes before the ones that it names.
+            for entry in &history {
+                if entry.counts || replaced.contains(&entry.id) {
+                    replaced.extend(entry.op.parents.iter().copied());
                 }
             }
-            for entry in state.history(&path) {
-                let lost = entry.version.path == path && !reachable.contains(&entry.version.id);
-                assert!(!entry.counts || !lost, "{:?} is lost", entry.op);
-                if !entry.counts {
+            for LogEntry {
+                id,
+                op,
+                version,
+                counts,
+                ..
+            } in history
+            {
+                // The same merge by someone else is as good as this one.
+                let same = match op.kind {
+                    OpKind::Merge { .. } => version.ops.clone(),
+                    _ => [id].into(),
+                };
+                if same.len() > 1 {
+                    seen.push("same merge");
+                }
+                if !counts {
                     seen.push("void");
+                } else if version.content.is_some() && same.is_disjoint(&replaced) {
+                    let shown = shown
+                        .get(&path)
+                        .is_some_and(|s| s.contains(&version.content));
+                    assert!(shown, "{op:?} is lost");
                 }
             }
         }
@@ -404,7 +449,15 @@ fn devices_agree_and_no_write_is_lost() {
     }
     println!("{total:?}");
     for trouble in [
-        "held", "behind", "new key", "removed", "restored", "conflict", "void",
+        "held",
+        "behind",
+        "new key",
+        "removed",
+        "made a reader",
+        "restored",
+        "conflict",
+        "void",
+        "same merge",
     ] {
         let count = total.get(trouble).copied().unwrap_or_default();
         assert!(u64::from(count) > seeds / 20, "too kind: {total:?}");
