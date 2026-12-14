@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, BufRead},
+    net::Ipv4Addr,
     path::Path,
     process::{Child, Command, Stdio},
     sync::{
@@ -16,10 +17,10 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     endpoint::{
-        Connection, QuicTransportConfig, QuicTransportConfigBuilder, ReadError, ReadExactError,
-        RecvStream, SendStream, VarInt, presets,
+        Connection, PortmapperConfig, QuicTransportConfig, QuicTransportConfigBuilder, ReadError,
+        ReadExactError, RecvStream, SendStream, VarInt, presets,
     },
 };
 use mylla::{
@@ -30,6 +31,7 @@ use mylla::{
 };
 use mylla_core::{
     chunk::{Content, MAX_CHUNK},
+    engine::Engine,
     id::{DeviceId, FolderId, Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
     op::{Author, DeviceKey, Genesis, OpKind, Precision, SignedOp, Tip},
@@ -39,7 +41,10 @@ use mylla_core::{
 };
 use serde::Serialize;
 use tempfile::TempDir;
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::Mutex,
+    time::{sleep, timeout},
+};
 
 /// What a stream or a connection ends with if the other device may not have the folder.
 const REFUSED: VarInt = VarInt::from_u32(1);
@@ -105,14 +110,19 @@ fn tempdir() -> TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
 }
 
-/// A store that counts what goes over the network.
+/// A store that counts what goes over the network, and can be behind a slow line.
 struct Store {
     inner: IrohStore,
     /// Blobs that other devices have asked for.
     asked: AtomicU64,
+    /// Blobs that they got.
+    sent: AtomicU64,
     /// Bytes that were stored here, also if they were here before. After an import, these are all
     /// from other devices.
     came: AtomicU64,
+    /// How many milliseconds it takes to send a blob. Without it, as fast as possible.
+    pace: AtomicU64,
+    line: Mutex<()>,
 }
 
 impl Store {
@@ -120,8 +130,21 @@ impl Store {
         Self {
             inner: IrohStore::open(dir).await.unwrap(),
             asked: AtomicU64::new(0),
+            sent: AtomicU64::new(0),
             came: AtomicU64::new(0),
+            pace: AtomicU64::new(0),
+            line: Mutex::new(()),
         }
+    }
+
+    fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// From now on, one blob goes after the other, and each takes this long.
+    fn slow_down(&self, pace: u64) {
+        self.pace.store(pace, Ordering::Relaxed);
+        self.sent.store(0, Ordering::Relaxed);
     }
 
     /// What was counted since the last time.
@@ -156,7 +179,24 @@ impl ContentStore for Store {
 
     async fn serve(&self, to: SendStream, from: RecvStream) -> store::Result<()> {
         self.asked.fetch_add(1, Ordering::Relaxed);
-        self.inner.serve(to, from).await
+        let pace = self.pace.load(Ordering::Relaxed);
+        let _line = if pace > 0 {
+            let line = async {
+                let line = self.line.lock().await;
+                sleep(Duration::from_millis(pace)).await;
+                line
+            };
+            // What nobody waits for any more takes no time.
+            tokio::select! {
+                line = line => Some(line),
+                _ = to.stopped() => return Ok(()),
+            }
+        } else {
+            None
+        };
+        self.inner.serve(to, from).await?;
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -265,6 +305,39 @@ impl Device {
         Some(file.into())
     }
 
+    /// The contents of `count` new files with `len` bytes each.
+    async fn write_files(&self, count: usize, len: usize) -> Vec<Content> {
+        let mut contents = Vec::new();
+        for i in 0..count {
+            let at = format!("{i}.bin");
+            self.write(&at, &noise(&at, len)).await.unwrap();
+            contents.push(self.heads(&at).await[0]);
+        }
+        contents
+    }
+
+    /// How many blobs these files are: their chunks, and a list for each.
+    async fn blobs(&self, contents: &[Content]) -> u64 {
+        let mut count = 0;
+        for content in contents {
+            let list = self.store.get(content.chunks, u64::MAX).await.unwrap();
+            count += 1 + list.unwrap().len() as u64 / 32;
+        }
+        count
+    }
+
+    /// Everything that it has, as another device would pass it on.
+    async fn all_ops(&self) -> Vec<SignedOp> {
+        let ops = self.folder.view(|engine| engine.store().all().unwrap());
+        ops.await.unwrap()
+    }
+
+    /// Waits until there is a device to fetch content from.
+    async fn can_ask(&self) {
+        let ready = || self.folder.view(|engine| engine.ready().len());
+        until("ready", async || ready().await.unwrap() > 0).await;
+    }
+
     async fn ops(&self) -> usize {
         let count = self
             .folder
@@ -297,14 +370,15 @@ async fn synced(devices: &[&Device], ops: usize) {
     until("in sync", async || {
         let mut digests = Vec::new();
         for device in devices {
-            let state = device.folder.view(|engine| {
-                let ops = engine.store().all().unwrap().len();
-                (ops, engine.wanted(), engine.state().digest())
+            // While the engine is busy with this, it does nothing else. So look at the rest only
+            // when all files are here.
+            let state = device.folder.view(move |engine| {
+                let is_here = engine.wanted() == 0 && engine.store().all().unwrap().len() == ops;
+                is_here.then(|| engine.state().digest())
             });
-            let (has, wanted, digest) = state.await.unwrap();
-            if (has, wanted) != (ops, 0) {
+            let Some(digest) = state.await.unwrap() else {
                 return false;
-            }
+            };
             digests.push(digest);
         }
         digests.windows(2).all(|pair| pair[0] == pair[1])
@@ -322,9 +396,15 @@ async fn connect_with(
     to: &Device,
     transport: QuicTransportConfigBuilder,
 ) -> (Endpoint, Connection) {
+    // Like `Config::local()`, it stays on this machine: it does not even look for a router.
     let endpoint = Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(&key(n).to_bytes()))
         .transport_config(transport.build())
+        .relay_mode(RelayMode::Disabled)
+        .portmapper_config(PortmapperConfig::Disabled)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
         .bind()
         .await
         .unwrap();
@@ -535,6 +615,54 @@ async fn a_restored_device_gets_its_own_ops_back_before_it_writes() {
     );
 }
 
+/// The device that has the later ops is gone before they are here, as happens when both devices
+/// connect to each other and one of the connections ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_device_waits_for_a_device_that_will_be_back() {
+    let a = Device::new(0, &[0, 7]).await;
+    a.write("a.md", b"1").await.unwrap();
+    let dir = a.close().await;
+    let index = fs::read(dir.path().join("index.db")).unwrap();
+    let a = Device::open(0, dir).await;
+    a.write("a.md", b"2").await.unwrap();
+    a.write("a.md", b"3").await.unwrap();
+    let ops = a.all_ops().await;
+    let dir = a.close().await;
+    restore(&dir, index);
+
+    let a = Device::open(0, dir).await;
+    let last = Tip {
+        seq: 3,
+        op: ops[2].id(),
+    };
+    let have = Msg::Have([(key(0).id(), vec![last])].into());
+    let meet = async || {
+        let (endpoint, connection) = connect(7, &a).await;
+        let (mut to, from) = connection.open_bi().await.unwrap();
+        send(&mut to, &Open::Folder(a.folder.id())).await;
+        send(&mut to, &have).await;
+        (endpoint, connection, to, from)
+    };
+    let write = a.write("b.md", b"4");
+    let other = async {
+        let (_endpoint, connection, _to, _from) = meet().await;
+        let is_told = || a.folder.view(|engine| engine.has_heard_from_all());
+        until("told", async || is_told().await.unwrap()).await;
+        connection.close(VarInt::from_u32(0), b"");
+        until("gone", async || links(&a).await == 0).await;
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(a.ops().await, 1, "it has not waited");
+        let (endpoint, connection, mut to, from) = meet().await;
+        send(&mut to, &Msg::Ops(ops.clone())).await;
+        (endpoint, connection, to, from)
+    };
+    let (written, _other) = tokio::join!(write, other);
+    written.unwrap();
+    let tips = a.folder.view(|engine| engine.state().frontier());
+    let tips = tips.await.unwrap().remove(&key(0).id()).unwrap();
+    assert_eq!(tips.iter().map(|tip| tip.seq).collect::<Vec<_>>(), [4]);
+}
+
 /// A device that nobody is connected to does not wait long.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_on_its_own_can_write() {
@@ -647,7 +775,7 @@ async fn a_chunk_that_was_damaged_on_disk_is_fetched_again() {
     let error = b.folder.read(&content, u64::MAX).await.unwrap_err();
     assert!(matches!(error, SyncError::NotThere), "nobody is connected");
     b.knows(&a);
-    until("connected", async || !b.node.connected().is_empty()).await;
+    b.can_ask().await;
     assert_eq!(b.folder.read(&content, u64::MAX).await.unwrap(), data);
     // It was not only fetched but also repaired.
     a.close().await;
@@ -691,6 +819,43 @@ mod a_member_that_does_not_answer {
         assert!(matches!(error, SyncError::NotThere), "{error}");
     }
 
+    /// It has passed on the ops of device 0, but not its files. Then that device connects itself.
+    async fn passes_on_ops(streams: u32) {
+        const FILES: usize = 64;
+        let [a, b] = [
+            Device::new(0, &[0, 1, 7]).await,
+            Device::new(1, &[0, 1, 7]).await,
+        ];
+        a.write_files(FILES, 1000).await;
+        let transport = QuicTransportConfig::builder();
+        let transport = transport.max_concurrent_bidi_streams(VarInt::from_u32(streams));
+        let (_endpoint, broken) = connect_with(7, &b, transport).await;
+        let (mut to, _from) = join(&broken, &b.folder).await;
+        send(&mut to, &Msg::Ops(a.all_ops().await)).await;
+        until("there", async || b.ops().await == FILES).await;
+        // Now all that can be asked for is asked for, and more waits for its turn.
+        sleep(Duration::from_millis(500)).await;
+
+        let start = Instant::now();
+        a.knows(&b);
+        a.write("note.md", b"new").await.unwrap();
+        until("there", async || b.read("note.md").await.is_some()).await;
+        println!("{streams} streams: a new file after {:?}", start.elapsed());
+        synced(&[&a, &b], FILES + 1).await;
+        println!("{streams} streams: all after {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn and_lets_us_open_no_stream_does_not_stand_in_for_the_writer() {
+        passes_on_ops(0).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn and_lets_us_ask_does_not_stand_in_for_the_writer() {
+        passes_on_ops(1000).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn and_lets_us_open_no_stream_holds_up_nobody_else() {
         holds_up_nobody_else(0).await;
@@ -700,6 +865,103 @@ mod a_member_that_does_not_answer {
     async fn and_lets_us_ask_holds_up_nobody_else() {
         holds_up_nobody_else(1000).await;
     }
+}
+
+/// Spec §4.3. Two devices have all files, and a third one gets them.
+mod two_sources {
+    use super::*;
+
+    const FILES: usize = 16;
+
+    /// The two that have everything, with slow lines, and how many blobs there are.
+    async fn two_slow_devices(pace: u64) -> (Device, Device, u64) {
+        let [a, b] = [
+            Device::new(0, &[0, 1, 2]).await,
+            Device::new(1, &[0, 1, 2]).await,
+        ];
+        let contents = a.write_files(FILES, 1_000_000).await;
+        a.knows(&b);
+        synced(&[&a, &b], FILES).await;
+        a.store.slow_down(pace);
+        b.store.slow_down(pace);
+        let blobs = a.blobs(&contents).await;
+        (a, b, blobs)
+    }
+
+    /// It comes when all files are wanted already, and most of them wait for their turn.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_that_connects_later_helps_as_well() {
+        let (a, b, blobs) = two_slow_devices(10).await;
+        let c = Device::new(2, &[0, 1, 2]).await;
+        c.knows(&a);
+        until("started", async || a.store.sent() > 20).await;
+        c.knows(&b);
+        synced(&[&a, &b, &c], FILES).await;
+        let sent = [&a, &b].map(|device| device.store.sent());
+        println!("{sent:?} of {blobs} blobs");
+        assert!(sent[0] > blobs / 4 && sent[1] > blobs / 4, "{sent:?}");
+    }
+
+    /// Both lines are slow, but both devices send all the time. To ask the one for what the other
+    /// is sending would only make it worse.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn on_slow_lines_nothing_comes_twice() {
+        let (a, b, blobs) = two_slow_devices(50).await;
+        let c = Device::new(2, &[0, 1, 2]).await;
+        let start = Instant::now();
+        c.knows(&a);
+        c.knows(&b);
+        synced(&[&a, &b, &c], FILES).await;
+        let sent = [&a, &b].map(|device| device.store.sent());
+        println!("{sent:?} of {blobs} blobs in {:?}", start.elapsed());
+        assert!(sent[0] + sent[1] <= blobs + blobs / 20, "{sent:?}");
+        assert!(sent[0] > blobs / 4 && sent[1] > blobs / 4, "{sent:?}");
+    }
+}
+
+/// Someone saves a file faster than the line can send it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_version_comes_before_those_that_it_replaced() {
+    const VERSIONS: usize = 12;
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    a.knows(&b);
+    a.write("first.md", b"1").await.unwrap();
+    synced(&[&a, &b], 1).await;
+    a.store.slow_down(20);
+    for i in 0..VERSIONS {
+        let data = noise(&i.to_string(), 1_500_000);
+        a.write("a.bin", &data).await.unwrap();
+    }
+    let counts = async || {
+        let counts = |engine: &Engine<Index>| (engine.wanted(), engine.wanted_for_history());
+        b.folder.view(counts).await.unwrap()
+    };
+    until("told", async || b.ops().await == VERSIONS + 1).await;
+    until("there", async || counts().await.0 == 0).await;
+    let (_, older) = counts().await;
+    println!("{older} older versions to come");
+    assert!(older >= VERSIONS / 2, "{older}");
+    until("all here", async || counts().await == (0, 0)).await;
+}
+
+/// Many files are on their way, and someone opens one of the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_someone_waits_for_does_not_wait_for_the_others() {
+    const FILES: usize = 40;
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    let contents = a.write_files(FILES, 1_000_000).await;
+    a.store.slow_down(100);
+    a.knows(&b);
+    until("started", async || a.store.sent() > 5).await;
+    let before = a.store.sent();
+    let file = b.folder.read(&contents[FILES - 1], u64::MAX).await;
+    let sent = a.store.sent() - before;
+    let data = noise(&format!("{}.bin", FILES - 1), 1_000_000);
+    assert_eq!(file.unwrap(), data);
+    // The file has about 15 blobs. If they had to wait for their turn with those of the 16 others
+    // that are on their way, it would be 250.
+    println!("{sent} blobs were sent in the meantime");
+    assert!(sent < 150, "{sent}");
 }
 
 /// v0 promise: every past version is one command away. Also if the only device that was there when
@@ -737,7 +999,7 @@ async fn a_write_needs_its_content() {
 
     // It is enough if a connected device has it.
     a.knows(&b);
-    until("connected", async || !b.node.connected().is_empty()).await;
+    b.can_ask().await;
     b.put("b.md", content).await.unwrap();
     assert_eq!(b.read("b.md").await.unwrap(), b"only on a");
 }
@@ -913,7 +1175,7 @@ mod membership {
         let (_endpoint, stranger) = connect(7, &a).await;
         let blob = Open::Blob {
             folder: a.folder.id(),
-            priority: Priority::Urgent,
+            priority: Priority::Small,
         };
         for open in [Open::Folder(a.folder.id()), blob] {
             assert_eq!(say(&stranger, &open, b"").await, Err(Refused(None)));
@@ -1011,7 +1273,7 @@ mod membership {
             let (mut to, mut from) = member.open_bi().await.unwrap();
             let open = Open::Blob {
                 folder: folder.id(),
-                priority: Priority::Urgent,
+                priority: Priority::Small,
             };
             send(&mut to, &open).await;
             to.write_all(&whole(blob)).await.unwrap();
@@ -1074,7 +1336,7 @@ mod membership {
     /// A peer claims that we have written more than we know of. We cannot tell if that is true, so
     /// we wait for a while, and then say why we do not write.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_claim_about_our_own_log_stops_us_while_the_peer_is_there() {
+    async fn a_false_claim_about_our_own_log_holds_us_up_once_more_when_the_peer_is_gone() {
         let a = Device::new(0, &[0, 7]).await;
         a.write("a.md", b"1").await.unwrap();
         let (endpoint, liar) = connect(7, &a).await;
@@ -1090,7 +1352,14 @@ mod membership {
         assert!(matches!(refused, Err(SyncError::Draft(DraftError::Behind))));
         liar.close(VarInt::from_u32(0), b"");
         endpoint.close().await;
-        a.write("a.md", b"2").await.unwrap();
+        until("gone", async || a.node.connected().is_empty()).await;
+        // It may have told the truth, so one write waits for it to come back. Then that is enough.
+        for (data, waits) in [(b"2", true), (b"3", false)] {
+            let start = Instant::now();
+            a.write("a.md", data).await.unwrap();
+            let took = start.elapsed();
+            assert_eq!(took > Duration::from_secs(9), waits, "{took:?}");
+        }
     }
 }
 
@@ -1101,7 +1370,7 @@ mod limits {
     fn blobs(folder: &Folder) -> Open {
         Open::Blob {
             folder: folder.id(),
-            priority: Priority::Urgent,
+            priority: Priority::Small,
         }
     }
 
@@ -1156,7 +1425,8 @@ mod limits {
         .await;
     }
 
-    /// With many more, a slow line would bring none of them in time.
+    /// With many more, a slow line would bring none of them in time. There can be more once we know
+    /// that it is fast.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_device_is_asked_for_a_few_blobs_at_a_time() {
         let others = [2, 3, 4, 7];
@@ -1171,7 +1441,7 @@ mod limits {
         while let Ok(stream) = timeout(Duration::from_secs(2), member.accept_bi()).await {
             streams.push(stream.unwrap());
         }
-        assert_eq!(streams.len(), 32);
+        assert_eq!(streams.len(), 8);
     }
 
     /// It says that it is done with the ops, so we send more. But they only pile up here.
@@ -1210,14 +1480,19 @@ async fn what_matters_most_is_sent_first() {
     }
     let blob = a.store.put(noise("blob", LEN).into()).await.unwrap();
 
-    // What has come of the three blobs, the least important first, whenever something is complete.
+    // What has come of the four blobs, the least important first, whenever something is complete.
     let receive_all = async {
         let transport = QuicTransportConfig::builder()
             .stream_receive_window(VarInt::from_u32(10_000_000))
             .receive_window(VarInt::from_u32(10_000));
         let (_endpoint, member) = connect_with(7, &a, transport).await;
         let mut blobs = Vec::new();
-        for priority in [Priority::Old, Priority::Large, Priority::Urgent] {
+        for priority in [
+            Priority::Old,
+            Priority::Large,
+            Priority::Small,
+            Priority::Asked,
+        ] {
             let (mut to, from) = member.open_bi().await.unwrap();
             let folder = a.folder.id();
             send(&mut to, &Open::Blob { folder, priority }).await;
@@ -1232,7 +1507,7 @@ async fn what_matters_most_is_sent_first() {
         sleep(Duration::from_millis(1)).await;
         std::thread::sleep(Duration::from_millis(500));
 
-        let came = [const { AtomicU64::new(0) }; 3];
+        let came = [const { AtomicU64::new(0) }; 4];
         let now = || came.each_ref().map(|n| n.load(Ordering::Relaxed));
         let all_ops = async {
             let mut count = 0;
@@ -1244,7 +1519,7 @@ async fn what_matters_most_is_sent_first() {
             }
             now()
         };
-        let [old, large, urgent] = &mut blobs[..] else {
+        let [old, large, small, asked] = &mut blobs[..] else {
             unreachable!()
         };
         let all = async |n: usize, from: &mut RecvStream| {
@@ -1253,17 +1528,24 @@ async fn what_matters_most_is_sent_first() {
             }
             now()
         };
-        tokio::join!(all_ops, all(2, urgent), all(1, large), all(0, old))
+        tokio::join!(
+            all_ops,
+            all(3, asked),
+            all(2, small),
+            all(1, large),
+            all(0, old)
+        )
     };
-    let (ops, urgent, large, old) = tokio::task::block_in_place(|| {
+    let (ops, asked, small, large, _) = tokio::task::block_in_place(|| {
         let runtime = tokio::runtime::Builder::new_current_thread();
         let runtime = { runtime }.enable_all().build().unwrap();
         runtime.block_on(receive_all)
     });
-    println!("ops {ops:?}, urgent {urgent:?}, large {large:?}, old {old:?}");
+    println!("ops {ops:?}, asked {asked:?}, small {small:?}, large {large:?}");
     let half = LEN as u64 / 2;
     assert!(ops.iter().all(|came| *came < half), "{ops:?}");
-    assert!(urgent[0] < half && urgent[1] < half, "{urgent:?}");
+    assert!(asked[..3].iter().all(|came| *came < half), "{asked:?}");
+    assert!(small[..2].iter().all(|came| *came < half), "{small:?}");
     assert!(large[0] < half, "{large:?}");
 }
 

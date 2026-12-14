@@ -7,21 +7,21 @@ use std::collections::{BTreeMap, VecDeque};
 use common::*;
 use mylla_core::{
     chunk::Content,
-    engine::{Effect, Engine, Event, Fetched, Link, MAX_OPS, WINDOW, WriteError},
+    engine::{Effect, Engine, Event, Fetched, Link, MAX_OPS, WINDOW, WriteError, at_a_time},
     id::{DeviceId, OpId},
     member::{MemberSet, Role},
     op::{Author, Op, OpKind, OpStore, SignedOp},
-    proto::{MAX_MSG, Msg},
+    proto::{MAX_MSG, Msg, Priority},
     state::{DraftError, FolderState, MAX_HELD_PER_PEER},
 };
 
 /// A device, with links to others that the tests give numbers.
 struct Node {
     engine: Engine<Disk>,
-    /// What the engine wants to be fetched, and from whom.
+    /// What the engine wants to be fetched, and who wrote it.
     fetches: Vec<(Content, Vec<DeviceId>)>,
-    /// The same for older versions: what, and who wrote it.
-    old_fetches: Vec<(Content, DeviceId)>,
+    /// The same for older versions.
+    old_fetches: Vec<(Content, Vec<DeviceId>)>,
     closed: Vec<Link>,
 }
 
@@ -89,11 +89,15 @@ impl Net {
                 Effect::Close(link) => node.closed.push(link),
                 Effect::Fetch {
                     content,
-                    by,
-                    is_old: true,
-                    ..
-                } => node.old_fetches.push((content, by)),
-                Effect::Fetch { content, from, .. } => node.fetches.push((content, from)),
+                    priority,
+                    writers,
+                } => {
+                    let fetches = match priority {
+                        Priority::Old => &mut node.old_fetches,
+                        _ => &mut node.fetches,
+                    };
+                    fetches.push((content, writers.into_iter().collect()));
+                }
             }
         }
     }
@@ -413,6 +417,36 @@ mod membership {
         assert_eq!(net.state(0).held(), 1, "the one that nobody needs");
         assert_eq!(net.state(0).tree(), net.state(1).tree());
     }
+
+    /// The same with more of them than one peer may have in the queue.
+    #[test]
+    fn a_reader_can_add_many_ops_that_others_build_on() {
+        let share = MAX_HELD_PER_PEER;
+        for (late, after) in [(share + 10, 2), (share + 100, share + 100)] {
+            let mut reader = Device::new(1, &writers(3));
+            let mut ops: Vec<_> = (0..late)
+                .map(|i| reader.write(put("a.md", &i.to_string())))
+                .collect();
+            let mut other = Device::new(2, &writers(3));
+            other.take(&ops);
+            ops.extend((0..after).map(|i| other.write(put("a.md", &format!("{i} counts")))));
+            let last = ops.last().unwrap().id();
+
+            let mut members = writers(3);
+            members.bind(key(1).id(), member(1, Role::Reader(None)));
+            let mut net = Net::new(&members, &[0, 1]);
+            let mut disk = net.disk(1);
+            disk.append(&ops).unwrap();
+            net.restart(1, disk);
+            net.connect(1, 0, 1);
+            net.run();
+            assert!(net.disk(0).has(last));
+            assert_eq!(net.state(0).held(), 0);
+            net.agree(&[0, 1]);
+            // It does not take a round for each of them.
+            assert!(net.sent.len() < 6 * ops.len(), "{}", net.sent.len());
+        }
+    }
 }
 
 #[test]
@@ -473,6 +507,68 @@ mod a_restored_backup {
         net.run();
         net.agree(&[0, 1]);
         assert_eq!(net.state(1).frontier()[&key(0).id()][0].seq, 4);
+    }
+
+    /// Two devices that connect to each other at once have two connections, and end one of them.
+    #[test]
+    fn what_a_peer_said_is_not_forgotten_when_its_link_breaks() {
+        let write = |net: &mut Net| {
+            let write = local_write(0, put("b.md", "4"), vec![]);
+            let node = net.nodes.get_mut(&0).unwrap();
+            let (_, effects) = node.engine.write(NOON, write)?;
+            net.act(0, effects);
+            Ok::<_, WriteError<_>>(())
+        };
+        let behind = |result| matches!(result, Err(WriteError::Draft(DraftError::Behind)));
+        let told = || {
+            let (mut net, backup) = wrote_three_ops();
+            net.restart(0, backup);
+            net.connect(2, 0, 1);
+            let at = net.wire.iter().position(|(to, ..)| *to == 0).unwrap();
+            let (_, link, msg) = net.wire.remove(at).unwrap();
+            net.step(0, 0, Event::Msg(link, msg));
+            assert!(behind(write(&mut net)));
+            net.wire.clear();
+            for n in [0, 1] {
+                net.step(n, 0, Event::Down(Link(2)));
+            }
+            net
+        };
+
+        // It comes back and brings the ops.
+        let mut net = told();
+        assert!(behind(write(&mut net)));
+        net.connect(3, 0, 1);
+        assert!(behind(write(&mut net)));
+        net.run();
+        write(&mut net).unwrap();
+        net.run();
+        net.agree(&[0, 1]);
+        assert_eq!(net.state(1).frontier()[&key(0).id()].len(), 1);
+
+        // It comes back without them, since it went back to a backup as well.
+        let mut net = told();
+        net.up(0, 0, 3, 1);
+        write(&mut net).unwrap();
+
+        // It was removed.
+        let mut net = told();
+        let mut members = writers(3);
+        members.remove(key(1).id(), None);
+        net.step(0, 0, Event::Members(members));
+        write(&mut net).unwrap();
+
+        // Nobody wants to wait any longer. But one that is there now has to be waited for.
+        let mut net = told();
+        net.nodes.get_mut(&0).unwrap().engine.stop_waiting();
+        write(&mut net).unwrap();
+        let mut net = told();
+        net.connect(3, 0, 1);
+        let at = net.wire.iter().position(|(to, ..)| *to == 0).unwrap();
+        let (_, link, msg) = net.wire.remove(at).unwrap();
+        net.step(0, 0, Event::Msg(link, msg));
+        net.nodes.get_mut(&0).unwrap().engine.stop_waiting();
+        assert!(behind(write(&mut net)));
     }
 
     #[test]
@@ -619,10 +715,9 @@ mod content {
     }
 
     #[test]
-    fn the_writer_is_asked_first_and_then_the_others() {
+    fn what_an_op_brings_is_asked_for() {
         let (mut net, ..) = wrote("1");
-        let from = vec![key(2).id(), key(1).id()];
-        assert_eq!(fetches(&mut net), [(content("1"), from)]);
+        assert_eq!(fetches(&mut net), [(content("1"), vec![key(2).id()])]);
         let engine = |net: &Net| {
             (
                 net.nodes[&0].engine.has(&content("1")),
@@ -690,7 +785,7 @@ mod content {
             "there is nobody to ask"
         );
         net.up(0, 0, 3, 1);
-        assert_eq!(fetches(&mut net), [(content("1"), vec![key(1).id()])]);
+        assert_eq!(fetches(&mut net).len(), 1);
     }
 
     /// It may not share the folder with us, and then it ends the stream.
@@ -702,11 +797,16 @@ mod content {
         net.ends.insert(Link(3), [0, 1]);
         net.step(0, 0, Event::Up(Link(3), key(1).id()));
         assert_eq!(fetches(&mut net), []);
+        let ready = |net: &Net| net.nodes[&0].engine.ready().into_iter().collect::<Vec<_>>();
+        let others = [1, 2].map(|n| (Link(n), key(n as u32).id()));
+        assert_eq!(ready(&net), others);
         for link in [1, 2] {
             net.step(0, 0, Event::Down(Link(link)));
         }
+        assert_eq!(ready(&net), []);
+        // All of it may be here already.
         net.step(0, 100, Event::Tick);
-        assert_eq!(fetches(&mut net), [(content("1"), vec![])]);
+        assert_eq!(fetches(&mut net).len(), 1);
         net.step(0, 100, Event::Fetched(content("1"), Fetched::Nothing));
         assert_eq!(net.nodes[&0].engine.wake_at(), None);
     }
@@ -746,7 +846,7 @@ mod content {
         assert!(net.nodes[&0].engine.has(&script));
     }
 
-    fn old_fetches(net: &mut Net) -> Vec<(Content, DeviceId)> {
+    fn old_fetches(net: &mut Net) -> Vec<(Content, Vec<DeviceId>)> {
         std::mem::take(&mut net.nodes.get_mut(&0).unwrap().old_fetches)
     }
 
@@ -759,12 +859,10 @@ mod content {
         // The first two of these are old when they arrive.
         let ops = ["2", "3", "4"].map(|text| writer.write(put("a.md", text)));
         net.step(0, 0, Event::Msg(Link(2), Msg::Ops(ops.to_vec())));
-        let by = key(2).id();
+        let by = vec![key(2).id()];
         assert_eq!(fetches(&mut net)[0].0, content("4"));
-        assert_eq!(
-            old_fetches(&mut net),
-            [(content("2"), by), (content("3"), by)]
-        );
+        let older = ["2", "3"].map(|text| (content(text), by.clone()));
+        assert_eq!(old_fetches(&mut net), older);
         // Nobody is getting this one now, and when its time comes, it can wait as well.
         net.step(0, 100, Event::Tick);
         assert_eq!(fetches(&mut net), []);
@@ -788,13 +886,12 @@ mod content {
         let ops = [writer.write(put("a.md", "2")), writer.write(delete("a.md"))];
         net.step(0, 0, Event::Msg(Link(2), Msg::Ops(ops.to_vec())));
         fetches(&mut net);
-        assert_eq!(old_fetches(&mut net), [(content("2"), key(2).id())]);
+        assert_eq!(old_fetches(&mut net), [(content("2"), vec![key(2).id()])]);
         let again = writer.write(put("b.md", "2"));
         net.step(0, 0, Event::Msg(Link(2), Msg::Ops(vec![again])));
+        // This takes the place of the first try.
         assert_eq!(fetches(&mut net).len(), 1);
-        // Both tries end at some point. One that worked is enough.
         net.step(0, 5, Event::Fetched(content("2"), Fetched::All));
-        net.step(0, 6, Event::Fetched(content("2"), Fetched::Nothing));
         assert!(net.nodes[&0].engine.has(&content("2")));
     }
 
@@ -818,7 +915,7 @@ mod content {
         net.step(0, 0, Event::Members(members));
         net.step(0, 0, Event::Msg(Link(2), Msg::Ops(ops[2..].to_vec())));
         net.step(0, 100, Event::Tick);
-        assert_eq!(fetches(&mut net), [(content("1"), vec![key(2).id()])]);
+        assert_eq!(fetches(&mut net), [(content("1"), vec![key(1).id()])]);
         assert_eq!(old_fetches(&mut net), []);
         let engine = &net.nodes[&0].engine;
         assert_eq!((engine.wanted(), engine.wanted_for_history()), (1, 0));
@@ -850,7 +947,141 @@ mod content {
         net.restart(0, disk);
         let at = net.nodes[&0].engine.wake_at().unwrap();
         net.step(0, at, Event::Tick);
-        assert_eq!(fetches(&mut net), [(content("2"), vec![])]);
-        assert_eq!(old_fetches(&mut net), [(content("1"), key(0).id())]);
+        let by = vec![key(0).id()];
+        assert_eq!(fetches(&mut net), [(content("2"), by.clone())]);
+        assert_eq!(old_fetches(&mut net), [(content("1"), by)]);
+    }
+
+    /// If a device does not send us its files, then those of the others must not wait for that.
+    #[test]
+    fn each_writer_has_turns_of_its_own() {
+        let mut net = Net::new(&writers(3), &[0]);
+        net.up(0, 0, 1, 1);
+        let small = at_a_time(Priority::Small);
+        let write = |n: u32| -> Vec<_> {
+            let mut writer = Device::new(n, &writers(3));
+            (0..small + 2)
+                .map(|i| writer.write(put(&format!("{i}/{n}"), &format!("{i} by {n}"))))
+                .collect()
+        };
+        net.step(0, 0, Event::Msg(Link(1), Msg::Ops(write(1))));
+        assert_eq!(fetches(&mut net).len(), small);
+        net.step(0, 0, Event::Msg(Link(1), Msg::Ops(write(2))));
+        let by_other = fetches(&mut net);
+        assert_eq!(by_other.len(), small);
+        assert!(by_other.iter().all(|(_, by)| *by == [key(2).id()]));
+
+        // When one has ended, however it went, it is the turn of the next one.
+        for (i, result) in [Fetched::All, Fetched::Nothing].into_iter().enumerate() {
+            let ended = by_other[i].0;
+            net.step(0, 0, Event::Fetched(ended, result));
+            let next = fetches(&mut net);
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].1, [key(2).id()]);
+            assert!(by_other.iter().all(|(content, _)| *content != next[0].0));
+        }
+        net.step(0, 0, Event::Fetched(by_other[2].0, Fetched::Some));
+        assert_eq!(fetches(&mut net), []);
+    }
+
+    /// What a file is when its turn comes is not what it was when it was put in the queue.
+    #[test]
+    fn the_newest_version_does_not_wait_for_the_ones_it_replaced() {
+        let mut net = Net::new(&writers(2), &[0]);
+        net.up(0, 0, 1, 1);
+        let mut writer = Device::new(1, &writers(2));
+        let small = at_a_time(Priority::Small);
+        let count = 3 * small;
+        let text = |i: usize| format!("version {i}");
+        for i in 0..count {
+            let op = writer.write(put("a.md", &text(i)));
+            net.step(0, 0, Event::Msg(Link(1), Msg::Ops(vec![op])));
+        }
+        assert_eq!(fetches(&mut net).len(), small);
+        assert_eq!(old_fetches(&mut net), []);
+        net.step(0, 0, Event::Fetched(content(&text(0)), Fetched::All));
+        let next: Vec<_> = fetches(&mut net)
+            .into_iter()
+            .map(|(next, _)| next)
+            .collect();
+        assert_eq!(next, [content(&text(count - 1))]);
+        let older: Vec<_> = (small..small + at_a_time(Priority::Old))
+            .map(|i| content(&text(i)))
+            .collect();
+        let old: Vec<_> = old_fetches(&mut net)
+            .into_iter()
+            .map(|(old, _)| old)
+            .collect();
+        assert_eq!(old, older);
+    }
+
+    /// Otherwise, there would be fewer and fewer turns.
+    #[test]
+    fn a_turn_is_free_again_however_it_ends() {
+        type End = fn(&mut Net, Content);
+        let ends: [(&str, End); 4] = [
+            ("all", |net, content| {
+                net.step(0, 0, Event::Fetched(content, Fetched::All));
+            }),
+            ("some", |net, content| {
+                net.step(0, 0, Event::Fetched(content, Fetched::Some));
+            }),
+            ("nothing", |net, content| {
+                net.step(0, 0, Event::Fetched(content, Fetched::Nothing));
+            }),
+            // This device has the same file. The result does not matter any more.
+            ("here", |net, content| {
+                let path = path(&format!("ours/{}", content.root));
+                net.write(0, OpKind::Put { path, content });
+                net.step(0, 0, Event::Fetched(content, Fetched::Nothing));
+            }),
+        ];
+        let small = at_a_time(Priority::Small);
+        for (name, end) in ends {
+            let mut net = Net::new(&writers(2), &[0]);
+            net.up(0, 0, 1, 1);
+            let mut writer = Device::new(1, &writers(2));
+            let ops = (0..3 * small).map(|i| i.to_string());
+            let ops = ops.map(|text| writer.write(put(&text, &text))).collect();
+            net.step(0, 0, Event::Msg(Link(1), Msg::Ops(ops)));
+            for _ in 0..2 {
+                let running = fetches(&mut net);
+                assert_eq!(running.len(), small, "{name}");
+                for (content, _) in running {
+                    end(&mut net, content);
+                }
+            }
+            assert_eq!(fetches(&mut net).len(), small, "{name}");
+        }
+    }
+
+    /// The old versions that are on their way are needed at once, so others can take their turns.
+    #[test]
+    fn what_becomes_urgent_no_longer_takes_the_turn_of_an_old_version() {
+        let mut net = Net::new(&writers(2), &[0]);
+        net.up(0, 0, 1, 1);
+        let mut writer = Device::new(1, &writers(2));
+        let old = at_a_time(Priority::Old);
+        let mut ops: Vec<_> = (0..2 * old)
+            .map(|i| writer.write(put("a.md", &i.to_string())))
+            .collect();
+        ops.push(writer.write(delete("a.md")));
+        net.step(0, 0, Event::Msg(Link(1), Msg::Ops(ops)));
+        let running = old_fetches(&mut net);
+        assert_eq!(running.len(), old);
+        for (i, (content, _)) in running.iter().enumerate() {
+            let path = path(&format!("{i}.md"));
+            let content = *content;
+            let op = writer.write(OpKind::Put { path, content });
+            net.step(0, 0, Event::Msg(Link(1), Msg::Ops(vec![op])));
+        }
+        assert_eq!(fetches(&mut net), running);
+        let others = old_fetches(&mut net);
+        assert_eq!(others.len(), old);
+        for (content, _) in running.iter().chain(&others) {
+            net.step(0, 0, Event::Fetched(*content, Fetched::All));
+        }
+        let engine = &net.nodes[&0].engine;
+        assert_eq!((engine.wanted(), engine.wanted_for_history()), (0, 0));
     }
 }

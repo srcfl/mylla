@@ -40,8 +40,9 @@ pub enum Priority {
     /// For the history of a file.
     Old,
     Large,
-    /// Of a small file, or of one that someone is waiting for.
-    Urgent,
+    Small,
+    /// Someone is waiting for the file.
+    Asked,
 }
 
 impl Open {
@@ -87,7 +88,8 @@ mod tests {
         for (priority, byte) in [
             (Priority::Old, "00"),
             (Priority::Large, "01"),
-            (Priority::Urgent, "02"),
+            (Priority::Small, "02"),
+            (Priority::Asked, "03"),
         ] {
             let blob = Open::Blob { folder, priority };
             assert_eq!(hex(&blob), format!("01{}{byte}", "f0".repeat(32)));

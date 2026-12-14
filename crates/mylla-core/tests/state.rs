@@ -891,6 +891,70 @@ mod late_ops {
         }
     }
 
+    /// When a later one is needed, so are those before it. But the device must not be able to make us
+    /// store any number of branches that way.
+    #[test]
+    fn are_taken_once_for_each_place_in_the_log() {
+        let mut device = Device::new(1, &writers(3));
+        let ops = ["1", "2", "3"].map(|text| device.write(put("a.md", text)));
+        let mut other = Device::new(2, &writers(3));
+        other.take(&ops);
+        let by_other = other.write(put("a.md", "4"));
+        let mut members = writers(3);
+        members.bind(key(1).id(), member(1, Role::Reader(None)));
+        let mut a = state(&members);
+        let late = Admit::Held(HeldReason::Late(key(1).id()));
+        let forged = ["x", "y"].map(|text| Device::new(1, &writers(3)).write(put("a.md", text)));
+        assert_eq!(a.admit_from(key(1).id(), forged[0].clone()), late);
+        for op in [&by_other, &ops[2]] {
+            let admit = a.admit_from(key(1).id(), op.clone());
+            assert!(matches!(admit, Admit::Held(HeldReason::Missing(_))));
+        }
+        // We cannot tell yet that this is not the right one.
+        applied(a.admit_from(key(1).id(), forged[0].clone()));
+        assert_eq!(a.admit_from(key(1).id(), forged[1].clone()), late);
+        // And the right ones still find their way, also if another one took the place.
+        assert_eq!(a.admit_from(key(1).id(), ops[0].clone()), late);
+        let stored = applied(a.admit_from(key(1).id(), ops[1].clone())).ops;
+        assert_eq!(stored, [&ops[..], &[by_other]].concat());
+        assert_eq!(a.held(), 1, "the other one that was forged");
+    }
+
+    /// They are only needed if another op builds on them, so they leave the queue first.
+    #[test]
+    fn give_way_when_the_queue_is_full() {
+        let mut device = Device::new(1, &writers(3));
+        let ops: Vec<_> = (0..MAX_HELD_PER_PEER)
+            .map(|i| device.write(put("a.md", &i.to_string())))
+            .collect();
+        let mut other = Device::new(2, &writers(3));
+        let first = other.write(put("b.md", "1"));
+        let next = [2, 3].map(|i| other.write(put("b.md", &i.to_string())));
+        let mut members = writers(3);
+        members.bind(key(1).id(), member(1, Role::Reader(None)));
+        let mut a = state(&members);
+        for op in &ops {
+            let admit = a.admit_from(key(1).id(), op.clone());
+            assert!(matches!(admit, Admit::Held(HeldReason::Late(_))));
+        }
+        for op in next {
+            let admit = a.admit_from(key(1).id(), op);
+            assert!(matches!(admit, Admit::Held(HeldReason::Missing(_))));
+        }
+        assert_eq!(a.held(), MAX_HELD_PER_PEER);
+        // Two had to go, so the peer should send again what we lack.
+        assert_eq!(a.ask_again(), [key(1).id()].into());
+        assert_eq!(a.ask_again(), [].into());
+        for op in &ops[MAX_HELD_PER_PEER - 2..] {
+            let full = Admit::Dropped(DropReason::QueueFull);
+            assert_eq!(a.admit_from(key(1).id(), op.clone()), full);
+        }
+        // Nothing has changed, so it would be the same again.
+        assert_eq!(a.ask_again(), [].into());
+        assert_eq!(applied(a.admit_from(key(1).id(), first)).ops.len(), 3);
+        assert_eq!(a.ask_again(), [key(1).id()].into());
+    }
+
     /// One of the ops that it builds on is still missing. The other one is needed all the same.
     #[test]
     fn are_stored_even_if_the_other_op_still_waits() {

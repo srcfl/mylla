@@ -25,7 +25,8 @@ pub const MAX_HELD: usize = 4096;
 /// queue is for the members.
 pub const MAX_STRANGERS: usize = MAX_HELD / 2;
 
-/// How many of these may come from one peer, so that a broken one leaves room for the others.
+/// How many of these may come from one peer, so that a broken one leaves room for the others. If
+/// there are more, the ones that others build on stay (see [`FolderState::ask_again`]).
 pub const MAX_HELD_PER_PEER: usize = MAX_HELD / 4;
 
 /// What one path held at some point: content, or a deletion.
@@ -149,6 +150,10 @@ pub struct FolderState {
     /// The last op of a writer that was dropped, so that this device knows that its own log is
     /// longer than what it has. Not part of the state that peers agree on.
     dropped: BTreeMap<DeviceId, Tip>,
+    /// The peers that sent ops for which there was no room.
+    crowded: BTreeSet<DeviceId>,
+    /// Whether more of them can be taken now.
+    has_changed: bool,
 }
 
 struct KnownOp {
@@ -206,6 +211,8 @@ impl FolderState {
             held: BTreeMap::new(),
             waiting: BTreeMap::new(),
             dropped: BTreeMap::new(),
+            crowded: BTreeSet::new(),
+            has_changed: false,
         }
     }
 
@@ -239,6 +246,7 @@ impl FolderState {
         let in_time: Vec<_> = late.map(|(id, _)| *id).collect();
         ready.extend(in_time.iter().filter_map(|id| self.take(id)));
         self.apply_all(ready, &mut changes);
+        self.has_changed = true;
         changes
     }
 
@@ -250,6 +258,15 @@ impl FolderState {
     /// Takes an op that a peer sent, by whichever writer.
     pub fn admit_from(&mut self, peer: DeviceId, signed: SignedOp) -> Admit {
         self.admit_op(Some(peer), signed)
+    }
+
+    /// The peers that should send again what we lack. There was no room for some of it, and now there
+    /// is, or it has turned out that another op builds on it.
+    pub fn ask_again(&mut self) -> BTreeSet<DeviceId> {
+        match std::mem::take(&mut self.has_changed) {
+            true => std::mem::take(&mut self.crowded),
+            false => BTreeSet::new(),
+        }
     }
 
     fn admit_op(&mut self, from: Option<DeviceId>, signed: SignedOp) -> Admit {
@@ -282,18 +299,17 @@ impl FolderState {
             Err(Refused::Held(reason)) => Some(reason),
             Err(Refused::Invalid(error)) => return Admit::Invalid(error),
         };
+        let (held, is_known) = (self.held(), self.held.contains_key(&id));
         if let Some(reason) = reason
-            && !self.held.contains_key(&id)
-            && self.is_full(&reason, from)
+            && !is_known
         {
-            self.remember_dropped(
-                op.writer,
-                Tip {
-                    seq: op.seq,
-                    op: id,
-                },
-            );
-            return Admit::Dropped(DropReason::QueueFull);
+            if !self.make_room(id, &reason, from) {
+                self.drop_op(id, &op, from);
+                return Admit::Dropped(DropReason::QueueFull);
+            }
+            // Until now, nobody knew that this one is needed.
+            self.has_changed |=
+                matches!(reason, HeldReason::Missing(id) if !self.held.contains_key(&id));
         }
         let sig = signed.sig;
         let pending = Pending { id, op, sig, from };
@@ -305,6 +321,7 @@ impl FolderState {
         }
         let mut changes = Changes::default();
         self.apply_all(VecDeque::from([pending]), &mut changes);
+        self.has_changed |= self.held() < held;
         match reason {
             Some(reason) if changes.ops.is_empty() => Admit::Held(reason),
             _ => Admit::Applied(changes),
@@ -318,8 +335,34 @@ impl FolderState {
             seq: op.seq,
             op: id,
         };
-        let is_needed = self.waiting.contains_key(&HeldReason::Missing(id));
-        !is_needed && !self.is_in_time(op.writer, tip)
+        !self.is_in_time(op.writer, tip) && !self.is_needed(id) && !self.is_below_needed(op)
+    }
+
+    /// Whether another op waits for this one.
+    fn is_needed(&self, id: OpId) -> bool {
+        self.waiting.contains_key(&HeldReason::Missing(id))
+    }
+
+    /// Whether a later op of the same log is needed, and so this one as well. If the log has forked,
+    /// we cannot tell whether it is on the right branch. So take only one op for each place in the
+    /// log, or the device could make us store any number of them.
+    fn is_below_needed(&self, op: &Op) -> bool {
+        let late = self.waiting.get(&HeldReason::Late(op.writer));
+        // Mostly, nothing else waits, and then there is no need to look at all of it.
+        if self.held() == late.map_or(0, BTreeSet::len) {
+            return false;
+        }
+        let is_later = |(reason, pending): &(HeldReason, Pending)| {
+            let Op { writer, seq, .. } = pending.op;
+            matches!(reason, HeldReason::Missing(_)) && writer == op.writer && seq > op.seq
+        };
+        let place = [[0; 32], [0xff; 32]].map(|id| Tip {
+            seq: op.seq,
+            op: OpId(Hash(id)),
+        });
+        let log = self.logs.get(&op.writer);
+        let is_free = log.is_none_or(|log| log.ops.range(place[0]..=place[1]).next().is_none());
+        is_free && self.held.values().any(is_later)
     }
 
     /// Whether an op counts that is not in the log yet.
@@ -446,7 +489,8 @@ impl FolderState {
         self.held.len()
     }
 
-    fn is_full(&self, reason: &HeldReason, from: Option<DeviceId>) -> bool {
+    /// Looks for room in the queue for an op. An op that nobody needs gives way to one that may be.
+    fn make_room(&mut self, id: OpId, reason: &HeldReason, from: Option<DeviceId>) -> bool {
         let strangers = self
             .waiting
             .iter()
@@ -454,13 +498,43 @@ impl FolderState {
                 HeldReason::Unbound(_) => Some(ops.len()),
                 HeldReason::Missing(_) | HeldReason::Late(_) => None,
             });
+        if matches!(reason, HeldReason::Unbound(_)) && strangers.sum::<usize>() >= MAX_STRANGERS {
+            return false;
+        }
         let by_peer = || {
             let waiting = self.held.values();
             waiting.filter(|(_, pending)| pending.from == from).count()
         };
-        self.held() >= MAX_HELD
-            || matches!(reason, HeldReason::Unbound(_)) && strangers.sum::<usize>() >= MAX_STRANGERS
-            || from.is_some() && by_peer() >= MAX_HELD_PER_PEER
+        if self.held() < MAX_HELD && (from.is_none() || by_peer() < MAX_HELD_PER_PEER) {
+            return true;
+        }
+        let is_late = |reason: &HeldReason| matches!(reason, HeldReason::Late(_));
+        if is_late(reason) {
+            return false;
+        }
+        // What waits for this one is of no use without it, so it gives way as well, from the end.
+        let is_needed = self.is_needed(id);
+        let others = self.held.iter().filter(|(id, (reason, pending))| {
+            pending.from == from && (is_needed || is_late(reason)) && !self.is_needed(**id)
+        });
+        let least =
+            others.max_by_key(|(_, (reason, pending))| (is_late(reason), pending.op.lamport));
+        let Some(least) = least.map(|(id, _)| *id) else {
+            return false;
+        };
+        let Pending { id, op, from, .. } = self.take(&least).expect("it was just found");
+        self.drop_op(id, &op, from);
+        true
+    }
+
+    /// Notes that there is no room for an op.
+    fn drop_op(&mut self, id: OpId, op: &Op, from: Option<DeviceId>) {
+        self.crowded.extend(from);
+        let tip = Tip {
+            seq: op.seq,
+            op: id,
+        };
+        self.remember_dropped(op.writer, tip);
     }
 
     fn remember_dropped(&mut self, writer: DeviceId, tip: Tip) {

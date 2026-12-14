@@ -21,11 +21,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use common::*;
 use mylla_core::{
     chunk::Content,
-    engine::{Effect, Engine, Event, Fetched, Link, WriteError},
+    engine::{Effect, Engine, Event, Fetched, Link, WriteError, at_a_time},
     id::{DeviceId, Hash, OpId, VersionId},
     member::{MemberSet, Role},
-    op::{Op, OpKind, SignedOp},
-    proto::Msg,
+    op::{Op, OpKind, SignedOp, Tip},
+    proto::{Frontier, Msg, Priority},
     state::{DraftError, FolderState, LogEntry},
 };
 use rand::{Rng, RngExt, SeedableRng, rngs::ChaCha8Rng, seq::IndexedRandom};
@@ -56,6 +56,9 @@ struct Peer {
     side: bool,
     /// Its own clock.
     wall: i64,
+    /// The last that each other device has said about later ops of this one, and on which link.
+    /// Until these are here, it must not write, unless it has given up.
+    told: BTreeMap<DeviceId, (Link, Vec<Tip>)>,
 }
 
 impl Peer {
@@ -104,7 +107,7 @@ enum News {
 struct Fetch {
     peer: usize,
     content: Content,
-    from: Vec<DeviceId>,
+    priority: Priority,
 }
 
 /// How often each kind of trouble happened, to show that the simulation is not too kind.
@@ -149,6 +152,7 @@ impl World {
                 backup: (disk, BTreeSet::new()),
                 side: false,
                 wall: NOON,
+                told: BTreeMap::new(),
             }
         };
         let mut world = Self {
@@ -203,6 +207,9 @@ impl World {
                 self.connect(i, j);
                 for _ in 0..8 {
                     (0..4).for_each(|_| self.go_on());
+                    if self.rng.random_ratio(1, 4) {
+                        self.links(i).into_iter().for_each(|link| self.cut(link));
+                    }
                     self.write(i);
                 }
             }
@@ -261,24 +268,42 @@ impl World {
                 }
                 Effect::Fetch {
                     content,
-                    by,
-                    is_old,
-                    from,
+                    priority,
+                    writers,
                 } => {
-                    if is_old {
+                    if priority == Priority::Old {
                         self.saw("old version");
                     }
-                    assert!(self.contents.contains(&(by, content)));
-                    let members = self.peers[i].state().members();
-                    assert!(from.iter().all(|device| members.is_member(*device)));
-                    let fetch = Fetch {
+                    for by in &writers {
+                        assert!(self.contents.contains(&(*by, content)));
+                    }
+                    // This one takes the place of one that is less urgent.
+                    let is_same = |fetch: &Fetch| fetch.peer == i && fetch.content == content;
+                    if let Some(at) = self.fetches.iter().position(is_same) {
+                        let before = self.fetches.swap_remove(at);
+                        assert!(before.priority < priority);
+                        self.saw("more urgent");
+                    }
+                    self.fetches.push(Fetch {
                         peer: i,
                         content,
-                        from,
-                    };
-                    self.fetches.push(fetch);
+                        priority,
+                    });
+                    self.check_turns(i);
                 }
             }
+        }
+    }
+
+    /// The engine must not ask for too much at once. All contents here are small.
+    fn check_turns(&self, i: usize) {
+        let mut running = BTreeMap::<_, usize>::new();
+        for fetch in self.fetches.iter().filter(|fetch| fetch.peer == i) {
+            *running.entry(fetch.priority).or_default() += 1;
+        }
+        let writers = self.peers[i].state().frontier().len();
+        for (priority, count) in running {
+            assert!(count <= writers * at_a_time(priority), "{priority:?}");
         }
     }
 
@@ -314,6 +339,9 @@ impl World {
             News::Up => self.tell(i, Event::Up(link, other)),
             News::Msg(msg) => {
                 let held = self.peers[i].state().held();
+                if let Msg::Have(theirs) = &msg {
+                    self.hear(i, link, other, theirs);
+                }
                 self.tell(i, Event::Msg(link, msg));
                 if self.peers[i].state().held() > held {
                     self.saw("held");
@@ -326,17 +354,27 @@ impl World {
         }
     }
 
+    /// Notes which later ops of ours another device has.
+    fn hear(&mut self, i: usize, link: Link, other: DeviceId, theirs: &Frontier) {
+        let me = self.peers[i].id();
+        let ours = self.peers[i].state().frontier();
+        let last = |tips: Option<&Vec<Tip>>| tips.into_iter().flatten().map(|tip| tip.seq).max();
+        let mut later = theirs.get(&me).cloned().unwrap_or_default();
+        later.retain(|tip| Some(tip.seq) > last(ours.get(&me)));
+        self.peers[i].told.insert(other, (link, later));
+    }
+
     /// Asks the peers for a file, and gets it, some of it or nothing.
     fn fetch(&mut self, at: usize) {
-        let Fetch {
-            peer,
-            content,
-            from,
-        } = self.fetches.swap_remove(at);
+        let Fetch { peer, content, .. } = self.fetches.swap_remove(at);
         let me = &self.peers[peer];
         let has_it = me.blobs.contains(&content);
+        // Also those that came after it was asked for.
+        let ready: BTreeSet<_> = me.engine.ready().into_values().collect();
+        let members = me.state().members();
+        assert!(ready.iter().all(|device| members.is_member(*device)));
         let can_ask = |other: &&Peer| {
-            from.contains(&other.id())
+            ready.contains(&other.id())
                 && other.side == me.side
                 && other.state().members().is_member(me.id())
                 && other.blobs.contains(&content)
@@ -496,6 +534,7 @@ impl World {
             engine,
             blobs,
             wall,
+            told,
             ..
         } = &mut self.peers[i];
         blobs.extend(kind.content());
@@ -504,6 +543,13 @@ impl World {
         let effects = match engine.write(*wall, local_write(*n, kind, base)) {
             Ok((id, effects)) => {
                 assert!(engine.store().has(id));
+                // Decision D8. It knew that its log was longer.
+                let members = engine.state().members();
+                for (other, (_, tips)) in told {
+                    for tip in tips.iter().filter(|_| members.is_member(*other)) {
+                        assert!(engine.store().has(tip.op), "{other} has {tip:?}");
+                    }
+                }
                 self.written.push(engine.state().signed(&id).unwrap());
                 effects
             }
@@ -511,7 +557,18 @@ impl World {
                 return self.new_key(i);
             }
             // Its own ops are on their way to it.
-            Err(WriteError::Draft(DraftError::Behind)) => return self.saw("behind"),
+            Err(WriteError::Draft(DraftError::Behind)) => {
+                if self.rng.random_ratio(1, 4) {
+                    engine.stop_waiting();
+                    // It still has to wait for those that are here.
+                    let (before, ready) = (told.len(), engine.ready());
+                    told.retain(|_, (link, _)| ready.contains_key(link));
+                    if told.len() < before {
+                        self.saw("gave up");
+                    }
+                }
+                return self.saw("behind");
+            }
             Err(error) => panic!("{error}"),
         };
         self.act(i, effects);
@@ -549,6 +606,7 @@ impl World {
         self.fetches.retain(|fetch| fetch.peer != i);
         let peer = &mut self.peers[i];
         peer.engine = Engine::new(disk.load(), disk, key(peer.n));
+        peer.told.clear();
     }
 
     fn lose(&mut self, i: usize, contents: impl IntoIterator<Item = Content>) {
@@ -827,6 +885,8 @@ fn devices_agree_and_no_write_is_lost() {
         "lost file",
         "not there yet",
         "old version",
+        "more urgent",
+        "gave up",
     ] {
         let count = total.get(trouble).copied().unwrap_or_default();
         assert!(u64::from(count) > seeds / 20, "too kind: {total:?}");

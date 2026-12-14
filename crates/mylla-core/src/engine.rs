@@ -3,16 +3,16 @@
 //! The engine is told what happened and answers with what to do. It never waits and has no clock,
 //! network or threads, so the simulation can run the same code as the daemon (decision D1).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
     chunk::Content,
     id::{DeviceId, OpId},
     member::MemberSet,
-    op::{DeviceKey, Op, OpStore, SignedOp},
+    op::{DeviceKey, Op, OpStore, SignedOp, Tip},
     path::RelPath,
-    proto::{Frontier, MAX_MSG, Msg},
-    state::{Admit, Changes, DraftError, DropReason, FolderState, LocalWrite},
+    proto::{Frontier, MAX_MSG, Msg, Priority},
+    state::{Admit, Changes, DraftError, FolderState, LocalWrite},
 };
 
 /// The most ops in one message. It bounds the time that one step takes.
@@ -26,11 +26,23 @@ pub const WINDOW: u32 = 4;
 /// The most branches of one forked log that we tell a peer about. If there are more, some of its
 /// ops are sent again.
 const MAX_TIPS: usize = 16;
+/// A file up to this size goes before larger ones.
+const SMALL: u64 = 1024 * 1024;
 /// The wait before content is asked for again, in milliseconds. It doubles up to the longest.
 const FIRST_RETRY: u64 = 100;
 const LAST_RETRY: u64 = 30_000;
 /// The longest wait for an older version. Maybe nobody has it any more.
 const LAST_RETRY_OLD: u64 = 60 * 60 * 1000;
+
+/// How many contents by one device are fetched at a time, whoever sends them. If nobody does, only
+/// the files of that device have to wait.
+pub const fn at_a_time(priority: Priority) -> usize {
+    match priority {
+        Priority::Old => 4,
+        Priority::Large => 2,
+        Priority::Small | Priority::Asked => 16,
+    }
+}
 
 /// A stream to a peer about this folder. The caller numbers them, and never uses a number twice.
 ///
@@ -66,17 +78,18 @@ pub enum Effect {
     Send(Link, Msg),
     /// End the stream. There is no [`Event::Down`] for it.
     Close(Link),
-    /// Get what is missing of this content, if anything is, and say how it went with
+    /// Get what is missing of this content, if anything is, from the peers that are
+    /// [`ready`](Engine::ready), also from those that come later. Say how it went with
     /// [`Event::Fetched`].
+    ///
+    /// If it is on its way already, it has become more urgent. Start again, and say nothing about
+    /// the first try.
     Fetch {
         content: Content,
-        /// The device that wrote it. If nobody can send us the files of one device, those of the
-        /// others must not wait for that.
-        by: DeviceId,
-        /// No file has this content any more. It is for the history, and comes after all else.
-        is_old: bool,
-        /// The peers, in the order in which to ask them.
-        from: Vec<DeviceId>,
+        /// [`Old`](Priority::Old) if no file has this content any more.
+        priority: Priority,
+        /// Who wrote it, and so has it. The others may still be getting it themselves.
+        writers: BTreeSet<DeviceId>,
     },
 }
 
@@ -96,7 +109,12 @@ pub struct Engine<S> {
     peers: BTreeMap<Link, Peer>,
     /// The devices that have told us what they have, since the start.
     heard: BTreeSet<DeviceId>,
+    /// The last ops of ours that devices had when their links went down, if we lack some of them.
+    claims: BTreeMap<DeviceId, Vec<Tip>>,
     contents: BTreeMap<Content, Arrival>,
+    turns: BTreeMap<Turn, Turns>,
+    /// What the caller is fetching, and the turn that each takes.
+    running: BTreeMap<Content, Turn>,
     /// When to ask for content again.
     retries: BTreeSet<(u64, Content)>,
     effects: Vec<Effect>,
@@ -113,8 +131,6 @@ struct Peer {
     unacked: u32,
     /// The last ops that it has, for the writers of which we cannot tell yet what it lacks.
     ahead: Frontier,
-    /// Whether we had no room for some of its ops.
-    dropped: bool,
 }
 
 /// Whether the blobs of some content are here.
@@ -130,9 +146,20 @@ struct Wanted {
     paths: BTreeSet<RelPath>,
     /// The ops that brought it.
     ops: BTreeSet<OpId>,
-    is_running: bool,
+    /// The queue in which it waits for its turn.
+    queued: Option<Turn>,
     /// The wait after the last try.
     wait: u64,
+}
+
+/// What waits for each other: the contents by one device with the same priority.
+type Turn = (DeviceId, Priority);
+
+#[derive(Default)]
+struct Turns {
+    running: usize,
+    /// What is next. Some of these may have moved to another queue since.
+    queue: VecDeque<Content>,
 }
 
 impl<S: OpStore> Engine<S> {
@@ -144,7 +171,10 @@ impl<S: OpStore> Engine<S> {
             key,
             peers: BTreeMap::new(),
             heard: BTreeSet::new(),
+            claims: BTreeMap::new(),
             contents: BTreeMap::new(),
+            turns: BTreeMap::new(),
+            running: BTreeMap::new(),
             retries: BTreeSet::new(),
             effects: Vec::new(),
         };
@@ -176,6 +206,13 @@ impl<S: OpStore> Engine<S> {
     /// How many streams to peers there are.
     pub fn links(&self) -> usize {
         self.peers.len()
+    }
+
+    /// The peers that have told us what they have. One that does not share the folder with us ends
+    /// the stream instead.
+    pub fn ready(&self) -> BTreeMap<Link, DeviceId> {
+        let ready = self.peers.iter().filter(|(_, peer)| peer.ready);
+        ready.map(|(link, peer)| (*link, peer.device)).collect()
     }
 
     /// Whether all of some content is here. Only known for what an op has brought.
@@ -211,11 +248,9 @@ impl<S: OpStore> Engine<S> {
     ///
     /// After an error, throw the engine away and make a new one from the store.
     pub fn step(&mut self, now_ms: u64, event: Event) -> Result<Vec<Effect>, S::Error> {
-        let held = self.state.held();
-        let mut has_room = false;
         match event {
             Event::Up(link, device) => self.up(link, device),
-            Event::Down(link) => drop(self.peers.remove(&link)),
+            Event::Down(link) => self.down(link),
             Event::Msg(link, Msg::Have(theirs)) => self.have(link, theirs),
             Event::Msg(link, Msg::Ops(ops)) => self.ops(link, ops)?,
             Event::Msg(link, Msg::Ack) => {
@@ -223,23 +258,18 @@ impl<S: OpStore> Engine<S> {
                     peer.unacked = peer.unacked.saturating_sub(1);
                 }
             }
-            Event::Members(members) => {
-                self.members(members)?;
-                has_room = true;
-            }
+            Event::Members(members) => self.members(members)?,
             Event::Fetched(content, result) => self.fetched(now_ms, content, result),
             Event::Tick => {
                 while let Some((at, content)) = self.retries.first().copied()
                     && at <= now_ms
                 {
                     self.retries.pop_first();
-                    self.fetch(content);
+                    self.ask_for(content);
                 }
             }
         }
-        if has_room || self.state.held() < held {
-            self.ask_again();
-        }
+        self.ask_again();
         Ok(self.finish())
     }
 
@@ -250,8 +280,11 @@ impl<S: OpStore> Engine<S> {
         write: LocalWrite,
     ) -> Result<(OpId, Vec<Effect>), WriteError<S::Error>> {
         let me = self.key.id();
-        // A peer has later ops of ours, and is about to send them.
-        if self.peers.values().any(|peer| peer.ahead.contains_key(&me)) {
+        // A peer has later ops of ours, and is about to send them. Or it will be back.
+        let mut claims = self.claims.values();
+        if self.peers.values().any(|peer| peer.ahead.contains_key(&me))
+            || claims.any(|tips| self.state.lacking(me, tips).is_none())
+        {
             return Err(DraftError::Behind.into());
         }
         let content = write.kind.content().copied();
@@ -268,6 +301,13 @@ impl<S: OpStore> Engine<S> {
         Ok((id, self.finish()))
     }
 
+    /// Forgets what devices that are gone have said about later ops of ours. Nobody can tell when
+    /// they will be back, so call this when a [`write`](Self::write) has waited for long enough. If
+    /// it was true, the write forks the log (decision D8).
+    pub fn stop_waiting(&mut self) {
+        self.claims.clear();
+    }
+
     fn up(&mut self, link: Link, device: DeviceId) {
         if !self.state.members().is_member(device) {
             return self.effects.push(Effect::Close(link));
@@ -278,10 +318,17 @@ impl<S: OpStore> Engine<S> {
             todo: BTreeSet::new(),
             unacked: 0,
             ahead: Frontier::new(),
-            dropped: false,
         };
         self.peers.insert(link, peer);
         self.effects.push(Effect::Send(link, self.frontier()));
+    }
+
+    fn down(&mut self, link: Link) {
+        if let Some(mut peer) = self.peers.remove(&link)
+            && let Some(tips) = peer.ahead.remove(&self.key.id())
+        {
+            self.claims.entry(peer.device).or_default().extend(tips);
+        }
     }
 
     fn frontier(&self) -> Msg {
@@ -297,6 +344,7 @@ impl<S: OpStore> Engine<S> {
             return;
         };
         self.heard.insert(peer.device);
+        self.claims.remove(&peer.device);
         peer.ready = true;
         peer.todo.clear();
         // Of the writers that it does not name, it has nothing.
@@ -313,7 +361,7 @@ impl<S: OpStore> Engine<S> {
             }
         }
         for content in wanted {
-            self.fetch(content);
+            self.ask_for(content);
         }
     }
 
@@ -330,8 +378,7 @@ impl<S: OpStore> Engine<S> {
                     changes.ops.append(&mut more.ops);
                     changes.paths.append(&mut more.paths);
                 }
-                Admit::Duplicate | Admit::Held(_) | Admit::Dropped(DropReason::Newer(_)) => {}
-                Admit::Dropped(DropReason::QueueFull) => peer.dropped = true,
+                Admit::Duplicate | Admit::Held(_) | Admit::Dropped(_) => {}
                 // It has checked the op as we do, so something is wrong with it.
                 Admit::Invalid(_) => {
                     is_bad = true;
@@ -355,19 +402,22 @@ impl<S: OpStore> Engine<S> {
         let members = self.state.members();
         let gone =
             |(link, peer): (&Link, &Peer)| (!members.is_member(peer.device)).then_some(*link);
-        for link in self.peers.iter().filter_map(gone).collect::<Vec<_>>() {
-            self.close(link);
+        let gone: Vec<_> = self.peers.iter().filter_map(gone).collect();
+        self.claims.retain(|device, _| members.is_member(*device));
+        for link in gone {
+            self.peers.remove(&link);
+            self.effects.push(Effect::Close(link));
         }
         self.applied(changes, None)?;
         // Older ops that did not count before may count now.
         for content in self.want(BTreeSet::new(), self.state.ops().collect()) {
-            self.fetch(content);
+            self.ask_for(content);
         }
         Ok(())
     }
 
     fn close(&mut self, link: Link) {
-        self.peers.remove(&link);
+        self.down(link);
         self.effects.push(Effect::Close(link));
     }
 
@@ -398,19 +448,20 @@ impl<S: OpStore> Engine<S> {
         }
         let ops = changes.ops.iter().map(SignedOp::id).collect();
         for content in self.want(changes.paths, ops) {
-            self.fetch(content);
+            self.ask_for(content);
         }
         Ok(())
     }
 
-    /// There may be room now for ops that we had to drop.
+    /// Asks for the ops that we had to drop, if it makes sense now.
     fn ask_again(&mut self) {
-        if !self.peers.values().any(|peer| peer.dropped) {
+        let devices = self.state.ask_again();
+        if devices.is_empty() {
             return;
         }
         let frontier = self.frontier();
-        for (link, peer) in &mut self.peers {
-            if std::mem::take(&mut peer.dropped) {
+        for (link, peer) in &self.peers {
+            if devices.contains(&peer.device) {
                 self.effects.push(Effect::Send(*link, frontier.clone()));
             }
         }
@@ -432,7 +483,7 @@ impl<S: OpStore> Engine<S> {
                 };
                 // If it was only for the history until now, then its turn may be far away.
                 if wanted.paths.is_empty() {
-                    (wanted.is_running, wanted.wait) = (false, 0);
+                    wanted.wait = 0;
                     new.push(content);
                 }
                 wanted.paths.insert(path.clone());
@@ -455,15 +506,33 @@ impl<S: OpStore> Engine<S> {
         new
     }
 
-    /// Asks for content, unless it is here, on its way or no longer needed.
-    fn fetch(&mut self, content: Content) {
-        let state = &self.state;
-        let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) else {
+    /// Puts content in the queue, unless it is here, on its way or no longer needed.
+    fn ask_for(&mut self, content: Content) {
+        let Some((turn, _)) = self.turn(content) else {
             return;
         };
-        if wanted.is_running {
-            return;
+        // If it is on its way as an old version, it can take until all else is here.
+        let running = self.running.get(&content);
+        if running.is_none_or(|(_, priority)| *priority < turn.1) {
+            self.queue(content, turn);
         }
+    }
+
+    fn queue(&mut self, content: Content, turn: Turn) {
+        if let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content)
+            && wanted.queued.replace(turn) != Some(turn)
+        {
+            self.turns.entry(turn).or_default().queue.push_back(content);
+        }
+    }
+
+    /// What some content has to wait for now, and who wrote it. `None` if it is here or no longer
+    /// needed.
+    fn turn(&mut self, content: Content) -> Option<(Turn, BTreeSet<DeviceId>)> {
+        let state = &self.state;
+        let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) else {
+            return None;
+        };
         wanted.paths.retain(|path| {
             let mut heads = state.heads(path).into_iter();
             heads.any(|head| head.content.as_ref().map(blobs) == Some(content))
@@ -474,42 +543,92 @@ impl<S: OpStore> Engine<S> {
         let writers: BTreeSet<_> = wanted.ops.iter().map(writer).collect();
         let Some(first) = writers.first() else {
             self.contents.remove(&content);
-            return;
+            return None;
         };
-        wanted.is_running = true;
-        let ready = self.peers.values().filter(|peer| peer.ready);
-        let devices: BTreeSet<_> = ready.map(|peer| peer.device).collect();
-        // Who wrote it has it. The others may still be fetching it themselves.
-        let (mut from, others): (Vec<_>, Vec<_>) = devices
-            .into_iter()
-            .partition(|device| writers.contains(device));
-        let by = *from.first().unwrap_or(first);
-        from.extend(others);
-        self.effects.push(Effect::Fetch {
-            content,
-            by,
-            is_old: wanted.paths.is_empty(),
-            from,
-        });
+        // One that is here can send it.
+        let mut ready = self.peers.values().filter(|peer| peer.ready);
+        let by = ready.find(|peer| writers.contains(&peer.device));
+        let priority = match wanted.paths.is_empty() {
+            true => Priority::Old,
+            false if content.size <= SMALL => Priority::Small,
+            false => Priority::Large,
+        };
+        Some(((by.map_or(*first, |peer| peer.device), priority), writers))
+    }
+
+    /// Starts to fetch what has its turn.
+    fn fetch(&mut self) {
+        let mut turns: Vec<_> = self.turns.keys().copied().collect();
+        while let Some(turn) = turns.pop() {
+            while let Some(content) = self.next(turn) {
+                // It may have waited for long, and what counts is how things are now. If a file is
+                // saved faster than it can be sent, the latest version must not come last.
+                match self.turn(content) {
+                    Some((now, writers)) if now == turn => {
+                        self.stop(content);
+                        self.running.insert(content, turn);
+                        self.turns.entry(turn).or_default().running += 1;
+                        self.effects.push(Effect::Fetch {
+                            content,
+                            priority: turn.1,
+                            writers,
+                        });
+                    }
+                    Some((now, _)) => {
+                        self.queue(content, now);
+                        turns.push(now);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// Takes the next content out of a queue, if one more can be fetched.
+    fn next(&mut self, turn: Turn) -> Option<Content> {
+        let Turns { running, queue } = self.turns.get_mut(&turn)?;
+        while *running < at_a_time(turn.1) {
+            let content = queue.pop_front()?;
+            if let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content)
+                && wanted.queued == Some(turn)
+            {
+                wanted.queued = None;
+                return Some(content);
+            }
+        }
+        None
+    }
+
+    /// Notes that the caller no longer fetches this content.
+    fn stop(&mut self, content: Content) -> Option<Turn> {
+        let turn = self.running.remove(&content)?;
+        self.turns.entry(turn).or_default().running -= 1;
+        Some(turn)
     }
 
     fn fetched(&mut self, now_ms: u64, content: Content, result: Fetched) {
+        let Some((_, priority)) = self.stop(content) else {
+            return;
+        };
+        if result == Fetched::All {
+            self.contents.insert(content, Arrival::Here);
+            return;
+        }
         let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) else {
             return;
         };
-        wanted.is_running = false;
-        let longest = match wanted.paths.is_empty() {
-            true => LAST_RETRY_OLD,
-            false => LAST_RETRY,
+        // It has become more urgent, so it is in the queue again.
+        if wanted.queued.is_some() {
+            return;
+        }
+        let longest = match priority {
+            Priority::Old => LAST_RETRY_OLD,
+            _ => LAST_RETRY,
         };
         wanted.wait = match result {
-            Fetched::All => {
-                self.contents.insert(content, Arrival::Here);
-                return;
-            }
-            // A peer that is fetching it as well is a little ahead of us. Keep up with it.
-            Fetched::Some => FIRST_RETRY,
             Fetched::Nothing => (wanted.wait * 2).clamp(FIRST_RETRY, longest),
+            // A peer that is fetching it as well is a little ahead of us. Keep up with it.
+            _ => FIRST_RETRY,
         };
         // Without a peer, there is nothing to do until one comes.
         if self.peers.values().any(|peer| peer.ready) {
@@ -517,8 +636,9 @@ impl<S: OpStore> Engine<S> {
         }
     }
 
-    /// Sends what the peers have room for.
+    /// Does what there is room for, with the peers and for content.
     fn finish(&mut self) -> Vec<Effect> {
+        self.fetch();
         for (link, peer) in &mut self.peers {
             while peer.unacked < WINDOW && !peer.todo.is_empty() {
                 let (mut ops, mut len) = (Vec::new(), 0);

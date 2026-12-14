@@ -101,11 +101,9 @@ impl Peers {
         self.lock().get(&device)?.connection()
     }
 
-    /// Where to send requests for blobs.
-    pub(super) fn requests(&self, device: DeviceId) -> Option<(Connection, Arc<Requests>)> {
-        let devices = self.lock();
-        let device = devices.get(&device)?;
-        Some((device.connection()?, device.requests.clone()))
+    /// What we are asking a connected device for.
+    pub(super) fn requests(&self, device: DeviceId) -> Option<Arc<Requests>> {
+        Some(self.lock().get(&device)?.requests.clone())
     }
 
     pub(super) fn devices(&self) -> Vec<DeviceId> {

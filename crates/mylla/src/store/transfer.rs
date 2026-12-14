@@ -1,24 +1,24 @@
 //! One blob from one peer to another, over a stream of the caller.
 
-use std::{fmt::Display, time::Duration};
+use std::{fmt::Display, io, time::Duration};
 
-use ::iroh::endpoint::{RecvStream, SendStream};
+use ::iroh::endpoint::{RecvStream, SendStream, VarInt};
 use bytes::Bytes;
 use iroh_blobs::{
     api::Store,
     get::fsm::{AtBlobHeaderNextError, AtConnected, ConnectedNext, RequestCounters},
     protocol::{self, GetRequest},
     provider::{StreamPair, events::EventSender, handle_get},
+    util,
 };
 use mylla_core::{chunk::ContentError, id::Hash};
 use tokio::time::{Instant, timeout};
 
 use super::{Result, StoreError};
 
-/// How long a peer may take to say whether it has a blob.
-pub(crate) const ANSWER: Duration = Duration::from_secs(10);
-/// How long it may take to send its request, or a blob of no size.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// How long a peer may take to send its request, to say whether it has a blob, or to send one of no
+/// size. Long, since much else can go first on a slow line.
+const PATIENCE: Duration = Duration::from_secs(60);
 /// A peer that sends fewer bytes in a second than this is of no use.
 const SLOWEST: u64 = 8 * 1024;
 /// The longest request. One for a whole blob has the kind, the hash and a few bytes more.
@@ -32,10 +32,21 @@ pub async fn request(
     id: Hash,
     max: u64,
 ) -> Result<Option<Bytes>> {
+    request_and_listen(to, from, id, max, || ()).await
+}
+
+/// The same as [`request`], and calls `heard` whenever anything comes.
+pub(crate) async fn request_and_listen(
+    to: SendStream,
+    from: RecvStream,
+    id: Hash,
+    max: u64,
+    heard: impl Fn() + Send,
+) -> Result<Option<Bytes>> {
     let request = GetRequest::blob(id.0);
     let start = AtConnected::new(
         Instant::now(),
-        from,
+        Listener { from, heard },
         to,
         request,
         RequestCounters::default(),
@@ -49,7 +60,7 @@ pub async fn request(
             _ => unreachable!("the request is for one whole blob"),
         }
     };
-    let Some((blob, size)) = timeout(ANSWER, header).await.map_err(failed)?? else {
+    let Some((blob, size)) = timeout(PATIENCE, header).await.map_err(failed)?? else {
         return Ok(None);
     };
     if size > max {
@@ -62,6 +73,62 @@ pub async fn request(
     match Hash::of(&blob) == id {
         true => Ok(Some(blob.into())),
         false => Err(ContentError::BadBlob(id).into()),
+    }
+}
+
+/// A stream that tells when anything comes. A blob can take long on a slow line, and iroh-blobs only
+/// shows every 16 KiB of it.
+struct Listener<F> {
+    from: RecvStream,
+    heard: F,
+}
+
+impl<F: Fn() + Send> Listener<F> {
+    /// Fills `target`, unless the stream ends before. Returns how much came.
+    async fn fill(&mut self, target: &mut [u8]) -> io::Result<usize> {
+        let mut len = 0;
+        while len < target.len() {
+            let read = self.from.read(&mut target[len..]).await;
+            // The end is an answer as well: the peer does not have the blob.
+            (self.heard)();
+            match read? {
+                Some(more) => len += more,
+                None => break,
+            }
+        }
+        Ok(len)
+    }
+}
+
+impl<F: Fn() + Send> util::RecvStream for Listener<F> {
+    async fn recv_bytes(&mut self, len: usize) -> io::Result<Bytes> {
+        let mut bytes = vec![0; len];
+        let len = self.fill(&mut bytes).await?;
+        bytes.truncate(len);
+        Ok(bytes.into())
+    }
+
+    async fn recv_bytes_exact(&mut self, len: usize) -> io::Result<Bytes> {
+        let mut bytes = vec![0; len];
+        self.recv_exact(&mut bytes).await?;
+        Ok(bytes.into())
+    }
+
+    async fn recv_exact(&mut self, target: &mut [u8]) -> io::Result<()> {
+        match self.fill(target).await? {
+            len if len == target.len() => Ok(()),
+            // iroh-blobs tells these two apart.
+            0 => Err(io::ErrorKind::UnexpectedEof.into()),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+
+    fn stop(&mut self, code: VarInt) -> io::Result<()> {
+        Ok(self.from.stop(code)?)
+    }
+
+    fn id(&self) -> u64 {
+        self.from.id().index()
     }
 }
 

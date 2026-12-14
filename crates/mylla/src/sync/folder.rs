@@ -1,7 +1,7 @@
 //! One open folder: its engine, and the streams about it.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -20,15 +20,17 @@ use mylla_core::{
 use tokio::{
     runtime::Handle,
     select,
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout_at},
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{
+    sync::{CancellationToken, DropGuard},
+    task::TaskTracker,
+};
 use tracing::{debug, error, warn};
 
 use super::{
-    SyncError,
-    fetch::{self, Source},
+    SyncError, fetch,
     peers::Peers,
     wire::{self, WireError},
 };
@@ -37,25 +39,17 @@ use crate::{
     store::{ContentStore, StoreError},
 };
 
-/// A file up to this size goes before larger ones.
-const SMALL: u64 = 1024 * 1024;
-/// How many files by one device to fetch at a time, whoever sends them. If nobody does, only the
-/// files of that device have to wait.
-fn at_a_time(priority: Priority) -> usize {
-    match priority {
-        Priority::Old => 4,
-        Priority::Large => 2,
-        Priority::Urgent => 16,
-    }
-}
 /// Messages that a peer has not read yet. The engine sends fewer, unless the peer asks for more than
 /// it reads. Then the stream ends.
 const OUTBOX: usize = 64;
 const COMMANDS: usize = 64;
+/// How many more requests the device that wrote a file can have than another one, and still be asked
+/// first.
+const LEAD: usize = 4;
 /// How long a write waits for ops of this device that a peer has.
 const CATCH_UP: Duration = Duration::from_secs(10);
 /// Ops go before all blobs.
-const OPS_FIRST: i32 = Priority::Urgent as i32 + 1;
+const OPS_FIRST: i32 = Priority::Asked as i32 + 1;
 
 /// A folder that is being kept the same on all its devices. Cheap to clone.
 #[derive(Clone)]
@@ -67,6 +61,8 @@ struct Shared {
     peers: Arc<Peers>,
     commands: mpsc::Sender<Command>,
     members: watch::Sender<MemberSet>,
+    /// The devices to fetch content from.
+    ready: watch::Sender<BTreeMap<Link, DeviceId>>,
     changes: watch::Sender<u64>,
     /// When the first write no longer waits for what other devices have.
     write_at: Instant,
@@ -89,7 +85,14 @@ pub(super) struct Context {
 enum Command {
     Up(Link, DeviceId, mpsc::Sender<Msg>),
     Event(Event),
-    Write(Box<LocalWrite>, oneshot::Sender<Result<OpId, DraftError>>),
+    /// How a try to fetch some content went, with the number of the try.
+    Fetched(u64, Content, Fetched),
+    Write {
+        write: Box<LocalWrite>,
+        /// Whether it has waited for long enough.
+        is_last_try: bool,
+        reply: oneshot::Sender<Result<OpId, DraftError>>,
+    },
     View(View),
 }
 
@@ -113,6 +116,7 @@ impl Folder {
             peers: context.peers.clone(),
             commands,
             members: watch::Sender::new(engine.state().members().clone()),
+            ready: watch::Sender::new(BTreeMap::new()),
             changes: watch::Sender::new(0),
             write_at: Instant::now() + context.first_write_wait,
             cancel: context.cancel.clone(),
@@ -121,7 +125,8 @@ impl Folder {
             folder: folder.clone(),
             engine,
             links: BTreeMap::new(),
-            turns: BTreeMap::new(),
+            fetches: BTreeMap::new(),
+            next_fetch: 0,
             start: Instant::now(),
             handle: Handle::current(),
             context: context.clone(),
@@ -152,7 +157,8 @@ impl Folder {
         self.0.changes.subscribe()
     }
 
-    /// Reads something from the engine, between two steps of it. Keep it short.
+    /// Reads something from the engine, between two steps of it. Keep it short: until it is done,
+    /// nothing is sent, stored or fetched anew.
     pub async fn view<T: Send + 'static>(
         &self,
         view: impl FnOnce(&Engine<Index>) -> T + Send + 'static,
@@ -191,12 +197,17 @@ impl Folder {
         }
         let deadline = Instant::now() + CATCH_UP;
         loop {
-            let (tx, rx) = oneshot::channel();
+            let is_last_try = Instant::now() >= deadline;
+            let (reply, result) = oneshot::channel();
             changes.mark_unchanged();
-            self.send(Command::Write(Box::new(write.clone()), tx))
-                .await?;
-            match rx.await.map_err(|_| SyncError::Closed)? {
-                Err(DraftError::Behind) if Instant::now() < deadline => {
+            self.send(Command::Write {
+                write: Box::new(write.clone()),
+                is_last_try,
+                reply,
+            })
+            .await?;
+            match result.await.map_err(|_| SyncError::Closed)? {
+                Err(DraftError::Behind) if !is_last_try => {
                     let _ = timeout_at(deadline, changes.changed()).await;
                 }
                 result => return Ok(result?),
@@ -244,10 +255,10 @@ impl Folder {
     /// Fetches what is missing or damaged of a file. Reads all of it to find out.
     ///
     /// Goes on for as long as anything comes. A device that does not answer holds this up for 10 to
-    /// 20 seconds, or for up to a minute if it stops in the middle of a chunk.
+    /// 20 seconds.
     pub async fn repair(&self, content: &Content) -> Result<(), SyncError> {
-        let from = self.0.peers.devices();
-        let fetched = self.fetch(content, true, Priority::Urgent, &from);
+        let writers = BTreeSet::new();
+        let fetched = self.fetch(content, true, Priority::Asked, &writers);
         match fetched.await? {
             Fetched::All => Ok(()),
             Fetched::Some | Fetched::Nothing => Err(SyncError::NotThere),
@@ -259,23 +270,37 @@ impl Folder {
         content: &Content,
         repair: bool,
         priority: Priority,
-        from: &[DeviceId],
+        writers: &BTreeSet<DeviceId>,
     ) -> Result<Fetched, StoreError> {
         let Shared {
             id, store, peers, ..
         } = &*self.0;
-        let from = from.iter().filter(|device| self.has_member(**device));
-        let mut from: Vec<_> = from.filter_map(|device| peers.requests(*device)).collect();
-        from.sort_by_key(|(_, requests)| requests.is_slow());
-        let sources = from.into_iter().map(|(connection, requests)| {
-            Arc::new(fetch::Peer {
-                connection,
-                requests,
-                folder: *id,
-                priority,
-            }) as Arc<dyn Source>
-        });
-        fetch::fetch(&**store, content, repair, &sources.collect::<Vec<_>>()).await
+        let sources = |ready: &BTreeMap<Link, DeviceId>| {
+            let devices: BTreeSet<_> = ready.values().copied().collect();
+            let found = devices.into_iter().filter_map(|device| {
+                Some(fetch::Peer {
+                    peers: peers.clone(),
+                    device,
+                    requests: peers.requests(device)?,
+                    folder: *id,
+                    priority,
+                })
+            });
+            let mut found: Vec<_> = found.collect();
+            // Who wrote it has it, and the others may still be fetching it themselves. But if it
+            // has much to do already, it is faster to ask one of them.
+            found.sort_by_cached_key(|peer| {
+                let lead = match writers.contains(&peer.device) {
+                    true => 0,
+                    false => LEAD,
+                };
+                (peer.requests.is_bad(), peer.requests.open() + lead)
+            });
+            let sources = found.into_iter();
+            sources.map(|peer| Arc::new(peer) as _).collect()
+        };
+        let ready = self.0.ready.subscribe();
+        fetch::fetch(&**store, content, repair, ready, sources).await
     }
 
     /// Talks to a device about this folder until the stream ends.
@@ -320,8 +345,9 @@ struct Driver {
     folder: Folder,
     engine: Engine<Index>,
     links: BTreeMap<Link, mpsc::Sender<Msg>>,
-    /// Who may fetch a file now, for each device that wrote files.
-    turns: BTreeMap<(DeviceId, Priority), Arc<Semaphore>>,
+    /// The number of the last try to fetch some content. When this is dropped, the try ends.
+    fetches: BTreeMap<Content, (u64, DropGuard)>,
+    next_fetch: u64,
     /// The zero of the engine's clock.
     start: Instant,
     handle: Handle,
@@ -371,11 +397,30 @@ impl Driver {
                 self.step(Event::Up(link, device))
             }
             Command::Event(event) => self.step(event),
+            Command::Fetched(number, content, result) => {
+                // The engine only knows of the last try.
+                if self
+                    .fetches
+                    .get(&content)
+                    .is_none_or(|(last, _)| *last != number)
+                {
+                    return Ok(());
+                }
+                self.fetches.remove(&content);
+                self.step(Event::Fetched(content, result))
+            }
             Command::View(view) => {
                 view(&self.engine);
                 Ok(())
             }
-            Command::Write(write, reply) => {
+            Command::Write {
+                write,
+                is_last_try,
+                reply,
+            } => {
+                if is_last_try {
+                    self.engine.stop_waiting();
+                }
                 let now = SystemTime::now().duration_since(UNIX_EPOCH);
                 let now = now.map_or(0, |now| now.as_millis() as i64);
                 let result = match self.engine.write(now, *write) {
@@ -400,7 +445,7 @@ impl Driver {
         if let Event::Down(link) = event {
             self.links.remove(&link);
         }
-        let effects = self.engine.step(self.now(), event)?;
+        let effects = self.step_engine(event)?;
         if has_members {
             let members = self.engine.state().members().clone();
             self.folder.0.members.send_replace(members);
@@ -411,6 +456,17 @@ impl Driver {
             self.folder.0.changes.send_modify(|n| *n += 1);
         }
         Ok(())
+    }
+
+    fn step_engine(&mut self, event: Event) -> Result<Vec<Effect>, IndexError> {
+        let effects = self.engine.step(self.now(), event)?;
+        let ready = self.engine.ready();
+        self.folder.0.ready.send_if_modified(|before| {
+            let has_changed = *before != ready;
+            *before = ready;
+            has_changed
+        });
+        Ok(effects)
     }
 
     fn now(&self) -> u64 {
@@ -426,45 +482,38 @@ impl Driver {
                     if outbox.is_some_and(|outbox| outbox.try_send(msg).is_err()) {
                         debug!(?link, "a peer does not read what we send");
                         self.links.remove(&link);
-                        effects.extend(self.engine.step(self.now(), Event::Down(link))?);
+                        effects.extend(self.step_engine(Event::Down(link))?);
                     }
                 }
                 // Without its sender, the session ends.
                 Effect::Close(link) => drop(self.links.remove(&link)),
                 Effect::Fetch {
                     content,
-                    by,
-                    is_old,
-                    from,
-                } => {
-                    let priority = match is_old {
-                        true => Priority::Old,
-                        false if content.size <= SMALL => Priority::Urgent,
-                        false => Priority::Large,
-                    };
-                    self.fetch(content, by, priority, from);
-                }
+                    priority,
+                    writers,
+                } => self.fetch(content, priority, writers),
             }
         }
         Ok(())
     }
 
-    fn fetch(&mut self, content: Content, by: DeviceId, priority: Priority, from: Vec<DeviceId>) {
-        let turns = self.turns.entry((by, priority));
-        let turns = turns.or_insert_with(|| Arc::new(Semaphore::new(at_a_time(priority))));
-        let (turns, folder) = (turns.clone(), self.folder.clone());
+    fn fetch(&mut self, content: Content, priority: Priority, writers: BTreeSet<DeviceId>) {
+        let (folder, number) = (self.folder.clone(), self.next_fetch);
         let fetch = async move {
-            let _turn = turns.acquire().await;
-            let fetched = folder.fetch(&content, false, priority, &from).await;
+            let fetched = folder.fetch(&content, false, priority, &writers).await;
             let fetched = fetched.unwrap_or_else(|error| {
                 warn!(folder = %folder.id(), %error, "cannot fetch a file");
                 Fetched::Nothing
             });
-            let event = Event::Fetched(content, fetched);
-            let _ = folder.send(Command::Event(event)).await;
+            let _ = folder
+                .send(Command::Fetched(number, content, fetched))
+                .await;
         };
-        let cancel = self.context.cancel.clone();
-        let fetch = cancel.run_until_cancelled_owned(fetch);
+        let cancel = self.context.cancel.child_token();
+        let fetch = cancel.clone().run_until_cancelled_owned(fetch);
         self.context.tasks.spawn_on(fetch, &self.handle);
+        // This ends the last try, if there is one.
+        self.fetches.insert(content, (number, cancel.drop_guard()));
+        self.next_fetch += 1;
     }
 }

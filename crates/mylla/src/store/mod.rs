@@ -25,7 +25,7 @@ use tokio::{
     task::spawn_blocking,
 };
 
-pub(crate) use self::transfer::ANSWER;
+pub(crate) use self::transfer::request_and_listen;
 pub use self::{iroh::IrohStore, mem::MemStore, transfer::request};
 
 /// What to import: an open file or bytes from the API.
