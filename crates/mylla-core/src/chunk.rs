@@ -43,8 +43,10 @@ pub struct ChunkList(Vec<Hash>);
 pub enum ContentError {
     #[error("the file is larger than {MAX_FILE} bytes")]
     FileTooLarge,
-    #[error("the chunk list does not belong to this content")]
+    /// The record itself is wrong, so fetching the list again does not help.
+    #[error("the chunk list cannot belong to this content")]
     BadChunkList,
+    /// This copy is damaged. Another may be fine.
     #[error("blob {0} does not match its hash")]
     BadBlob(Hash),
     #[error("the chunks do not add up to the file")]
@@ -52,7 +54,22 @@ pub enum ContentError {
 }
 
 /// Reads `source` to its end and hands every chunk to `sink`, in order.
+///
+/// A file over [`MAX_FILE`] is refused only when the limit is reached. If its size is known, check
+/// that first.
 pub fn split<E>(
+    source: impl Read,
+    exec: bool,
+    sink: impl FnMut(Bytes) -> Result<(), E>,
+) -> Result<(Content, ChunkList), E>
+where
+    E: From<io::Error> + From<ContentError>,
+{
+    split_up_to(MAX_FILE, source, exec, sink)
+}
+
+fn split_up_to<E>(
+    limit: u64,
     source: impl Read,
     exec: bool,
     mut sink: impl FnMut(Bytes) -> Result<(), E>,
@@ -61,10 +78,10 @@ where
     E: From<io::Error> + From<ContentError>,
 {
     let (mut size, mut root, mut ids) = (0, blake3::Hasher::new(), Vec::new());
-    for chunk in StreamCDC::new(source, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
+    for chunk in StreamCDC::new(Retry(source), MIN_CHUNK, AVG_CHUNK, MAX_CHUNK) {
         let data = chunk.map_err(io::Error::from)?.data;
         size += data.len() as u64;
-        if size > MAX_FILE {
+        if size > limit {
             return Err(ContentError::FileTooLarge.into());
         }
         root.update(&data);
@@ -84,11 +101,29 @@ where
     ))
 }
 
+/// Tries again when a signal interrupts a read, which `StreamCDC` does not do.
+struct Retry<R>(R);
+
+impl<R: Read> Read for Retry<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => return result,
+            }
+        }
+    }
+}
+
 impl ChunkList {
-    /// The longest encoded list that a file of this size can have. Ask before fetching one.
+    /// The longest encoded list that a file of this size can have. Ask before fetching one, since
+    /// this also refuses records that no list can satisfy.
     pub fn max_len(content: &Content) -> Result<usize, ContentError> {
         if content.size > MAX_FILE {
             return Err(ContentError::FileTooLarge);
+        }
+        if content.size == 0 && content.chunks != Hash::of(b"") {
+            return Err(ContentError::BadChunkList);
         }
         Ok(content.size.div_ceil(MIN_CHUNK as u64) as usize * 32)
     }
@@ -100,8 +135,11 @@ impl ChunkList {
     /// Reads the list that `content` names.
     pub fn decode(content: &Content, bytes: &[u8]) -> Result<Self, ContentError> {
         let max = Self::max_len(content)?;
+        if Hash::of(bytes) != content.chunks {
+            return Err(ContentError::BadBlob(content.chunks));
+        }
         let (ids, rest) = bytes.as_chunks::<32>();
-        if bytes.len() > max || !rest.is_empty() || Hash::of(bytes) != content.chunks {
+        if bytes.len() > max || !rest.is_empty() {
             return Err(ContentError::BadChunkList);
         }
         Ok(Self(ids.iter().copied().map(Hash).collect()))
@@ -297,6 +335,23 @@ mod tests {
         assert_eq!(cut(Trickle(source())).0, cut(source()).0);
     }
 
+    /// A signal may interrupt any read. The `Read` contract is to try again.
+    #[test]
+    fn interrupted_reads_are_retried() {
+        struct Interrupted<R>(R, bool);
+        impl<R: Read> Read for Interrupted<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                match self.1 {
+                    true => Err(io::ErrorKind::Interrupted.into()),
+                    false => self.0.read(buf),
+                }
+            }
+        }
+        let source = || noise("signal").take(1_000_000);
+        assert_eq!(cut(Interrupted(source(), false)).0, cut(source()).0);
+    }
+
     #[test]
     fn a_read_error_or_a_full_sink_gives_no_content() {
         struct Broken;
@@ -327,21 +382,21 @@ mod tests {
     fn refuses_a_chunk_list_for_something_else() {
         let (content, list, _) = cut(noise("list").take(1_000_000));
         let list = list.encode();
-        let refused = Err(ContentError::BadChunkList);
 
-        assert_eq!(ChunkList::decode(&content, &list[32..]), refused);
-        // The hash is right, but the length can never be.
-        for (size, bytes) in [
-            (1_000_000, &list[1..]),
-            (1, &list[..]),
-            (u64::MAX / 2, &list[..]),
-        ] {
+        // Damaged, or a mistake by whoever sent it. Another copy may be fine.
+        assert_eq!(
+            ChunkList::decode(&content, &list[32..]),
+            Err(ContentError::BadBlob(content.chunks))
+        );
+        // The hash is right, but the length can never be. No other copy will help.
+        for (size, bytes) in [(1_000_000, &list[1..]), (1, &list[..]), (0, &list[..])] {
             let content = Content {
                 size,
                 chunks: Hash::of(bytes),
                 ..content
             };
-            assert!(ChunkList::decode(&content, bytes).is_err(), "size {size}");
+            let refused = ChunkList::decode(&content, bytes);
+            assert_eq!(refused, Err(ContentError::BadChunkList), "size {size}");
         }
     }
 
@@ -371,6 +426,23 @@ mod tests {
             ..swapped
         };
         assert_eq!(join(&longer, &list, &chunks), refused);
+    }
+
+    #[test]
+    fn refuses_files_over_the_limit() {
+        const LIMIT: u64 = 1_000_000;
+        let cut = |len| {
+            let mut stored = 0;
+            let cut = split_up_to(LIMIT, noise("limit").take(len), false, |chunk| {
+                stored += chunk.len() as u64;
+                Ok::<_, Error>(())
+            });
+            assert!(stored <= LIMIT, "{stored} bytes stored");
+            cut.map(|(content, _)| content.size)
+        };
+        assert_eq!(cut(LIMIT).unwrap(), LIMIT);
+        let error = cut(LIMIT + 1).unwrap_err();
+        assert_eq!(error.to_string(), ContentError::FileTooLarge.to_string());
     }
 
     #[test]

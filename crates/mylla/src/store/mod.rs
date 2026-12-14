@@ -47,12 +47,14 @@ pub enum StoreError {
 /// A backend stores blobs. Chunking and checking are the same for all of them.
 #[async_trait]
 pub trait ContentStore: Send + Sync + 'static {
-    /// Stores a blob and returns its id. A blob that is already there is not stored again.
+    /// Stores a blob and returns its id. A blob that is already there is not stored again, unless
+    /// it is damaged.
     async fn put(&self, blob: Bytes) -> Result<Hash>;
 
     /// Returns a blob, or `None` if any of it is missing. Refuses one longer than `max`.
     async fn get(&self, id: Hash, max: u64) -> Result<Option<Bytes>>;
 
+    /// Whether all of a blob is there. Does not notice damage, which only [`get`](Self::get) does.
     async fn has(&self, id: Hash) -> Result<bool>;
 
     /// Returns when every blob stored so far survives a crash of this process.
@@ -63,6 +65,9 @@ pub trait ContentStore: Send + Sync + 'static {
 
     /// Reads `source` to its end and stores it. The result survives a crash of this process, so an
     /// op may refer to it.
+    ///
+    /// What was stored before an error stays in the store. Check the size of a file against
+    /// [`MAX_FILE`](mylla_core::chunk::MAX_FILE) before importing it.
     async fn import(&self, source: Source, exec: bool) -> Result<Content> {
         let (tx, mut chunks) = mpsc::channel(4);
         let splitter = spawn_blocking(move || {
@@ -81,11 +86,17 @@ pub trait ContentStore: Send + Sync + 'static {
         Ok(content)
     }
 
-    /// The blobs to fetch before `content` can be read. While the chunk list is missing, that is
-    /// the only one we know of.
+    /// The blobs to fetch before `content` can be read. While the chunk list is missing or damaged,
+    /// that is the only one we know of.
+    ///
+    /// A chunk that was damaged on disk is not among them, since finding it means reading the whole
+    /// file. Reading fails with [`ContentError::BadBlob`], which names it. Then fetch that chunk
+    /// and [`put`](Self::put) it, which repairs it.
     async fn missing(&self, content: &Content) -> Result<Vec<Hash>> {
         let list = match chunk_list(self, content).await {
-            Err(StoreError::Missing(id)) => return Ok(vec![id]),
+            Err(StoreError::Missing(id) | StoreError::Content(ContentError::BadBlob(id))) => {
+                return Ok(vec![id]);
+            }
             list => list?,
         };
         let (mut seen, mut missing) = (BTreeSet::new(), Vec::new());

@@ -1785,6 +1785,7 @@ dependencies = [
  "bytes",
  "iroh-blobs",
  "mylla-core",
+ "redb",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
