@@ -11,14 +11,14 @@ Every phase follows these. Reviews check against the numbers.
 **Correctness**
 
 - **D1. State is a pure function of the ops.** One engine per folder, single-threaded, with no clock, network, disk or randomness of its own. It takes events and returns effects. The daemon and the simulation run the same engine. *(Dropbox)*
-- **D2. A write's parent is what the writer saw, never just "the latest".** For a file save, that is the version Mylla last put on disk. For the agent API, it is the version that session last read. If something newer arrived in between, the write becomes a concurrent version and is merged.
+- **D2. A write's parent is what the writer saw, never just "the latest".** For a file save, that is the version Mylla last put on disk, or all of them if the file shows several with the same content. For the agent API, it is the version that session last read. If something newer arrived in between, the write becomes a concurrent version and is merged.
 - **D3. Swap, then look.** Remote content goes to a temp file, is synced, and is atomically *swapped* with the target. We then check the file that came out. If it is not the version we expected, someone saved in that instant, and it becomes a new local version before it is removed.
 - **D4. Conflict copies are shown, not created.** When a path has several heads, every peer computes the same winner and the same `name.conflict-<agent>-<ts>.ext` files from state. They are not new files in the log, so they cannot spread or multiply. Saving a conflict copy extends that version. Deleting it settles the conflict. *(Syncthing)*
 - **D5. No wall clock in any decision.** An op's `lamport` is one more than the highest `lamport` of the ops it builds on (the one before it in the log, its parents, the one it restores). Every peer checks it, so nobody can win by setting a huge number. Time is for display only. *(Syncthing)*
 - **D6. Merging is part of the protocol.** Line-based three-way merge, inputs in a fixed order, no time limits. When both sides only *insert* at the same place in a note-like file, both insertions are kept, ordered by (lamport, writer). A change in merge output needs a new protocol version.
 - **D7. A move is one op.** Never a delete and an add that can be separated. On disk, the new file appears before the old one goes. *(Dropbox)*
 - **D8. Durable before sent, and a restored backup is a normal event.** An op is on disk before any peer sees it. Peers compare log tips by hash, not only by number. A device whose log was rolled back first fetches its own ops from peers. If a log has really forked, both branches are kept and the device gets a new key. *(Syncthing index ID)*
-- **D9. Nothing in the log expires.** Deletes are remembered forever, so a device that was away for two years cannot bring files back. Revoking a device names its last accepted op, so all peers agree on what counts. *(Syncthing)*
+- **D9. Nothing in the log expires.** Deletes are remembered forever, so a device that was away for two years cannot bring files back. Revoking a device, or making it read-only, names its last accepted op, so all peers agree on what counts. *(Syncthing)*
 
 **Content and safety**
 
@@ -68,11 +68,12 @@ Edition 2024, `rust-version = "1.91"` (required by iroh).
 | iroh-blobs | 0.105.0 | content store and transfer | only inside `store`; default features off, `fs-store` on |
 | iroh-mdns-address-lookup | 0.6.1 | LAN discovery, LAN pairing | |
 | blake3 | 1.8.9 | hashes, key derivation | |
+| caseless | 0.2.2 | names that are one file on a Mac | Unicode 16; the table is part of the protocol, since the one in `std` changes with the compiler |
 | fastcdc | 5.0.0 | chunking, `v2020` | sizes must be even in 5.x |
 | ed25519-dalek | 3.0.0 | op signatures | `verify_strict`; same version as iroh |
 | postcard | 1.2.0 | canonical encoding | |
 | similar | 3.3.0 | diff, blame, three-way merge | replaces a separate diff3 crate; never set a deadline |
-| unicode-normalization | 0.1.26 | NFC paths | |
+| unicode-normalization | 0.1.26 | NFC paths, letter case | its tables are part of the protocol |
 | notify | 9.0.0 | file watching | |
 | ignore | 0.4.35 | `.myllaignore` | |
 | rustix | 1.1.6 | atomic swap, no-follow opens | |
@@ -154,8 +155,9 @@ pub struct Hash(pub [u8; 32]);       // BLAKE3, with a separate context per use
 pub struct DeviceId(pub [u8; 32]);   // Ed25519 public key, equals the iroh EndpointId
 pub struct FolderId(pub Hash);       // hash of Genesis
 pub struct OpId(pub Hash);           // hash of the signed body
-pub struct VersionId(pub Hash);      // hash of (path, content or "deleted", sorted parents)
+pub struct VersionId(pub Hash);      // hash of (path, content or "deleted", sorted parents, op unless it is a merge)
 
+/// `check` before use: the version must be 1, and the name must be safe as a directory name.
 pub struct Genesis { v: u8, owner: DeviceId, name: String, nonce: [u8; 16] }
 
 /// "a/b.md". NFC, at most 1024 bytes, parts at most 255 bytes. No empty, "." or ".." part,
@@ -187,15 +189,18 @@ pub enum OpKind {
     Delete  { path: RelPath },
     Move    { from: RelPath, to: RelPath, content: Content },
     Restore { path: RelPath, of: OpId, content: Content },
+    Merge   { path: RelPath, content: Content },      // by a program, of 2 or more versions
 }
 pub struct SignedOp { pub body: Bytes, pub sig: [u8; 64] }   // body kept byte for byte, at most 8 KiB
 ~~~
 
-Why `VersionId` leaves out the writer: two peers that compute the same merge, or import the same file, get the *same* version. There is no second head to resolve. Both ops stay in the log, so both authors are visible.
+**Every write is a version of its own**, also if another device writes the same at the same time. If the two were one version, then whoever replaced or deleted one of them would do the same to the other one without having seen it, and a write would be lost without a trace. So the id of a version has the op in it.
 
-The same rule has a consequence. The same content on the same parents is an *old* version if it has been replaced or deleted since. So a write after a deletion must name the deletion as its base, also when the writer sees no file at all.
+**A merge is the exception.** Two peers that compute the same merge get the *same* version, so there is no second head to resolve. Both ops stay in the log. Nobody wrote anything in a merge, so nothing is lost when someone builds on one of the two. This is why `Merge` is a kind of op. A person or an agent that settles a conflict makes a `Put`, and a peer refuses a `Merge` of fewer than two versions.
 
-Why `parents` and `of` are ops: when two ops made the same version, they have different lamport times. If an op only named the version, its own lamport time could not be checked: a peer that knows one of the two ops would refuse what a peer that knows the other accepts. The state finds the versions behind the ops, and `VersionId` is still built from versions.
+Two devices that import the same file make two versions with the same content. They are shown as one file. But if one of them has been changed before the devices meet, the old content becomes a conflict copy, because nobody can tell it from a write that someone meant. **For Files:** a device that joins with files already in its folder gets the ops first. A file whose content is in that path's history is then taken for that version, and not for a new write.
+
+Why `parents` and `of` are ops: when two ops are the same merge, they have different lamport times. If an op only named the version, its own lamport time could not be checked: a peer that knows one of the two ops would refuse what a peer that knows the other accepts. The state finds the versions behind the ops, and `VersionId` is still built from versions.
 
 The signature covers the op's id, which is a hash of the whole body. Postcard also reads longer forms of a number and ignores bytes after the end, so a body is refused unless encoding it again gives the same bytes.
 
@@ -209,7 +214,7 @@ Not synced in v0: symlinks, sockets, devices, empty directories, modification ti
 pub enum Admit {
     Applied(Changes),
     Duplicate,
-    Held(HeldReason),       // NotAWriter(device) | Missing(op)
+    Held(HeldReason),       // Unbound(device) | Missing(op)
     Dropped(DropReason),    // QueueFull | Newer(format): send it again later
     Invalid(OpError),
 }
@@ -226,29 +231,30 @@ pub struct LocalWrite {
 
 impl FolderState {
     pub fn new(genesis: Genesis) -> Self;
-    pub fn set_members(&mut self, members: MemberSet) -> Changes;
+    pub fn add_members(&mut self, members: MemberSet) -> Changes;       // a union, never a replacement
     pub fn admit(&mut self, op: SignedOp) -> Admit;
     pub fn draft(&self, writer: DeviceId, wall_ms: i64, write: LocalWrite) -> Result<Op, DraftError>;
     pub fn heads(&self, path: &RelPath) -> Vec<&Version>;               // winner first
     pub fn merge_base(&self, a: &VersionId, b: &VersionId) -> Option<VersionId>;
     pub fn frontier(&self) -> BTreeMap<DeviceId, Vec<Tip>>;             // tips per writer
-    pub fn tree(&self) -> BTreeMap<RelPath, VersionId>;                 // what belongs on disk
+    pub fn tree(&self) -> BTreeMap<RelPath, Vec<VersionId>>;            // what belongs on disk
     pub fn history(&self, path: &RelPath) -> Vec<LogEntry>;             // latest first, through moves
     pub fn digest(&self) -> Hash;                                       // equal state, equal digest
 }
 ~~~
 
 - **Applying one op can apply others** that were waiting for it. `Changes::ops` has them all. Store them in that order, then pass on *all* of them, not only the one that came in. The simulation showed why: after a restored backup, the only copy of an op can be in another device's queue.
-- **The queue** holds at most 4,096 ops, in memory. If a peer sends ops in the order of its own store, and we know their writers, nothing has to wait.
-- **`draft` refuses to fork the log** (D8). `Behind` means that later ops of this device are waiting here, so its log is longer than it knows: fetch the rest from peers first. `Forked` means that it is too late, and the device needs a new key. `draft` cannot know about ops that no peer has sent yet, so the engine has to hear from a peer before the first write after a restored backup.
+- **The queue** holds at most 4,096 ops, in memory. At most half of them are by devices that are not bound, since anyone can make keys. If a peer sends ops in the order of its own store, and we know their writers, nothing has to wait. Core does not know which peer sent an op, so Sync has to limit how much each peer can put in the queue.
+- **`draft` refuses to fork the log** (D8). `Behind` means that later ops of this device are waiting here or were dropped, so its log is longer than what it has: fetch the rest from peers first. `Forked` means that it is too late, and the device needs a new key. `draft` cannot know about ops that no peer has sent yet, so the engine has to hear from a peer before the first write after a restored backup.
 - **Winner:** highest lamport, then highest writer key, then highest version id.
 - **Conflict name:** agent and `wall_ms` (UTC) from the losing op. In the agent's name, everything but ASCII letters and digits becomes `-`. If the name is taken, the first 4 hex digits of the version id are added. A long name is cut, and if there is no room in the directory at all, the copy goes in the one above it.
-- **Equal content is shown once.** If the loser has the same content as the winner, there is no copy.
+- **Equal content is shown once.** Heads of a path with the same content are one file, and `tree` gives all of their versions for it, highest first. A save or a deletion of that file has *all* of them as its base. If one is left out, its content comes back as a conflict copy. Such heads need no merge: the next write settles them.
 - **A file with the name of a directory** (`plan` and `plan/a.md`): the directory stays, and the file is shown as a conflict copy until the directory is gone.
-- **Same name in another letter case** (`Notes.md`, `notes.md`): both cannot exist on a Mac. Every peer, also on Linux, shows the winner at its name and the other as a conflict copy, so all peers have the same tree. The index keeps the real on-disk spelling, so NFD names from a Mac work.
-- **Settling a conflict:** a write whose parents include all heads. `mylla resolve <path> --keep <version>` does it directly.
-- **Revoked writers:** versions after the cut-off are kept but not shown, unless a version from a current member builds on them. Otherwise, one late revocation could block an honest writer's log. `history` marks them with `counts: false`. If the log has forked, only the branch with the last accepted op counts.
-- **Who wrote it:** the person and agent in an op are what the writer's device claims. `history` compares them with the device's binding and says `verified`. A mismatch is not refused, since the set of members can still grow (D14).
+- **Same name in another letter case** (`Notes.md`, `notes.md`): both cannot exist on a Mac. Names are compared by Unicode's canonical caseless matching, with fixed tables. Every peer, also on Linux, shows the winner at its name and the other as a conflict copy, so all peers have the same tree. The index keeps the real on-disk spelling, so NFD names from a Mac work.
+- **Settling a conflict:** a write whose base has all heads. `mylla resolve <path> --keep <version>` does it directly. One op names at most 16, and `draft` says `TooManyVersions` if there are more. Then write the same thing in steps: the first op names 16 heads, and each one after it names the version before it and up to 15 more.
+- **Writing after a deletion:** the base is the deletion, also when the writer sees no file at all. Otherwise the deletion stays a head. If it has the higher lamport time, the new file shows up under the name of a conflict copy.
+- **Revoked writers and readers:** ops after the cut-off are kept but not shown, unless a version from a writer builds on them. Otherwise, one late revocation could block an honest writer's log. `history` marks them with `counts: false`. If the log has forked, only the branch with the last accepted op counts.
+- **Who wrote it:** the person and agent in an op are what the writer's device claims. `history` compares them with the device's binding and says `verified`. Nothing is verified while the binding has no names, as for the owner at first. A mismatch is not refused, since the set of members can still grow (D14).
 - **Cost:** `tree` goes through all paths, since a file can take the name of another path's conflict copy. Measured once: 87 ms for 10,000 files in a debug build. Call it once per batch of ops.
 
 ### 5.3 Engine
@@ -276,7 +282,8 @@ pub enum Effect {
     Notify(Notice),                          // for watch, summaries, status
     WakeAt(i64),
 }
-/// In `op.rs`. Synchronous on purpose. `append` returns only when the ops are durable (D8).
+/// In `op.rs`. Synchronous on purpose. `append` adds all ops or none, and returns only when they are
+/// durable (D8).
 pub trait OpStore {
     type Error;
     fn append(&mut self, ops: &[SignedOp]) -> Result<(), Self::Error>;
@@ -287,9 +294,11 @@ pub trait OpStore {
 
 A version is shown on disk only when all its content has arrived. Until then the old version stays, and `status` says "waiting for content".
 
+**If `append` fails**, the state has ops that the store has not, and would take them for duplicates when they come again. Throw the state away and `load` it from the store. `append` also refuses an op if one that it builds on is not stored, so a caller that gets this wrong cannot damage the index.
+
 `range` never splits ops with the same number over two calls, so paging through a forked log misses none.
 
-**The index** (`mylla::index::Index`) is the `OpStore` of the daemon: one SQLite database per folder, with the genesis, the members, the ops and the disk table. Only one process can have it open, since two would both continue the same log. `load` gives the state back, or an error if a single op does not fit. Going on without an op could fork the log. For the same reason, store new members with `set_members` *before* the ops that were accepted because of them.
+**The index** (`mylla::index::Index`) is the `OpStore` of the daemon: one SQLite database per folder, with the genesis, the members, the ops and the disk table. Only one process can have it open, since two would both continue the same log. `load` gives the state back, or an error if a single op does not fit. Going on without an op could fork the log. For the same reason, store new members with `add_members` *before* the ops that were accepted because of them. Like the one of the state, it adds and never replaces.
 
 ### 5.4 Merge
 
@@ -304,7 +313,7 @@ pub fn merge3(path: &RelPath, base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeO
 - A file whose last line has no newline gives a non-empty base range and stays a conflict. Cover it with a test. Handling it better is optional.
 - No common ancestor, or its content is already removed by retention: conflict.
 - The peer that first sees the fork merges after a random wait of 0 to 500 ms. If two do it anyway, they produce the same `VersionId`. Readers never merge.
-- A merge op has its daemon's agent as author and `why: "merge"`. `blame` looks through it to the original writers.
+- The result is a `Merge` op, with the daemon's agent as author. `blame` looks through it to the original writers. Only what `merge3` returns may go in one, unchanged (5.1).
 
 ### 5.5 Content store (`mylla::store`)
 
@@ -369,7 +378,7 @@ pub type Frontier = BTreeMap<DeviceId, Vec<Tip>>;   // one tip, unless a log has
 
 ~~~rust
 pub enum MemberRecord {
-    Bind      { folder, device, agent, person, role, proof: Proof },
+    Bind      { folder, device, agent, person, role, proof: Proof },   // role: Writer | Reader(last)
     Unbind    { folder, device, last: Option<Tip> },     // last accepted op (D9)
     PersonKey { folder, person, credential: PublicCredential, rp_id, origins },
 }
@@ -381,15 +390,19 @@ pub enum Proof {
 pub trait MemberSource { fn records(&self) -> BoxStream<'static, SignedRecord>; }
 ~~~
 
-Core has the result of these records, without the proofs: `MemberSet`, with `bind(device, Member { role, person, agent })` and `remove(device, last)`. Whoever calls them has checked that the record is allowed.
+Core has the result of these records, without the proofs: `MemberSet`, with `bind(device, Member { role, person, agent })`, `remove(device, last)` and `merge(other)`. Whoever calls them has checked that the record is allowed.
 
-The owner in `Genesis` is the root. The records are a set that only grows, so the result does not depend on order, and an `Unbind` always wins over a `Bind` for the same device. A returning device gets a new key. The Sync phase uses a static source. Surface adds the channel, and Passkeys adds invitations and certificates.
+**Readers.** A device may have several bindings: its own, and one by the owner with `role=reader` (spec §4.6). `Reader` wins in any order. `Reader(last)` names the last op that still counts from when the device was a writer, as a removal does. `Reader(None)` is for a device that never wrote: for any other one, it hides all that the device ever wrote. So when the owner makes a reader of a writer, Surface has to put the last op that the owner knows in the binding (`role=reader last=<seq>:<op>`). The owner itself is always a writer.
+
+Every peer stores and passes on a reader's ops, but they do not count. Refusing them would make the result depend on what came first, the binding or the op, and would block the log of a writer who had built on one. **For Sync:** take no new ops of a reader or a removed device from that device itself, only from others. That keeps it from filling our disk.
+
+The owner in `Genesis` is the root. The records are a set that only grows, so the result does not depend on order, and an `Unbind` always wins over a `Bind` for the same device. A device that returns, or may write again, gets a new key. The Sync phase uses a static source. Surface adds the channel, and Passkeys adds invitations and certificates.
 
 ### 5.8 Files (`mylla::fs`)
 
 - **Size first:** check a file's size against `MAX_FILE` before `import`, and skip it with a reason in `status`. `import` itself stops only at the limit, and the 64 GiB it has stored by then stay, since nothing is deleted yet. The same goes for `write` in the agent API.
 - **Watcher:** a burst of events settles for 100 ms, with a cap of 400 ms so that T1 holds. A cheap rescan (size, mtime, inode) runs at start, when the watcher reports overflow, and every 10 minutes.
-- **No echo:** the disk table records which version each file holds. A change counts only if size, mtime, inode or the executable bit differ *and* the hash differs.
+- **No echo:** the disk table records which versions each file shows, as `tree` gave them. Together they are the base of the next write (D2). When a new version has the same content as the file, only the table changes. Size, mtime, inode and the executable bit only tell that a file has to be looked at. It has changed if its hash *or* its executable bit differs from the recorded versions.
 - **Warm start:** `Index::may_have_changed` gives the known files that have to be read again. That includes files that were read within one step of the file system's clock after they were written (50 ms, or 2 s if it keeps whole seconds), since a second write in that step leaves the same mtime. So record the time *before* reading a file, and record it again after a check that found no change.
 - **Write:** temp file `.mylla~<random>` in the target's own directory, `fsync`, swap with `RENAME_EXCHANGE` (Linux) or `RENAME_SWAP` (macOS), `fsync` the directory, inspect what came out (D3). If the file system cannot swap, check and then rename, and say so in `status`.
 - **No escape:** open each directory part relative to the previous one without following symlinks.
@@ -460,21 +473,21 @@ Implementations: `mem` (tests), `lan` (mDNS from a throwaway endpoint, so the de
 After healing, each run checks:
 
 1. Same `digest` and same files on every peer.
-2. No lost write: every version that was ever accepted is at its path, in a conflict copy, or an ancestor of a head, and its content can be read.
+2. No lost write: every op that counts is shown, at its path or in a conflict copy, unless an op whose writer had seen it replaced it. Its content can be read. This is checked per op, from the `parents` in the ops: a check of versions cannot see that two writes were taken for one.
 3. It settles within a fixed number of steps.
 4. No reader ever saw a partial file, or content that nobody wrote.
 5. The same seed gives the same trace hash when run twice.
 
 `MYLLA_SIM_SEED=<n> cargo test -p mylla-core --test sim` replays one run. `MYLLA_SIM_SEEDS=<n>` tries that many seeds. A failing seed is added to `seeds.txt` with its fix. The in-memory disk and the real one pass the same test suite, so that the mock stays honest.
 
-Built so far, in Core: ops and members only, without content, files or a protocol. Four devices write, lose and repeat messages, split up, restart, go back to a backup, are removed and get new keys. A test run tries 100 seeds. 3,000 seeds passed on 2026-12-14.
+Built so far, in Core: ops and members only, without content, files or a protocol. Four devices write, merge, lose and repeat messages, split up, restart, go back to a backup, are removed or made readers, and get new keys. A test run tries 100 seeds. 2,000 seeds passed on 2026-12-14.
 
 **Other layers**
 
 | Layer | Examples |
 |---|---|
 | Unit and property tests | Any op order gives the same digest. Any byte string is refused or parsed, never a panic. Path rules |
-| Golden files | Op encoding, `VersionId`, chunk borders, merge output. A change here is a protocol change |
+| Golden files | Op encoding, `VersionId`, chunk borders, Unicode tables, merge output. A change here is a protocol change |
 | Integration | Two or three daemons in one process on localhost, then as real processes |
 | Crash | `kill -9` in a loop during writes (T4) |
 | Passkeys and pairing | Software passkey; wrong origin, RP ID, challenge or user verification; wrong, reused and expired codes |
