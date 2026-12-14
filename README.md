@@ -27,7 +27,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-There is no `mylla` command yet. So far, there is chunking and the content store. See [docs/PLAN.md](docs/PLAN.md) for the phases.
+There is no `mylla` command yet. So far, there is chunking, the content store, the signed op log with its version history, and the index that brings a folder back after a restart. See [docs/PLAN.md](docs/PLAN.md) for the phases.
 
 ## License
 

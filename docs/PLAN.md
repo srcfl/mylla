@@ -14,7 +14,7 @@ Every phase follows these. Reviews check against the numbers.
 - **D2. A write's parent is what the writer saw, never just "the latest".** For a file save, that is the version Mylla last put on disk. For the agent API, it is the version that session last read. If something newer arrived in between, the write becomes a concurrent version and is merged.
 - **D3. Swap, then look.** Remote content goes to a temp file, is synced, and is atomically *swapped* with the target. We then check the file that came out. If it is not the version we expected, someone saved in that instant, and it becomes a new local version before it is removed.
 - **D4. Conflict copies are shown, not created.** When a path has several heads, every peer computes the same winner and the same `name.conflict-<agent>-<ts>.ext` files from state. They are not new files in the log, so they cannot spread or multiply. Saving a conflict copy extends that version. Deleting it settles the conflict. *(Syncthing)*
-- **D5. No wall clock in any decision.** `lamport = 1 + max(lamport of prev op, lamport of parents)`, and every peer checks it, so nobody can win by setting a huge number. Time is for display only. *(Syncthing)*
+- **D5. No wall clock in any decision.** An op's `lamport` is one more than the highest `lamport` of the ops it builds on (the one before it in the log, its parents, the one it restores). Every peer checks it, so nobody can win by setting a huge number. Time is for display only. *(Syncthing)*
 - **D6. Merging is part of the protocol.** Line-based three-way merge, inputs in a fixed order, no time limits. When both sides only *insert* at the same place in a note-like file, both insertions are kept, ordered by (lamport, writer). A change in merge output needs a new protocol version.
 - **D7. A move is one op.** Never a delete and an add that can be separated. On disk, the new file appears before the old one goes. *(Dropbox)*
 - **D8. Durable before sent, and a restored backup is a normal event.** An op is on disk before any peer sees it. Peers compare log tips by hash, not only by number. A device whose log was rolled back first fetches its own ops from peers. If a log has really forked, both branches are kept and the device gets a new key. *(Syncthing index ID)*
@@ -26,7 +26,7 @@ Every phase follows these. Reviews check against the numbers.
 - **D11. Verify everything, version everything.** Each chunk is checked against its hash, and the whole file against `file_root` before the swap. Every format has a version number. Chunk sizes are protocol constants, because peers that chunk differently share nothing. *(BitTorrent v2)*
 - **D12. A path from a peer is an attack until proven otherwise.** `RelPath` is the only path type, checked when an op arrives and again at the write, which never follows symlinks. `.git` is never synced in either direction, in any letter case, since a hook file from a peer would be code execution. *(croc)*
 - **D13. Bounded and escaped.** Every length, count and queue from a peer has a limit. File names, `why` texts and agent names are escaped before they reach a terminal or a channel post, including `@`, so a file name cannot ping people. *(croc, magic-wormhole)*
-- **D14. Hold, do not reject, what we cannot judge yet.** Ops from a writer whose binding has not arrived, with a missing parent, or of a newer kind, wait in a bounded queue. Only ops that can never be valid are refused.
+- **D14. Hold, do not reject, what we cannot judge yet.** Ops from a writer whose binding has not arrived, or with a missing parent, wait in a bounded queue. Ops in a newer format are not refused either, but they are not kept: only a newer program can read them, and it fetches them again. Only ops that can never be valid are refused.
 - **D15. Tell outsiders nothing about folders.** No DHT. Folder ids and names never appear in ALPN, DNS, mDNS or logs at relays. Relays see endpoint ids, IP addresses, timing and volume, and the docs say so. *(IPFS, Syncthing)*
 
 **Experience**
@@ -47,12 +47,14 @@ Targets, not measurements. Each has a test or a script, and results go in `docs/
 | T2 | A 1-byte insert in a 100 MB file sends at most 2 chunks (at most 512 KiB) plus the chunk list | Store test counts new chunks; sync test counts bytes |
 | T3 | Zero lost writes and full convergence in the simulation: 1,000 seeds in CI, 10,000 before the PR | `sim` test, section 7 |
 | T4 | Zero lost writes when a real daemon is killed with `kill -9` during writes, 50 rounds | Process test |
-| T5 | An op is under 1 KiB without `why` | Encoding test |
-| T6 | Restart with a warm index and 10,000 files: ready in under 5 s | Script |
+| T5 | An op is under 1 KiB without `why` | Encoding test: a move between two 100-byte names fits |
+| T6 | Restart with a warm index and 10,000 files: ready in under 5 s | `cargo test -p mylla --test index -- --ignored --nocapture` |
 | T7 | Idle daemon: under 50 MB RSS, about 0% CPU | Script |
 | T8 | Pairing on a LAN: two commands, done within 3 s of entering the code | Integration test, in-memory and LAN |
 
 We tried T2 in a scratch program on 100 MB of random data: 1,231 chunks, and each of 8 inserts changed exactly 1 chunk. The chunk list itself was 39 KB, which is more than the "under 2 KiB of metadata" in spec §7 (see deviations).
+
+T6, measured once for the index alone, in a debug build with optimized dependencies: 1.1 s to open the index, check the signatures of 10,000 ops, work out the state and look at 10,000 files. The scan for new files is not in that number.
 
 ## 3. Pinned versions
 
@@ -89,8 +91,9 @@ Edition 2024, `rust-version = "1.91"` (required by iroh).
 | tracing, tracing-subscriber | 0.1.44, 0.3.23 | logs | |
 | thiserror, anyhow | 2.0.21, 1.0.105 | errors in the library, errors in the binary | |
 | bytes, async-trait, data-encoding | 1.12.2, 0.1.92, 2.11.1 | | |
-| rand | 0.10.5 | keys, codes | |
-| *dev:* rand_chacha, proptest, tempfile | 0.10.0, 1.12.0, 3.27.0 | seeded simulation, property tests | |
+| rand | 0.10.5 | keys, codes; seeded simulation | feature `chacha` in tests |
+| tempfile | 3.27.0 | the key file, tests | |
+| *dev:* proptest | 1.12.0 | property tests | |
 | *dev:* redb | 4.6.0 | store tests edit the database of iroh-blobs to act out a power cut | the version that iroh-blobs uses |
 | *dev:* webauthn-authenticator-rs | 0.6.3 | software passkey in tests | feature `softpasskey` |
 
@@ -106,17 +109,18 @@ crates/mylla-core/         pure: no tokio, iroh, rusqlite, std::fs, std::net, cl
   src/id.rs                Hash, DeviceId, FolderId, OpId, VersionId
   src/path.rs              RelPath
   src/chunk.rs             FastCDC parameters, chunk list, Content
-  src/op.rs                Op, SignedOp, encoding, signing
-  src/member.rs            MemberRecord, MemberSet, roles, cut-offs
-  src/state.rs             oplog + version DAG: admit, heads, merge base, digest
+  src/op.rs                Op, SignedOp, encoding, signing, DeviceKey, Genesis, OpStore trait
+  src/member.rs            MemberSet, roles, cut-offs; later MemberRecord
+  src/state.rs             oplog + version DAG: admit, draft, heads, merge base, digest
   src/project.rs           heads -> files on disk, conflict names
   src/merge.rs             three-way merge, insert rule, blame, diff
   src/proto.rs             wire messages, limits
   src/engine.rs            Event -> Effect
+  tests/common/            devices, writes and contents for the tests
   tests/sim/               simulation: MemDisk, MemNet, checks, seeds
 crates/mylla/              library + the `mylla` binary
   src/store/               ContentStore trait; iroh.rs, mem.rs
-  src/index.rs             SQLite: op log, disk table, records
+  src/index.rs             SQLite: op log, members, disk table, warm start
   src/sync/                endpoint, ALPN handlers, peer sessions, fetch queue
   src/fs/                  watcher, scanner, ignore, atomic swap
   src/identity/            device key, presence, passkey relying party, certificates
@@ -168,11 +172,12 @@ pub struct Op {
     pub writer: DeviceId,
     pub seq: u64,                    // 1, 2, 3, ... without gaps
     pub prev: Option<OpId>,          // None only when seq is 1
+    // The five fields above start every version of the format.
     pub lamport: u64,                // D5
     pub wall_ms: i64,                // display only
     pub kind: OpKind,
-    pub parents: Vec<VersionId>,     // sorted, unique, at most 16
-    pub author: Author,              // person, agent, session, client
+    pub parents: Vec<OpId>,          // sorted, unique, at most 16
+    pub author: Author,              // person, agent, session, client; at most 128 bytes each
     pub precision: Precision,        // Exact | BestEffort
     pub why: Option<String>,         // at most 1 KiB
     pub reference: Option<String>,   // Myllra message or ask id, at most 256 bytes
@@ -181,40 +186,70 @@ pub enum OpKind {
     Put     { path: RelPath, content: Content },
     Delete  { path: RelPath },
     Move    { from: RelPath, to: RelPath, content: Content },
-    Restore { path: RelPath, of: VersionId, content: Content },
+    Restore { path: RelPath, of: OpId, content: Content },
 }
-pub struct SignedOp { pub body: Bytes, pub sig: [u8; 64] }   // body kept byte for byte
+pub struct SignedOp { pub body: Bytes, pub sig: [u8; 64] }   // body kept byte for byte, at most 8 KiB
 ~~~
 
 Why `VersionId` leaves out the writer: two peers that compute the same merge, or import the same file, get the *same* version. There is no second head to resolve. Both ops stay in the log, so both authors are visible.
 
-For a `Move`, `parents` may hold versions of both paths. The deleted version at `from` and the new version at `to` come from the same op. `log` and `blame` follow the link.
+The same rule has a consequence. The same content on the same parents is an *old* version if it has been replaced or deleted since. So a write after a deletion must name the deletion as its base, also when the writer sees no file at all.
+
+Why `parents` and `of` are ops: when two ops made the same version, they have different lamport times. If an op only named the version, its own lamport time could not be checked: a peer that knows one of the two ops would refuse what a peer that knows the other accepts. The state finds the versions behind the ops, and `VersionId` is still built from versions.
+
+The signature covers the op's id, which is a hash of the whole body. Postcard also reads longer forms of a number and ignores bytes after the end, so a body is refused unless encoding it again gives the same bytes.
+
+For a `Move`, `parents` may hold ops for both paths. The deleted version at `from` and the new version at `to` come from the same op. `log` and `blame` follow the link.
 
 Not synced in v0: symlinks, sockets, devices, empty directories, modification times, owners and permissions other than the executable bit. `status` lists skipped entries.
 
 ### 5.2 State
 
 ~~~rust
-pub enum Admit { Applied(Vec<RelPath>), Duplicate, Held(HeldReason), Invalid(InvalidReason) }
+pub enum Admit {
+    Applied(Changes),
+    Duplicate,
+    Held(HeldReason),       // NotAWriter(device) | Missing(op)
+    Dropped(DropReason),    // QueueFull | Newer(format): send it again later
+    Invalid(OpError),
+}
+pub struct Changes {
+    pub ops: Vec<SignedOp>,        // all that were applied, in the order to store them
+    pub paths: BTreeSet<RelPath>,
+}
+pub struct LocalWrite {
+    pub kind: OpKind,
+    pub base: Vec<VersionId>,      // what the writer saw (D2)
+    pub author: Author, pub precision: Precision,
+    pub why: Option<String>, pub reference: Option<String>,
+}
 
 impl FolderState {
     pub fn new(genesis: Genesis) -> Self;
-    pub fn set_members(&mut self, members: MemberSet) -> Vec<RelPath>;  // paths that changed
+    pub fn set_members(&mut self, members: MemberSet) -> Changes;
     pub fn admit(&mut self, op: SignedOp) -> Admit;
+    pub fn draft(&self, writer: DeviceId, wall_ms: i64, write: LocalWrite) -> Result<Op, DraftError>;
     pub fn heads(&self, path: &RelPath) -> Vec<&Version>;               // winner first
-    pub fn merge_base(&self, a: VersionId, b: VersionId) -> Option<VersionId>;
-    pub fn frontier(&self) -> Frontier;                                 // tips per writer
-    pub fn project(&self, path: &RelPath) -> Vec<(RelPath, VersionId)>; // what belongs on disk
-    pub fn history(&self, path: &RelPath) -> Vec<LogEntry>;
+    pub fn merge_base(&self, a: &VersionId, b: &VersionId) -> Option<VersionId>;
+    pub fn frontier(&self) -> BTreeMap<DeviceId, Vec<Tip>>;             // tips per writer
+    pub fn tree(&self) -> BTreeMap<RelPath, VersionId>;                 // what belongs on disk
+    pub fn history(&self, path: &RelPath) -> Vec<LogEntry>;             // latest first, through moves
     pub fn digest(&self) -> Hash;                                       // equal state, equal digest
 }
 ~~~
 
+- **Applying one op can apply others** that were waiting for it. `Changes::ops` has them all. Store them in that order, then pass on *all* of them, not only the one that came in. The simulation showed why: after a restored backup, the only copy of an op can be in another device's queue.
+- **The queue** holds at most 4,096 ops, in memory. If a peer sends ops in the order of its own store, and we know their writers, nothing has to wait.
+- **`draft` refuses to fork the log** (D8). `Behind` means that later ops of this device are waiting here, so its log is longer than it knows: fetch the rest from peers first. `Forked` means that it is too late, and the device needs a new key. `draft` cannot know about ops that no peer has sent yet, so the engine has to hear from a peer before the first write after a restored backup.
 - **Winner:** highest lamport, then highest writer key, then highest version id.
-- **Conflict name:** agent and `wall_ms` from the losing op. If two names collide, the first 4 hex digits of the version id are added.
+- **Conflict name:** agent and `wall_ms` (UTC) from the losing op. In the agent's name, everything but ASCII letters and digits becomes `-`. If the name is taken, the first 4 hex digits of the version id are added. A long name is cut, and if there is no room in the directory at all, the copy goes in the one above it.
+- **Equal content is shown once.** If the loser has the same content as the winner, there is no copy.
+- **A file with the name of a directory** (`plan` and `plan/a.md`): the directory stays, and the file is shown as a conflict copy until the directory is gone.
 - **Same name in another letter case** (`Notes.md`, `notes.md`): both cannot exist on a Mac. Every peer, also on Linux, shows the winner at its name and the other as a conflict copy, so all peers have the same tree. The index keeps the real on-disk spelling, so NFD names from a Mac work.
 - **Settling a conflict:** a write whose parents include all heads. `mylla resolve <path> --keep <version>` does it directly.
-- **Revoked writers:** versions after the cut-off are kept but not shown, unless a version from a current member builds on them. Otherwise, one late revocation could block an honest writer's log.
+- **Revoked writers:** versions after the cut-off are kept but not shown, unless a version from a current member builds on them. Otherwise, one late revocation could block an honest writer's log. `history` marks them with `counts: false`. If the log has forked, only the branch with the last accepted op counts.
+- **Who wrote it:** the person and agent in an op are what the writer's device claims. `history` compares them with the device's binding and says `verified`. A mismatch is not refused, since the set of members can still grow (D14).
+- **Cost:** `tree` goes through all paths, since a file can take the name of another path's conflict copy. Measured once: 87 ms for 10,000 files in a debug build. Call it once per batch of ops.
 
 ### 5.3 Engine
 
@@ -225,7 +260,7 @@ impl<S: OpStore> Engine<S> {
     pub fn state(&self) -> &FolderState;
 }
 pub enum Event {
-    Local(LocalWrite),                       // from the watcher or the API
+    Local(LocalWrite),                       // from the watcher or the API, see 5.2
     PeerUp(DeviceId), PeerDown(DeviceId), PeerMsg(DeviceId, Msg),
     Members(MemberSet),
     Fetched { content: Content, ok: bool },
@@ -241,21 +276,20 @@ pub enum Effect {
     Notify(Notice),                          // for watch, summaries, status
     WakeAt(i64),
 }
-pub struct LocalWrite {
-    pub change: Change,                      // Put | Delete | Move
-    pub base: Vec<VersionId>,                // what the writer saw (D2)
-    pub author: Author, pub precision: Precision,
-    pub why: Option<String>, pub reference: Option<String>,
-}
-/// Synchronous on purpose. `append` returns only when the ops are durable (D8).
+/// In `op.rs`. Synchronous on purpose. `append` returns only when the ops are durable (D8).
 pub trait OpStore {
-    fn append(&mut self, ops: &[SignedOp]) -> Result<()>;
-    fn all(&self) -> Result<Vec<SignedOp>>;
-    fn range(&self, writer: DeviceId, after: u64, limit: usize) -> Result<Vec<SignedOp>>;
+    type Error;
+    fn append(&mut self, ops: &[SignedOp]) -> Result<(), Self::Error>;
+    fn all(&self) -> Result<Vec<SignedOp>, Self::Error>;                // in the order they were added
+    fn range(&self, writer: DeviceId, after: u64, limit: usize) -> Result<Vec<SignedOp>, Self::Error>;
 }
 ~~~
 
 A version is shown on disk only when all its content has arrived. Until then the old version stays, and `status` says "waiting for content".
+
+`range` never splits ops with the same number over two calls, so paging through a forked log misses none.
+
+**The index** (`mylla::index::Index`) is the `OpStore` of the daemon: one SQLite database per folder, with the genesis, the members, the ops and the disk table. Only one process can have it open, since two would both continue the same log. `load` gives the state back, or an error if a single op does not fit. Going on without an op could fork the log. For the same reason, store new members with `set_members` *before* the ops that were accepted because of them.
 
 ### 5.4 Merge
 
@@ -347,13 +381,16 @@ pub enum Proof {
 pub trait MemberSource { fn records(&self) -> BoxStream<'static, SignedRecord>; }
 ~~~
 
+Core has the result of these records, without the proofs: `MemberSet`, with `bind(device, Member { role, person, agent })` and `remove(device, last)`. Whoever calls them has checked that the record is allowed.
+
 The owner in `Genesis` is the root. The records are a set that only grows, so the result does not depend on order, and an `Unbind` always wins over a `Bind` for the same device. A returning device gets a new key. The Sync phase uses a static source. Surface adds the channel, and Passkeys adds invitations and certificates.
 
 ### 5.8 Files (`mylla::fs`)
 
 - **Size first:** check a file's size against `MAX_FILE` before `import`, and skip it with a reason in `status`. `import` itself stops only at the limit, and the 64 GiB it has stored by then stay, since nothing is deleted yet. The same goes for `write` in the agent API.
 - **Watcher:** a burst of events settles for 100 ms, with a cap of 400 ms so that T1 holds. A cheap rescan (size, mtime, inode) runs at start, when the watcher reports overflow, and every 10 minutes.
-- **No echo:** the disk table records which version each file holds. A change counts only if size, mtime or inode differ *and* the hash differs.
+- **No echo:** the disk table records which version each file holds. A change counts only if size, mtime, inode or the executable bit differ *and* the hash differs.
+- **Warm start:** `Index::may_have_changed` gives the known files that have to be read again. That includes files that were read within one step of the file system's clock after they were written (50 ms, or 2 s if it keeps whole seconds), since a second write in that step leaves the same mtime. So record the time *before* reading a file, and record it again after a check that found no change.
 - **Write:** temp file `.mylla~<random>` in the target's own directory, `fsync`, swap with `RENAME_EXCHANGE` (Linux) or `RENAME_SWAP` (macOS), `fsync` the directory, inspect what came out (D3). If the file system cannot swap, check and then rename, and say so in `status`.
 - **No escape:** open each directory part relative to the previous one without following symlinks.
 - **Moves:** a file that disappears and one that appears with the same inode and content in one burst become a `Move`. If unsure, use a delete and a put.
@@ -428,7 +465,9 @@ After healing, each run checks:
 4. No reader ever saw a partial file, or content that nobody wrote.
 5. The same seed gives the same trace hash when run twice.
 
-`MYLLA_SIM_SEED=<n> cargo test -p mylla-core --test sim` replays one run. A failing seed is added to `seeds.txt` with its fix. The in-memory disk and the real one pass the same test suite, so that the mock stays honest.
+`MYLLA_SIM_SEED=<n> cargo test -p mylla-core --test sim` replays one run. `MYLLA_SIM_SEEDS=<n>` tries that many seeds. A failing seed is added to `seeds.txt` with its fix. The in-memory disk and the real one pass the same test suite, so that the mock stays honest.
+
+Built so far, in Core: ops and members only, without content, files or a protocol. Four devices write, lose and repeat messages, split up, restart, go back to a backup, are removed and get new keys. A test run tries 100 seeds. 3,000 seeds passed on 2026-12-14.
 
 **Other layers**
 
@@ -466,5 +505,6 @@ If time runs short, cut in this order: Git export, leases, `purge`, LAN discover
 - **Retention has no phase yet.** iroh-blobs 0.105 cannot delete a blob or collect garbage on demand. It only does so on a timer, with a callback that names what to keep. `retain` has to hand its live set to that callback. Until it exists, garbage collection is off, nothing is deleted, and the store only grows (Q10).
 - **Damage on disk shows only when a file is read.** Nothing checks old chunks in the background, so a damaged old version can go unnoticed until someone restores it. Sync repairs a damaged chunk if a peer still has it (5.5).
 - **Plain editors.** An editor that loaded an old version and saves over a newer one looks like a normal edit. The overwritten version stays in history. Only the API can do better (D2).
+- **A member can fork its own log without end.** Every branch is kept, and `frontier` names them all. Sync has to keep that within its message limit.
 - **Members are trusted.** A member can write a script into the folder that someone else runs. Mylla shows who did it, but does not prevent it.
 - **8 GB build machine.** Two build jobs, and heavy tests one at a time.

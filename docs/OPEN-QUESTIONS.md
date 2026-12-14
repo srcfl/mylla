@@ -45,7 +45,10 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | §4.8: old versions lose their content after 90 days, and chunks are garbage collected | Nothing is deleted yet (Q10) | iroh-blobs cannot delete on demand, only on a timer. Not in the phase list |
 | §4.4: appends to notes "merge cleanly" | We add a rule that keeps both insertions in note-like files | A standard three-way merge reports a conflict when two sides append at the same place. We tested it |
 | §4.2: version vectors of max `seq` | Log tips with a hash | A number alone cannot show that a log has forked, for example after a restored backup |
-| §4.1: `lamport` is not defined in detail | `1 + max(prev op, parents)`, checked by all peers | Otherwise, one device could win every conflict |
+| §4.1: `lamport` is not defined in detail | One more than the highest of the ops that an op builds on, checked by all peers | Otherwise, one device could win every conflict |
+| §4.1: `parents` and `Restore` name versions | They name the ops that made those versions. The version DAG is the same | Two devices can make the same version at different lamport times, and then nobody could check `lamport` |
+| §4.5: a verifiable chain from person to op | The op is always verified. If its person or agent is not the one that the device was bound to, the op is kept and `log` marks it as unverified | Bindings can arrive after ops, so refusing them would make the result depend on the order |
+| §4.4: a conflict copy for the loser | None if its content equals the winner's. Also one for names that differ only in letter case, and for a file with the name of a directory | All peers show the same files, also on a Mac |
 | §4.2: gossip for live ops | Direct push to connected peers, which forward | Enough for 2 to 10 peers, and one dependency less |
 | §4.3: deduplication across folders | Within a folder only | With a shared store, knowing a hash from another folder could give access to its content |
 | §4.6: key in the macOS keychain or Secret Service | A 0600 file on both systems in v0 | Keychain later |
