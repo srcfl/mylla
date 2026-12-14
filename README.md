@@ -15,8 +15,8 @@ A live, attributed shared folder for agents and people. Working name; an extensi
 
 ## Status
 
-v0 is being built by Claude Code on Fredrik's Mac mini. See [docs/SPEC.md](docs/SPEC.md) for the full spec and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults taken on questions Fredrik has not answered yet.
+v0 is being built by Claude Code on Fredrik's Mac mini. See [docs/SPEC.md](docs/SPEC.md) for the full spec and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults taken on questions that are still open. Since 2026-12-14 the license is decided: AGPL-3.0, and the repo is public. Native passkeys (WebAuthn) in Mylla itself are wanted as a first-class part of v0, with Myllra/Google sign-in as an alternative.
 
 ## License
 
-Not decided yet (open question: same AGPL-3.0 as Myllra?). The repo is private.
+AGPL-3.0, open source from the start, the same license as Myllra. See [LICENSE](LICENSE).
