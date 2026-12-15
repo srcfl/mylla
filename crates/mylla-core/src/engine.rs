@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
-    chunk::Content,
+    chunk::{Content, ContentError},
     files::{FileSystem, Files, FilesChange},
     id::{DeviceId, OpId, VersionId},
     member::MemberSet,
@@ -72,6 +72,9 @@ pub enum Fetched {
     /// Not all of it, but more than before.
     Some,
     Nothing,
+    /// Its record is wrong: its tree or its chunks cannot be the file's. No copy of its blobs helps,
+    /// so it is not asked for again until the next start.
+    Bad(ContentError),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -147,6 +150,9 @@ struct Peer {
 enum Arrival {
     Here,
     Wanted(Wanted),
+    /// Its record is wrong, so it can never be put together. Only after a start is it looked at
+    /// again.
+    Bad(ContentError),
 }
 
 #[derive(Default)]
@@ -261,6 +267,35 @@ impl<S: OpStore> Engine<S> {
     /// that we wrote, or someone's change that is in the history. So it can be removed.
     pub fn knows(&self, content: &Content) -> bool {
         self.contents.contains_key(&blobs(content))
+    }
+
+    /// Notes that some content can never be put together, since its record is wrong. It is neither
+    /// here nor asked for until the next start, so it is not written to disk either.
+    pub fn mark_bad(&mut self, content: &Content, error: ContentError) {
+        let content = blobs(content);
+        if self.contents.contains_key(&content) {
+            self.retry(content, None);
+            self.contents.insert(content, Arrival::Bad(error));
+        }
+    }
+
+    /// The files whose newest version can never be put together, and why. Only a new version mends
+    /// that, so the files are not in sync.
+    pub fn bad(&self) -> BTreeMap<RelPath, ContentError> {
+        let is_bad = |arrival: &Arrival| matches!(arrival, Arrival::Bad(_));
+        if !self.contents.values().any(is_bad) {
+            return BTreeMap::new();
+        }
+        let mut bad = BTreeMap::new();
+        for path in self.state.paths.keys() {
+            for head in self.state.heads(path) {
+                let arrival = head.content.and_then(|it| self.contents.get(&blobs(&it)));
+                if let Some(Arrival::Bad(error)) = arrival {
+                    bad.insert(path.clone(), *error);
+                }
+            }
+        }
+        bad
     }
 
     /// How many contents should be in the folder and are not here yet.
@@ -720,8 +755,10 @@ impl<S: OpStore> Engine<S> {
         let Some((_, priority)) = self.stop(content) else {
             return;
         };
-        if result == Fetched::All {
-            return self.arrived(content);
+        match result {
+            Fetched::All => return self.arrived(content),
+            Fetched::Bad(error) => return self.mark_bad(&content, error),
+            Fetched::Some | Fetched::Nothing => {}
         }
         let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) else {
             return;

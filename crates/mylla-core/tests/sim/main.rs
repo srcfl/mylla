@@ -467,6 +467,7 @@ impl World {
             Fetched::All => drop(self.peers[peer].blobs.insert(content)),
             Fetched::Some => {}
             Fetched::Nothing => self.saw("not there yet"),
+            Fetched::Bad(_) => unreachable!("every record here is right"),
         }
         self.tell(peer, Event::Fetched(content, result));
     }

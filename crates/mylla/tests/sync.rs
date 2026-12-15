@@ -31,7 +31,7 @@ use mylla::{
     sync::{Folder, Node, SyncError},
 };
 use mylla_core::{
-    chunk::{Content, MAX_CHUNK, Part, Walk},
+    chunk::{Content, ContentError, MAX_CHUNK, Part, Walk},
     engine::Engine,
     id::{DeviceId, FolderId, Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
@@ -126,6 +126,8 @@ struct Store {
     line: Mutex<()>,
     /// Whether its disk looks full.
     is_full: AtomicBool,
+    /// How often a blob was looked up here.
+    looks: AtomicU64,
 }
 
 impl Store {
@@ -138,6 +140,7 @@ impl Store {
             pace: AtomicU64::new(0),
             line: Mutex::new(()),
             is_full: AtomicBool::new(false),
+            looks: AtomicU64::new(0),
         }
     }
 
@@ -166,10 +169,12 @@ impl ContentStore for Store {
     }
 
     async fn get(&self, id: Hash, max: u64) -> store::Result<Option<Bytes>> {
+        self.looks.fetch_add(1, Ordering::Relaxed);
         self.inner.get(id, max).await
     }
 
     async fn has(&self, id: Hash) -> store::Result<bool> {
+        self.looks.fetch_add(1, Ordering::Relaxed);
         self.inner.has(id).await
     }
 
@@ -223,6 +228,11 @@ struct Device {
 }
 
 async fn open(node: &Node, dir: &Path) -> (Folder, Arc<Store>) {
+    open_with(node, dir, false).await
+}
+
+/// The same, and the disk of the store may look full from the start.
+async fn open_with(node: &Node, dir: &Path, is_full: bool) -> (Folder, Arc<Store>) {
     // After a crash, the last process may need a moment to go.
     let start = Instant::now();
     let index = loop {
@@ -234,6 +244,7 @@ async fn open(node: &Node, dir: &Path) -> (Folder, Arc<Store>) {
         }
     };
     let store = Arc::new(Store::open(&dir.join("blobs")).await);
+    store.is_full.store(is_full, Ordering::Relaxed);
     let folder = node.open_folder(index, store.clone()).await.unwrap();
     (folder, store)
 }
@@ -956,9 +967,12 @@ async fn a_file_that_does_not_fit_on_the_disk_is_not_fetched() {
         matches!(error, SyncError::Store(StoreError::NoRoom(_))),
         "{error}"
     );
-    // The folder has tried to fetch it in the meantime, more than once.
+    // The folder has tried to fetch it in the meantime, more than once. Only the first try looked
+    // whether it was here.
+    let looks = b.store.looks.load(Ordering::Relaxed);
     sleep(Duration::from_secs(1)).await;
     assert_eq!(b.store.count().1, 0, "nothing came");
+    assert_eq!(b.store.looks.load(Ordering::Relaxed), looks);
     assert_eq!(b.read("large.bin").await, None);
 
     b.store.is_full.store(false, Ordering::Relaxed);
@@ -967,6 +981,76 @@ async fn a_file_that_does_not_fit_on_the_disk_is_not_fetched() {
     for device in [a, b] {
         device.close().await;
     }
+}
+
+/// A start looks at all content again, since a crash may have cost some blobs. What is all here
+/// counts as here, also on a disk that has no room for it any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_is_here_stays_here_on_a_full_disk() {
+    let a = Device::new(0, &[0]).await;
+    a.write("large.bin", &noise("large", 300_000))
+        .await
+        .unwrap();
+    let content = a.heads("large.bin").await[0];
+    let dir = a.close().await;
+    let node = Node::start(key(0), &Config::local()).await.unwrap();
+    let (folder, store) = open_with(&node, dir.path(), true).await;
+    let has = || folder.view(move |engine| (engine.has(&content), engine.wanted()));
+    until("here", async || has().await.unwrap() == (true, 0)).await;
+    assert_eq!(store.count().1, 0, "nothing came");
+    node.close().await;
+    store.inner.close().await.unwrap();
+}
+
+/// A tree that cannot be the file's is the fault of its record, so no peer can help. The folder
+/// stops asking for it until the next start, and says why. Here, all of its blobs are here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_whose_tree_is_wrong_is_not_asked_for_again() {
+    let b = Device::new(1, &[1, 7]).await;
+    let chunk = b.store.put(noise("chunk", 20_000).into()).await.unwrap();
+    // A node for more chunks than a file of 16 KiB can have, and a chunk where a node should be.
+    let node: Vec<u8> = [0]
+        .into_iter()
+        .chain((0..32).flat_map(|_| chunk.0))
+        .collect();
+    let node = b.store.put(node.into()).await.unwrap();
+    let records = [("many.bin", node, 16 * 1024), ("chunk.bin", chunk, 20_000)];
+    let (genesis, key) = (genesis("notes"), key(7));
+    let mut state = FolderState::new(genesis.clone());
+    state.add_members(members(&genesis, &[7]));
+    let mut ops = Vec::new();
+    for (at, tree, size) in records {
+        let content = Content {
+            size,
+            exec: false,
+            tree,
+            root: Hash::of(at.as_bytes()),
+        };
+        let write = local_write(
+            7,
+            OpKind::Put {
+                path: path(at),
+                content,
+            },
+            vec![],
+        );
+        let op = key.sign(&state.draft(key.id(), 0, write).unwrap());
+        state.admit(op.clone());
+        ops.push(op);
+    }
+    let (_endpoint, connection) = connect_with(7, &b, QuicTransportConfig::builder()).await;
+    let (mut to, _from) = join(&connection, &b.folder).await;
+    send(&mut to, &Msg::Ops(ops)).await;
+    let bad = BTreeMap::from([
+        (path("chunk.bin"), ContentError::BadTree),
+        (path("many.bin"), ContentError::BadTree),
+    ]);
+    let view = || b.folder.view(|engine| (engine.bad(), engine.wanted()));
+    until("given up", async || {
+        view().await.unwrap() == (bad.clone(), 0)
+    })
+    .await;
+    b.close().await;
 }
 
 /// The connection stays, and the device says that it has written files. But it never sends one.

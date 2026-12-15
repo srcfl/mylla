@@ -16,7 +16,9 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
-use mylla::store::{ContentStore, IrohStore, MemStore, Result, StoreError, next_missing};
+use mylla::store::{
+    ContentStore, IrohStore, MemStore, Result, StoreError, is_all_here, next_missing,
+};
 use mylla_core::{
     chunk::{Content, ContentError, MAX_CHUNK, MAX_NODE, MIN_CHUNK, Part, Walk},
     id::Hash,
@@ -293,6 +295,51 @@ async fn a_node_named_many_times_counts_as_often_as_it_is_named() {
     );
 }
 
+/// A version that does not fit on the disk may be here all the same. Finding that out takes as many
+/// lookups as the tree has places, so it is bounded.
+#[tokio::test(flavor = "multi_thread")]
+async fn whether_all_is_here_takes_at_most_so_many_lookups() {
+    let store = Damaged::default();
+    let content = import(&store, &noise("here", 1_000_000)).await.unwrap();
+    let before = store.looks();
+    assert!(
+        is_all_here(&store, &content, false, u64::MAX)
+            .await
+            .unwrap()
+    );
+    // One for each node and each chunk.
+    let looks = (store.looks() - before) as u64;
+    assert!(looks > 10, "{looks}");
+    assert!(is_all_here(&store, &content, true, looks).await.unwrap());
+    assert!(
+        !is_all_here(&store, &content, false, looks - 1)
+            .await
+            .unwrap()
+    );
+
+    // A node named many times: few blobs, and more places than anyone can look at.
+    let mut below = store.put(noise("one", MIN_CHUNK).into()).await.unwrap();
+    for level in 0..=6 {
+        below = store.put(node(level, &[below; 32])).await.unwrap();
+    }
+    let content = Content {
+        size: u64::MAX,
+        exec: false,
+        tree: below,
+        root: Hash::of(b"file"),
+    };
+    let before = store.looks();
+    assert!(!is_all_here(&store, &content, false, 1_000).await.unwrap());
+    assert_eq!(store.looks() - before, 1_000);
+
+    // One that is not here.
+    let content = Content {
+        tree: Hash::of(b"a node"),
+        ..content
+    };
+    assert!(!is_all_here(&store, &content, false, 1_000).await.unwrap());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn repeated_chunks_are_missing_once() {
     let writer = MemStore::default();
@@ -349,7 +396,7 @@ async fn limits_are_kept() {
         );
 
         // A peer can name any blob as a chunk or a node, also one that is too large to hold in
-        // memory.
+        // memory. Such a tree is the record's fault, not a damaged copy (D13).
         let large = store
             .put(noise("large", MAX_CHUNK + 1).into())
             .await
@@ -366,10 +413,15 @@ async fn limits_are_kept() {
         for content in [named, as_root] {
             let refused = store.read(&content, u64::MAX).await;
             assert!(
-                matches!(refused, Err(StoreError::TooLarge(_))),
+                matches!(refused, Err(StoreError::Content(ContentError::BadTree))),
                 "{refused:?}"
             );
         }
+        let refused = store.missing(&as_root, usize::MAX).await;
+        assert!(
+            matches!(refused, Err(StoreError::Content(ContentError::BadTree))),
+            "{refused:?}"
+        );
 
         // More chunks than a file of this size can have.
         let content = Content {

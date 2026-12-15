@@ -862,19 +862,24 @@ impl Daemon {
                 })
                 .map(|(name, _)| name.as_str().to_owned())
                 .collect();
+            let bad: BTreeMap<_, _> = engine
+                .bad()
+                .into_iter()
+                .map(|(path, error)| (path.as_str().to_owned(), error.to_string()))
+                .collect();
             (
                 role,
                 list,
                 state.op_count(),
                 state.held(),
-                engine.wanted(),
-                engine.wanted_for_history(),
+                (engine.wanted(), engine.wanted_for_history(), bad),
                 conflicts,
                 engine.shared_with().len(),
                 vouched,
             )
         });
-        let (role, list, ops, held, wanted, history, conflicts, shared, vouched) = view.await?;
+        let (role, list, ops, held, (wanted, history, bad), conflicts, shared, vouched) =
+            view.await?;
         let store_size = match open.folder.store().size().await {
             Ok(size) => Some(size),
             Err(error) => {
@@ -931,13 +936,15 @@ impl Daemon {
             held,
             waiting_for_content: wanted,
             waiting_for_history: history,
-            conflicts,
-            shared_with: shared,
             in_sync: files_done
                 && wanted == 0
                 && history == 0
+                && bad.is_empty()
                 && held == 0
                 && (alone || shared > 0),
+            bad,
+            conflicts,
+            shared_with: shared,
             files,
             channel_error: lock(&open.channel_error).clone(),
         })

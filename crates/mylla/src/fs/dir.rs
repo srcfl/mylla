@@ -11,6 +11,7 @@ use std::{
 };
 
 use mylla_core::{
+    chunk::ContentError,
     files::{FileSystem, Listing, Stamp, Swap},
     id::Hash,
     path::RelPath,
@@ -56,6 +57,10 @@ pub enum Problem {
     /// It is tried again later, and nothing is written until it fits.
     #[error(transparent)]
     NoRoom(#[from] NoRoom),
+    /// The record of its version is wrong, so that version can never be written. It is tried again
+    /// after a start.
+    #[error("its version can never be put together: {0}")]
+    Bad(ContentError),
     #[error("may be all that is left of a change that someone made")]
     LeftOver,
     /// Its name may have changed or not, so it is left alone until the next start.

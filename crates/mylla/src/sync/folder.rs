@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -12,7 +12,7 @@ use std::{
 use bytes::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
 use mylla_core::{
-    chunk::Content,
+    chunk::{Content, ContentError, MIN_CHUNK},
     engine::{Effect, Engine, Event, Fetched, Link, WriteError},
     id::{DeviceId, FolderId, OpId},
     member::MemberSet,
@@ -40,7 +40,7 @@ use super::{
 use crate::{
     index::{Index, IndexError},
     merge,
-    store::{ContentStore, StoreError},
+    store::{self, ContentStore, StoreError},
 };
 
 /// Messages that a peer has not read yet. The engine sends fewer, unless the peer asks for more than
@@ -64,6 +64,12 @@ const RECORDS_AT_ONCE: usize = 32;
 /// A peer gets the records once, and then only new ones, but all of them again this often, for
 /// those that it could not take or check yet.
 const RECORDS_AGAIN: Duration = Duration::from_secs(3600);
+/// A version that does not fit on the disk is not fetched, but it may be here all the same, as
+/// after a start. To find that out, a fetch looks up at most this many blobs for each 16 KiB of the
+/// disk. A file whose chunks are on the disk has no more: at most a chunk for each 16 KiB, and a node
+/// for every four entries. So a record that claims any size costs no more than one of about the
+/// size of the disk (Q11).
+const LOOKUPS: u64 = 2;
 
 /// Records from peers, with the device that sent them.
 pub struct Found {
@@ -140,6 +146,9 @@ struct Shared {
     found_rx: std::sync::Mutex<Option<Found>>,
     /// The blobs that fetches are getting, so that each comes once (spec §7).
     coming: fetch::Coming,
+    /// Versions that did not fit on the disk, and were not all here. Until they fit, or until the
+    /// next start, they are not looked at again: each try would cost as much as the first.
+    not_here: std::sync::Mutex<BTreeSet<Content>>,
     cancel: CancellationToken,
 }
 
@@ -213,6 +222,7 @@ impl Folder {
             found,
             found_rx: std::sync::Mutex::new(Some(found_rx)),
             coming: fetch::Coming::default(),
+            not_here: std::sync::Mutex::default(),
             cancel: context.cancel.clone(),
         }));
         let driver = Driver {
@@ -408,7 +418,7 @@ impl Folder {
             false => self.0.store.read_start(content, max).await,
         };
         match read().await {
-            Err(StoreError::Missing(_) | StoreError::Content(_)) => {}
+            Err(StoreError::Missing(_) | StoreError::Content(ContentError::BadBlob(_))) => {}
             file => return Ok(file?),
         }
         self.repair(content).await?;
@@ -419,13 +429,13 @@ impl Folder {
     ///
     /// Goes on for as long as anything comes. A device that does not answer holds this up for 10 to
     /// 20 seconds. A file that does not fit on the disk of the store fails with
-    /// [`NoRoom`](StoreError::NoRoom) at once.
+    /// [`NoRoom`](StoreError::NoRoom), unless all of it is here.
     pub async fn repair(&self, content: &Content) -> Result<(), SyncError> {
         let writers = BTreeSet::new();
         let fetched = self.fetch(content, true, Priority::Asked, &writers);
         match fetched.await? {
             Fetched::All => Ok(()),
-            Fetched::Some | Fetched::Nothing => Err(SyncError::NotThere),
+            _ => Err(SyncError::NotThere),
         }
     }
 
@@ -441,11 +451,23 @@ impl Folder {
             store,
             peers,
             coming,
+            not_here,
             ..
         } = &*self.0;
-        // What does not fit is not fetched. So a record that claims any size costs nothing (Q11).
-        if let Some(disk) = store.disk().await? {
-            disk.fits(content.size)?;
+        // What does not fit is not fetched (Q11). It may be here all the same.
+        if let Some(disk) = store.disk().await?
+            && let Err(no_room) = disk.fits(content.size)
+        {
+            let not_here = || not_here.lock().unwrap_or_else(PoisonError::into_inner);
+            if not_here().contains(content) {
+                return Err(no_room.into());
+            }
+            let most = disk.size / MIN_CHUNK as u64 * LOOKUPS;
+            if store::is_all_here(&**store, content, repair, most).await? {
+                return Ok(Fetched::All);
+            }
+            not_here().insert(*content);
+            return Err(no_room.into());
         }
         let sources = |ready: &BTreeMap<Link, DeviceId>| {
             let devices: BTreeSet<_> = ready.values().copied().collect();
@@ -719,11 +741,19 @@ impl Driver {
     fn fetch(&mut self, content: Content, priority: Priority, writers: BTreeSet<DeviceId>) {
         let (folder, number) = (self.folder.clone(), self.next_fetch);
         let fetch = async move {
-            let fetched = folder.fetch(&content, false, priority, &writers).await;
-            let fetched = fetched.unwrap_or_else(|error| {
-                warn!(folder = %folder.id(), %error, "cannot fetch a file");
-                Fetched::Nothing
-            });
+            let fetched = match folder.fetch(&content, false, priority, &writers).await {
+                Ok(fetched) => fetched,
+                Err(error) => match error.bad_record() {
+                    Some(bad) => {
+                        warn!(folder = %folder.id(), %error, "a file can never be put together");
+                        Fetched::Bad(bad)
+                    }
+                    None => {
+                        warn!(folder = %folder.id(), %error, "cannot fetch a file");
+                        Fetched::Nothing
+                    }
+                },
+            };
             let _ = folder
                 .send(Command::Fetched(number, content, fetched))
                 .await;

@@ -1,8 +1,13 @@
-//! Room on a disk. A file has no size limit, so a version that does not fit is neither fetched nor
-//! written (Q11). Otherwise, a file that is larger than the free space, such as a sparse disk image,
-//! would fill the disk of every peer again and again.
+//! Room on a disk. A file has no size limit, so one that does not fit is neither read into the store,
+//! fetched nor written (Q11). Otherwise, a file that is larger than the free space, such as a sparse
+//! disk image, would fill the disk of every peer again and again.
 
 use std::{io, os::fd::AsFd, path::Path};
+
+#[cfg(target_vendor = "apple")]
+use rustix::fs::{fstatfs as fstat_disk, statfs as stat_disk};
+#[cfg(not(target_vendor = "apple"))]
+use rustix::fs::{fstatvfs as fstat_disk, statvfs as stat_disk};
 
 /// How much of a disk stays free: one part in this many, as in Syncthing (`minDiskFree`). Other
 /// programs, and the folder's own index, need room as well.
@@ -28,33 +33,55 @@ pub struct NoRoom {
 
 impl Disk {
     pub fn of(fd: impl AsFd) -> io::Result<Self> {
-        Ok(Self::from(rustix::fs::fstatvfs(fd)?))
+        Ok(Self::from(fstat_disk(fd)?))
     }
 
     pub fn at(path: &Path) -> io::Result<Self> {
-        Ok(Self::from(rustix::fs::statvfs(path)?))
+        Ok(Self::from(stat_disk(path)?))
     }
 
     /// Whether `bytes` more leave a part of the disk free. A file system that does not say how large
     /// it is, as some do through FUSE, has room for anything.
     pub fn fits(self, bytes: u64) -> Result<(), NoRoom> {
-        let spare = self.size / SPARE;
-        match self.size == 0 || bytes.saturating_add(spare) <= self.free {
+        match self.size == 0 || bytes <= self.room() {
             true => Ok(()),
             false => Err(NoRoom {
                 needs: bytes,
-                spare,
+                spare: self.spare(),
                 free: self.free,
             }),
         }
     }
+
+    /// How many bytes fit.
+    pub fn room(self) -> u64 {
+        self.free.saturating_sub(self.spare())
+    }
+
+    fn spare(self) -> u64 {
+        self.size / SPARE
+    }
 }
 
+#[cfg(not(target_vendor = "apple"))]
 impl From<rustix::fs::StatVfs> for Disk {
     fn from(stat: rustix::fs::StatVfs) -> Self {
         Self {
             free: stat.f_bavail.saturating_mul(stat.f_frsize),
             size: stat.f_blocks.saturating_mul(stat.f_frsize),
+        }
+    }
+}
+
+/// On Apple systems, `statvfs` counts blocks in 32 bits, too few for a disk of more than 16 TiB.
+/// `statfs` counts them in 64, in blocks of `f_bsize`.
+#[cfg(target_vendor = "apple")]
+impl From<rustix::fs::StatFs> for Disk {
+    fn from(stat: rustix::fs::StatFs) -> Self {
+        let block = u64::from(stat.f_bsize);
+        Self {
+            free: stat.f_bavail.saturating_mul(block),
+            size: stat.f_blocks.saturating_mul(block),
         }
     }
 }
@@ -70,6 +97,7 @@ mod tests {
             size: 10_000,
         };
         assert_eq!(disk.fits(900), Ok(()));
+        assert_eq!(disk.room(), 900);
         let no_room = NoRoom {
             needs: 901,
             spare: 100,
@@ -79,6 +107,11 @@ mod tests {
         assert!(disk.fits(u64::MAX).is_err());
         let unknown = Disk { free: 0, size: 0 };
         assert_eq!(unknown.fits(u64::MAX), Ok(()));
+        let full = Disk {
+            free: 99,
+            size: 10_000,
+        };
+        assert_eq!(full.room(), 0);
         let text = "needs 901 bytes of the disk and 100 to spare, but 1000 are free";
         assert_eq!(no_room.to_string(), text);
     }

@@ -811,6 +811,12 @@ fn folder_status(folder: &FolderStatus) -> String {
                 folder.waiting_for_history
             ));
         }
+        if !folder.bad.is_empty() {
+            why.push(format!(
+                "{} files can never be put together",
+                folder.bad.len()
+            ));
+        }
         if folder.held > 0 {
             why.push(format!(
                 "{} changes wait for their writer's binding",
@@ -864,6 +870,13 @@ fn folder_status(folder: &FolderStatus) -> String {
         for copy in &folder.conflicts {
             text.push_str(&format!("    {}\n", shown(copy)));
         }
+    }
+    for (path, why) in &folder.bad {
+        text.push_str(&format!(
+            "  can never be put together: {}: {}\n",
+            shown(path),
+            shown(why)
+        ));
     }
     if let Some(error) = &folder.channel_error {
         text.push_str(&format!("  channel: {}\n", shown(error)));

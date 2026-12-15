@@ -6,7 +6,7 @@ A live, attributed shared folder for agents and people. Working name; an extensi
 
 ## How it works (from the spec)
 
-- **Content:** files are split with FastCDC (min 16 KiB, avg 64 KiB, max 256 KiB). Each chunk is addressed by its BLAKE3 hash and stored as an iroh-blobs blob. The ids of a file's chunks form a small content-defined tree, so a file has no size limit. A version that does not fit on a device's disk, with 1% of the disk to spare, is neither fetched nor written there until it does. Only changed chunks and the few tree nodes above them are sent, and they can be fetched from any peer that has them (BitTorrent-style multi-source, verified streaming).
+- **Content:** files are split with FastCDC (min 16 KiB, avg 64 KiB, max 256 KiB). Each chunk is addressed by its BLAKE3 hash and stored as an iroh-blobs blob. The ids of a file's chunks form a small content-defined tree, so a file has no size limit. A file or version that does not fit on a device's disk, with 1% of the disk to spare, is neither read in, fetched nor written there until it does. A version whose chunks are not the file it claims is written once and then left alone until the next start, and `mylla status` names it. Only changed chunks and the few tree nodes above them are sent, and they can be fetched from any peer that has them (BitTorrent-style multi-source, verified streaming).
 - **Metadata:** every change is a signed op in the writer's own append-only, hash-chained log (Ed25519 device key). `parents` link versions into a per-path DAG, so concurrent writes stay visible.
 - **Conflicts:** concurrent text edits get a deterministic line-based 3-way merge. Anything that cannot merge becomes a `name.conflict-<agent>-<ts>.ext` copy. Nothing is silently dropped.
 - **Transport:** Rust with iroh 1.0 (QUIC, hole punching, relay fallback), protocol ALPN `mylla/1` (a member that speaks the older `mylla/0` is told to update).
@@ -113,7 +113,7 @@ On the new device: `mylla pair 42-otter-pencil-violin ~/notes`, or without a dir
 | `mylla daemon [--seed]` | Runs the daemon. A seed keeps folders without directories |
 | `mylla share <dir> [--channel <ch>]` | Shares a directory and prints a `mylla:` ticket. With a channel, the ticket and this device's binding are posted there, and the channel's bindings decide who is a member |
 | `mylla join <ticket> [<dir>] [--existing]` | Joins a folder into a new or empty directory; without one, a new directory with the folder's name in the current one. Files that are in the directory already would go to every member, so they are refused unless `--existing` says that they may. With `-`, the ticket is read from standard input, so it need not be on a command line |
-| `mylla status` | Per folder: in sync or not, and why not (a change on disk that is not in the folder yet counts); members, connected directly or through a relay; conflict copies; files that are skipped, held or refused |
+| `mylla status` | Per folder: in sync or not, and why not (a change on disk that is not in the folder yet counts); members, connected directly or through a relay; conflict copies; files that are skipped, held or refused, or that can never be put together |
 | `mylla list [<prefix>]` | The files, with conflict copies |
 | `mylla log <path>` | Every version: who (agent and person), which session, exact or best effort, why |
 | `mylla why <path>` | The last change and its reason |

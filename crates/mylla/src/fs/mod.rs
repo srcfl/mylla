@@ -22,7 +22,7 @@ use std::{
 };
 
 use mylla_core::{
-    chunk::Content,
+    chunk::{Content, ContentError},
     engine::{Engine, SMALL},
     files::{Found, Outcome, Room, Skip, Stamp, Step, Swap},
     id::VersionId,
@@ -771,6 +771,13 @@ impl Worker {
                 self.prepared.push(prepared);
                 Ok(())
             }
+            // The engine knows, and does not ask for it again. So it says why, not the mount.
+            Done::Prepared(path, Err(Problem::Bad(_))) => {
+                self.writing.remove(&path);
+                self.blocked.remove(&path);
+                self.show_blocked();
+                Ok(())
+            }
             Done::Prepared(path, Err(problem)) => {
                 self.writing.remove(&path);
                 self.block(path, problem);
@@ -1421,6 +1428,13 @@ async fn read(folder: &Folder, dir: &Arc<Dir>, name: &str) -> Seen {
         Ok(Err(error)) => return Seen::Problem(error.into()),
         Err(_) => return Seen::Busy,
     };
+    // A file has no size limit, so one that does not fit in the store would fill its disk (Q11).
+    let room = folder.store().disk().await;
+    match room.map(|disk| disk.map(|disk| disk.fits(stamp.size))) {
+        Ok(None | Some(Ok(()))) => {}
+        Ok(Some(Err(no_room))) => return Seen::Problem(no_room.into()),
+        Err(error) => return Seen::Problem(Problem::Io(error.to_string())),
+    }
     let imported = folder.store().import(Box::new(file), stamp.exec).await;
     let check = {
         let (dir, name) = (dir.clone(), name.to_owned());
@@ -1451,25 +1465,46 @@ async fn prepare(folder: &Folder, dir: &Arc<Dir>, step: Step) -> Result<Prepared
             stamp: None,
         });
     };
-    let (temp, stamp) = match export(folder, dir, &step.spelling, &content).await {
-        Err(StoreError::Missing(_) | StoreError::Content(_)) => {
-            // A chunk was damaged on disk. Maybe someone else has it.
-            let repaired = folder.repair(&content).await;
-            repaired.map_err(|error| Problem::Io(error.to_string()))?;
-            export(folder, dir, &step.spelling, &content).await
+    let exported = match export(folder, dir, &step.spelling, &content).await {
+        // A blob was lost or damaged on disk. Maybe someone else has it.
+        Err(StoreError::Missing(_) | StoreError::Content(ContentError::BadBlob(_))) => {
+            match folder.repair(&content).await {
+                Ok(()) => export(folder, dir, &step.spelling, &content).await,
+                Err(SyncError::Store(error @ StoreError::NoRoom(_))) => Err(error),
+                Err(SyncError::Store(error)) if error.bad_record().is_some() => Err(error),
+                Err(error) => return Err(Problem::Io(error.to_string())),
+            }
         }
         result => result,
+    };
+    let error = match exported {
+        Ok((temp, stamp)) => {
+            return Ok(Prepared {
+                swap: step.swap(temp),
+                stamp: Some((stamp, now_ns())),
+            });
+        }
+        Err(error) => error,
+    };
+    // No copy of its blobs helps, and each try would write all of it again (Q11).
+    if let Some(bad) = error.bad_record() {
+        warn!(folder = %folder.id(), %error, "a file can never be written");
+        let mark = move |engine: &mut Engine<Index>, _| {
+            engine.mark_bad(&content, bad);
+            Ok(((), Vec::new()))
+        };
+        folder
+            .change(mark)
+            .await
+            .map_err(|error| Problem::Io(error.to_string()))?;
+        return Err(Problem::Bad(bad));
     }
-    .map_err(|error| match error {
+    Err(match error {
         // A file has the name of a directory that we need, or a link has.
         StoreError::Io(error) if dir::is_absent(&error) => Problem::InTheWay,
         StoreError::Io(error) => error.into(),
         StoreError::NoRoom(no_room) => no_room.into(),
         error => Problem::Io(error.to_string()),
-    })?;
-    Ok(Prepared {
-        swap: step.swap(temp),
-        stamp: Some((stamp, now_ns())),
     })
 }
 
@@ -1499,19 +1534,74 @@ async fn export(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{fs, path::PathBuf, sync::atomic::AtomicU64};
 
+    use ::iroh::endpoint::{RecvStream, SendStream};
+    use bytes::Bytes;
     use mylla_core::{
         id::Hash,
         member::{Member, MemberSet, Role},
-        op::{DeviceKey, Genesis},
+        op::{DeviceKey, Genesis, OpKind, Precision},
+        state::LocalWrite,
     };
     use tokio::time::sleep;
 
     use super::*;
-    use crate::{config::Config, store::MemStore, sync::Node};
+    use crate::{
+        config::Config,
+        store::{self, ContentStore, Disk, MemStore},
+        sync::Node,
+    };
+
+    /// A store in memory that counts how often a blob is read, and whose disk can look full.
+    #[derive(Default)]
+    struct Counted {
+        inner: MemStore,
+        gets: AtomicU64,
+        is_full: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ContentStore for Counted {
+        async fn put(&self, blob: Bytes) -> store::Result<Hash> {
+            self.inner.put(blob).await
+        }
+
+        async fn get(&self, id: Hash, max: u64) -> store::Result<Option<Bytes>> {
+            self.gets.fetch_add(1, Ordering::Relaxed);
+            self.inner.get(id, max).await
+        }
+
+        async fn has(&self, id: Hash) -> store::Result<bool> {
+            self.inner.has(id).await
+        }
+
+        async fn flush(&self) -> store::Result<()> {
+            self.inner.flush().await
+        }
+
+        async fn size(&self) -> store::Result<u64> {
+            self.inner.size().await
+        }
+
+        async fn disk(&self) -> store::Result<Option<Disk>> {
+            let full = Disk {
+                free: 0,
+                size: 1 << 40,
+            };
+            Ok(self.is_full.load(Ordering::Relaxed).then_some(full))
+        }
+
+        async fn serve(&self, to: SendStream, from: RecvStream) -> store::Result<()> {
+            self.inner.serve(to, from).await
+        }
+    }
 
     async fn folder(dir: &Path) -> (Node, Folder) {
+        folder_with(dir, Arc::new(MemStore::default())).await
+    }
+
+    async fn folder_with(dir: &Path, store: Arc<dyn ContentStore>) -> (Node, Folder) {
         let key = DeviceKey::from_bytes(&[1; 32]);
         let genesis = Genesis {
             v: 1,
@@ -1528,8 +1618,7 @@ mod tests {
         members.bind(key.id(), member);
         let index = Index::create(&dir.join("index.db"), &genesis).unwrap();
         let node = Node::start(key, &Config::local()).await.unwrap();
-        let folder = node.open_folder(index, Arc::new(MemStore::default()));
-        let folder = folder.await.unwrap();
+        let folder = node.open_folder(index, store).await.unwrap();
         folder.add_members(members).await.unwrap();
         (node, folder)
     }
@@ -1707,6 +1796,98 @@ mod tests {
             0,
             "not even its directory"
         );
+        node.close().await;
+    }
+
+    /// A file that does not fit in the store is not read into it, not even in part. Otherwise it would
+    /// fill the disk of the store, and do so again at each look (Q11).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_does_not_fit_in_the_store_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        fs::create_dir(&root).unwrap();
+        let store = Arc::new(Counted::default());
+        store.is_full.store(true, Ordering::Relaxed);
+        let (node, folder) = folder_with(dir.path(), store.clone()).await;
+        fs::write(root.join("large.bin"), vec![1; 100_000]).unwrap();
+        let dir = Arc::new(Dir::open(&root).unwrap());
+        let seen = read(&folder, &dir, "large.bin").await;
+        let problem = match seen {
+            Seen::Problem(problem) => Some(problem),
+            _ => None,
+        };
+        assert!(matches!(problem, Some(Problem::NoRoom(_))), "{problem:?}");
+        assert_eq!(store.size().await.unwrap(), 0, "nothing was stored");
+
+        store.is_full.store(false, Ordering::Relaxed);
+        let seen = read(&folder, &dir, "large.bin").await;
+        assert!(matches!(seen, Seen::File(_)));
+        assert!(store.size().await.unwrap() > 0);
+        node.close().await;
+    }
+
+    /// Each blob of the record is right, and so is its tree, but the chunks are not the file. No
+    /// copy of them helps, and each try would write all of the file again. So it is written once,
+    /// and the engine does not ask for it again until the next start.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_version_whose_record_is_wrong_is_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        fs::create_dir(&root).unwrap();
+        let store = Arc::new(Counted::default());
+        let (node, folder) = folder_with(dir.path(), store.clone()).await;
+        let mount = Mount::open(&folder, &root, Options::default());
+        let mount = mount.await.unwrap();
+        let mut status = mount.status();
+        status.wait_for(|status| status.is_ready).await.unwrap();
+
+        // A chunk, and a node that names it four times.
+        let chunk = store.put(Bytes::from(vec![7; 20_000])).await.unwrap();
+        let node_blob = [0].into_iter().chain((0..4).flat_map(|_| chunk.0));
+        let tree = store.put(node_blob.collect()).await.unwrap();
+        let content = Content {
+            size: 80_000,
+            exec: false,
+            tree,
+            root: Hash::of(b"another file"),
+        };
+        let path = RelPath::parse("wrong.bin").unwrap();
+        let write = LocalWrite {
+            kind: OpKind::Put {
+                path: path.clone(),
+                content,
+            },
+            base: Vec::new(),
+            author: Default::default(),
+            precision: Precision::Exact,
+            why: None,
+            reference: None,
+        };
+        folder.write(write).await.unwrap();
+        let bad = BTreeMap::from([(path, ContentError::BadFile)]);
+        let start = Instant::now();
+        while folder.view(|engine| engine.bad()).await.unwrap() != bad {
+            assert!(start.elapsed() < Duration::from_secs(30), "never tried");
+            sleep(Duration::from_millis(5)).await;
+        }
+        let gets = store.gets.load(Ordering::Relaxed);
+        // Before, it was tried again after 1 s and 2 s more, and then up to every minute.
+        sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            store.gets.load(Ordering::Relaxed),
+            gets,
+            "it was read again"
+        );
+        let names: Vec<_> = fs::read_dir(&root).unwrap().map(|it| it.unwrap()).collect();
+        assert!(names.is_empty(), "{names:?}");
+        assert!(status.borrow().blocked.is_empty());
+        assert!(
+            !folder
+                .view(move |engine| engine.has(&content))
+                .await
+                .unwrap()
+        );
+        mount.close().await;
         node.close().await;
     }
 

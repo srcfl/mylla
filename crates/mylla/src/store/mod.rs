@@ -57,6 +57,17 @@ pub enum StoreError {
     Transfer(String),
 }
 
+impl StoreError {
+    /// What is wrong with the record of the file, if that is what failed: its tree or its chunks
+    /// cannot be the file's. Then no copy of its blobs helps, and nor does trying again.
+    pub fn bad_record(&self) -> Option<ContentError> {
+        match self {
+            Self::Content(error @ (ContentError::BadTree | ContentError::BadFile)) => Some(*error),
+            _ => None,
+        }
+    }
+}
+
 /// A backend stores blobs. Chunking and checking are the same for all of them.
 #[async_trait]
 pub trait ContentStore: Send + Sync + 'static {
@@ -174,7 +185,7 @@ impl<'a, S: ContentStore + ?Sized> Chunks<'a, S> {
 
     async fn next(&mut self) -> Result<Option<Bytes>> {
         while let Some(part) = self.walk.next_part() {
-            let blob = self.store.get(part.id(), part.max_len()).await?;
+            let blob = get(self.store, part).await?;
             let blob = blob.ok_or(StoreError::Missing(part.id()))?;
             match part {
                 Part::Node(_) => self.walk.enter(blob)?,
@@ -213,21 +224,7 @@ pub async fn next_missing<S: ContentStore + ?Sized>(
     while places < limit
         && let Some(part) = walk.next_part()
     {
-        let is_here = match part {
-            Part::Node(_) => match is_good(store, part).await? {
-                Some(node) => {
-                    walk.enter(node)?;
-                    true
-                }
-                None => {
-                    walk.skip();
-                    false
-                }
-            },
-            Part::Chunk(_) if repair => is_good(store, part).await?.is_some(),
-            Part::Chunk(id) => store.has(id).await?,
-        };
-        if !is_here {
+        if !look_at(store, walk, part, repair).await? {
             places += 1;
             if seen.insert(part.id()) {
                 missing.push(part);
@@ -237,10 +234,66 @@ pub async fn next_missing<S: ContentStore + ?Sized>(
     Ok(missing)
 }
 
+/// Whether all blobs of a file are here, as far as `most` lookups can tell. `false` if one is not
+/// here, or if it takes more. With `repair`, a chunk that was damaged on disk is not here.
+///
+/// A tree can name one node any number of times, so a file whose blobs are all here can still take
+/// any number of lookups (decision D13).
+pub async fn is_all_here<S: ContentStore + ?Sized>(
+    store: &S,
+    content: &Content,
+    repair: bool,
+    most: u64,
+) -> Result<bool> {
+    let mut walk = Walk::new(content)?;
+    for _ in 0..most {
+        let Some(part) = walk.next_part() else {
+            return Ok(true);
+        };
+        if !look_at(store, &mut walk, part, repair).await? {
+            return Ok(false);
+        }
+    }
+    Ok(walk.next_part().is_none())
+}
+
+/// Whether the part that `walk` asked for is here. Enters a node that is, and skips one that is not.
+async fn look_at<S: ContentStore + ?Sized>(
+    store: &S,
+    walk: &mut Walk,
+    part: Part,
+    repair: bool,
+) -> Result<bool> {
+    Ok(match part {
+        Part::Node(_) => match is_good(store, part).await? {
+            Some(node) => {
+                walk.enter(node)?;
+                true
+            }
+            None => {
+                walk.skip();
+                false
+            }
+        },
+        Part::Chunk(_) if repair => is_good(store, part).await?.is_some(),
+        Part::Chunk(id) => store.has(id).await?,
+    })
+}
+
 /// A blob that is here and can be read as it was stored.
 async fn is_good<S: ContentStore + ?Sized>(store: &S, part: Part) -> Result<Option<Bytes>> {
-    match store.get(part.id(), part.max_len()).await {
+    match get(store, part).await {
         Err(StoreError::Content(ContentError::BadBlob(_))) => Ok(None),
+        blob => blob,
+    }
+}
+
+/// A blob of a file, or `None` if it is not here. One that is longer than its part can be, such as a
+/// chunk that the tree names as a node, is the record's fault. What is here was checked, so that is
+/// not a damaged copy.
+async fn get<S: ContentStore + ?Sized>(store: &S, part: Part) -> Result<Option<Bytes>> {
+    match store.get(part.id(), part.max_len()).await {
+        Err(StoreError::TooLarge(_)) => Err(ContentError::BadTree.into()),
         blob => blob,
     }
 }

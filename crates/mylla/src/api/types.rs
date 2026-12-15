@@ -111,6 +111,10 @@ pub struct FolderStatus {
     pub waiting_for_content: usize,
     /// Older versions whose content is not here yet.
     pub waiting_for_history: usize,
+    /// Files whose newest version can never be put together, and why: its record does not fit its
+    /// tree or its chunks. Only a new version mends that. Each is tried again after a start.
+    #[serde(default)]
+    pub bad: BTreeMap<String, String>,
     /// The conflict copies that are shown now.
     pub conflicts: Vec<String>,
     /// The bytes in this folder's content store, besides the files in its directory (decision

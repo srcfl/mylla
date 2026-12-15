@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use common::*;
 use mylla_core::{
-    chunk::Content,
+    chunk::{Content, ContentError},
     engine::{Effect, Engine, Event, Fetched, Link, MAX_OPS, WINDOW, WriteError, at_a_time},
     files::{Files, FilesChange},
     id::{DeviceId, Hash, OpId, VersionId},
@@ -931,6 +931,25 @@ mod content {
         // Some of it came, so whoever we asked is getting it as well.
         net.step(0, now, Event::Fetched(content("1"), Fetched::Some));
         assert_eq!(net.nodes[&0].engine.wake_at(), Some(now + 100));
+    }
+
+    /// No peer can help, and each try would cost as much as the first.
+    #[test]
+    fn a_content_with_a_wrong_record_is_not_asked_for_again() {
+        let (mut net, ..) = wrote("1");
+        fetches(&mut net);
+        let bad = Fetched::Bad(ContentError::BadTree);
+        net.step(0, 1_000, Event::Fetched(content("1"), bad));
+        let engine = &net.nodes[&0].engine;
+        let seen = (engine.has(&content("1")), engine.wanted(), engine.wake_at());
+        assert_eq!(seen, (false, 0, None));
+        let bad = BTreeMap::from([(path("a.md"), ContentError::BadTree)]);
+        assert_eq!(engine.bad(), bad);
+        // Not even from a peer that comes later.
+        net.up(0, 2_000, 3, 1);
+        net.step(0, 100_000, Event::Tick);
+        assert_eq!(fetches(&mut net), []);
+        assert_eq!(net.nodes[&0].engine.bad(), bad);
     }
 
     /// There can be many of them, and some may be gone for good.
