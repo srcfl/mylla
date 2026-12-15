@@ -32,6 +32,9 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | Q10 | How long do we keep old content? | Every device keeps the content of all versions, also of those that were replaced while it was away: it fetches them at the lowest priority. Nothing deletes content yet, and no phase in the plan builds it (PLAN section 9). Ops are kept forever in any case | The store only grows. Once deletion is built, the default is the spec's 90 days, with `retention_days` in the config and 0 for forever |
 | Q11 | How large may a file be? | 64 GiB | Not config: `MAX_FILE` in `crates/mylla-core/src/chunk.rs`. All members need the same value. A larger limit lets a peer make us hold a larger chunk list in memory |
 | Q12 | How long does the first write after a start wait for members that are not connected? | Up to 10 s, or 2 s without a relay and lookup (`Config::first_write_wait`) | A member that is switched off delays the first write of every start by this much. With a shorter wait, a device that went back to a backup forks its log more often, and then needs a new key |
+| Q13 | Can a folder's `.myllaignore` let `.env*`, `*.pem` or `.git` in? | No. Any member can write the rules, and one careless line would publish everyone's secrets. A file that has to sync needs another name | `ALWAYS` in `crates/mylla/src/fs/ignore.rs` |
+| Q14 | Do the folder's ignore rules apply to every device? | Yes. `.myllaignore` syncs like any other file, and the defaults `node_modules/`, `.DS_Store` and `target/` can be undone there. A list for one device alone does not exist yet | A local list would go in the config |
+| Q15 | How quickly do files react? | A burst of changes settles for 100 ms (at most 400 ms), all files are looked at every 10 minutes, an old file waits 1 s before it goes, conflict copies wait up to 10 s for a merge, and a device that joins with files waits up to 60 s for the folder's ops | Constants at the top of `crates/mylla/src/fs/mod.rs`, not config yet |
 
 ## Deviations from the spec
 
@@ -44,6 +47,8 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | §4.1: files under 16 KiB are one chunk | An empty file has no chunks | There is nothing to store or fetch |
 | §4.1: no limit on file size | At most 64 GiB (Q11) | It bounds the chunk list, which is held in memory, to 128 MiB |
 | §4.8: old versions lose their content after 90 days, and chunks are garbage collected | Nothing is deleted yet (Q10) | iroh-blobs cannot delete on demand, only on a timer. Not in the phase list |
+| §4.4: three-way merge of UTF-8 text under 2 MiB | Also at most 100,000 lines | It bounds the time of a merge without a clock, which every peer would stop at another point |
+| §4.4: the peer that first observes the fork merges | Each device that can write waits a random 0 to 500 ms, and merges if nobody has by then | No device can know that it saw the fork first. Two that merge anyway make the same version |
 | §4.4: appends to notes "merge cleanly" | We add a rule that keeps both insertions in note-like files | A standard three-way merge reports a conflict when two sides append at the same place. We tested it |
 | §4.2: version vectors of max `seq` | Log tips with a hash | A number alone cannot show that a log has forked, for example after a restored backup |
 | §4.1: `lamport` is not defined in detail | One more than the highest of the ops that an op builds on, checked by all peers | Otherwise, one device could win every conflict |

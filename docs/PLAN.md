@@ -48,7 +48,7 @@ Targets, not measurements. Each has a test or a script, and results go in `docs/
 | T3 | Zero lost writes and full convergence in the simulation: 1,000 seeds in CI, 10,000 before the PR | `sim` test, section 7 |
 | T4 | Zero lost writes when a real daemon is killed with `kill -9` during writes, 50 rounds | Process test |
 | T5 | An op is under 1 KiB without `why` | Encoding test: a move between two 100-byte names fits |
-| T6 | Restart with a warm index and 10,000 files: ready in under 5 s | `cargo test -p mylla --test index -- --ignored --nocapture` |
+| T6 | Restart with a warm index and 10,000 files: ready in under 5 s | `cargo test -p mylla --test fs -- --ignored --nocapture warm_start` |
 | T7 | Idle daemon: under 50 MB RSS, about 0% CPU | Script |
 | T8 | Pairing on a LAN: two commands, done within 3 s of entering the code | Integration test, in-memory and LAN |
 
@@ -59,6 +59,8 @@ T1 without the watcher, measured once on 2026-12-14 in a debug build, between tw
 A new device, measured three times in a release build on the same machine, where both ends share one disk: 10,000 ops took 0.7 s and their files of 2 KB 11 s (4 s in a file system in memory, measured once before requests were limited per device). A file of 500 MB took 4 s. All of it from two devices took 13 to 15 s. `cargo test --release -p mylla --test sync how_long -- --ignored --nocapture` repeats this.
 
 T6, measured once for the index alone, in a debug build with optimized dependencies: 1.1 s to open the index, check the signatures of 10,000 ops, work out the state and look at 10,000 files. The scan for new files is not in that number.
+
+T1 and T6 with files on disk, measured once on 2026-12-15 in a debug build on Linux, with two nodes in one process over loopback, each with a directory of its own. From a save of 4 KiB until the other directory had the file: p50 140 ms, p95 149 ms, max 154 ms for 100 saves. Most of that is the 100 ms that a burst of events has to settle. A warm start with 10,000 files, from opening the index until every file had been compared with the disk table, took 1.5 s. The first start, which read and imported them all and wrote 10,000 ops, took 13 s. `cargo test -p mylla --test fs -- --ignored --nocapture` repeats both.
 
 ## 3. Pinned versions
 
@@ -118,16 +120,20 @@ crates/mylla-core/         pure: no tokio, iroh, rusqlite, std::fs, std::net, cl
   src/member.rs            MemberSet, roles, cut-offs; later MemberRecord
   src/state.rs             oplog + version DAG: admit, draft, heads, merge base, digest
   src/project.rs           heads -> files on disk, conflict names
+  src/files.rs             the disk table: what a change on disk means, what to write, swaps, recovery
+  src/fork.rs              which versions to merge now, and the result as an op
   src/merge.rs             three-way merge, insert rule, blame, diff
   src/proto.rs             ALPN, messages, limits
   src/engine.rs            Event -> Effect
   tests/common/            devices, writes, contents and an op store for the tests
-  tests/sim/               simulation: engines, links, faults, checks
+  tests/files.rs           files on a directory in memory (tests/common/dir.rs)
+  tests/sim/               simulation: engines, links, disks, faults, checks
 crates/mylla/              library + the `mylla` binary
   src/store/               ContentStore trait; iroh.rs, mem.rs; transfer.rs, one blob over a stream
   src/index.rs             SQLite: op log, members, disk table, warm start
   src/sync/                Node and Folder; endpoint, connections, streams, fetching
-  src/fs/                  watcher, scanner, ignore, atomic swap
+  src/fs/                  Mount and its worker; dir.rs (no links, swaps), ignore.rs, watch.rs
+  src/merge.rs             runs the merges of a folder, also of one without a directory
   src/identity/            device key, presence, passkey relying party, certificates
   src/pair/                PAKE session, word list, rendezvous trait and implementations
   src/myllra/              Myllra trait, HTTP client, mock, bindings, summaries
@@ -267,11 +273,11 @@ impl FolderState {
 
 ### 5.3 Engine
 
-Built so far: ops and content. Files adds `Apply`, `Merge` and their results in the same way.
+Built so far: ops, content and files.
 
 ~~~rust
 impl<S: OpStore> Engine<S> {
-    pub fn new(state: FolderState, store: S, key: DeviceKey) -> Self;      // `state` is what `store` has
+    pub fn new(state: FolderState, files: Files, store: S, key: DeviceKey) -> Self;   // what `store` has
     pub fn step(&mut self, now_ms: u64, event: Event) -> Result<Vec<Effect>, S::Error>;
     pub fn write(&mut self, wall_ms: i64, write: LocalWrite) -> Result<(OpId, Vec<Effect>), WriteError<S::Error>>;
     pub fn wake_at(&self) -> Option<u64>;                                  // when it wants a Tick
@@ -289,26 +295,24 @@ pub enum Event {
     Members(MemberSet),
     Fetched(Content, Fetched),               // All | Some | Nothing
     Tick,
-    // To come, in Files:
-    Applied { path: RelPath, result: Applied },   // Done | Displaced(Content) | Blocked(reason)
-    Merged { job: MergeJob, result: MergeOutcome },
 }
 pub enum Effect {
     Send(Link, Msg),
     Close(Link),
     Fetch { content: Content, priority: Priority, writers: BTreeSet<DeviceId> },   // from all that are `ready`, also later
-    // To come, in Files:
-    Apply { path: RelPath, want: Option<Content>, expect: Option<Content> },
-    Merge(MergeJob),                         // base, ours, theirs as Content
 }
 /// In `op.rs`. Synchronous on purpose. Each call adds all or nothing, and returns only when it is
 /// durable (D8).
 pub trait OpStore {
     type Error;
     fn add_members(&mut self, members: &MemberSet) -> Result<(), Self::Error>;
-    fn append(&mut self, ops: &[SignedOp]) -> Result<(), Self::Error>;
+    /// The ops and what they changed in the disk table, both or neither.
+    fn save(&mut self, ops: &[SignedOp], files: &FilesChange) -> Result<(), Self::Error>;
+    fn append(&mut self, ops: &[SignedOp]) -> Result<(), Self::Error>;   // `save` without files
 }
 ~~~
+
+Files and merges are not events, but calls that answer at once with what to do next (5.8): `compare`, `found`, `plan`, `will_swap`, `swapped`, `came_out`, `recover`, `removed`, `next_merge` and `merged`. Each saves what it changed, ops and disk table together, before it returns.
 
 - **A link is not a device.** Two devices can have two links for a while, when both connect at once or one has not noticed that the old one is dead. Each link has its own record of what the other side has. At worst, an op goes twice.
 - **`write` says `Behind`** while a peer has told us of later ops by this device (D8). That does not end when the link breaks: the peer may be back in a second, and a write in between would fork the log. The caller waits for the ops and tries again. When it has waited for long enough, it calls `stop_waiting`, which forgets what peers have said that are gone by now. The cost: a member that lies about our log can stop our writes for as long as it is connected, and hold up one more when it has gone.
@@ -331,11 +335,11 @@ pub enum MergeOutcome { Clean(Vec<u8>), Conflict }
 pub fn merge3(path: &RelPath, base: &[u8], ours: &[u8], theirs: &[u8]) -> MergeOutcome;
 ~~~
 
-- Text means valid UTF-8, no NUL, under 2 MiB, for all three inputs. Anything else is a conflict.
-- Uses `similar::TextMerge`. A conflict region with an *empty* base range means that both sides only inserted there. In `.md`, `.markdown`, `.txt`, `.log`, `.org`, `.rst`, `.jsonl` and `.csv` files, we keep both insertions, with lines they share at the start or end kept once. In other files it stays a conflict, since two inserted lines can break JSON or code. The list is a protocol constant.
+- Text means valid UTF-8, no NUL, under 2 MiB and at most 100,000 lines, for all three inputs. Anything else is a conflict. The line limit bounds the time without a clock: two files of 100,000 short random lines take about 5 s.
+- Uses `similar::TextMerge`. A conflict region with an *empty* base range means that both sides only inserted there. In `.md`, `.markdown`, `.txt`, `.log`, `.org`, `.rst`, `.jsonl` and `.csv` files, we keep both insertions, with lines that they start with kept once. Lines that they end with are kept twice: in `- fix the roof` and `  owner: bob`, the second line belongs to each task. If one insertion holds all of the other, as after someone else's merge, only it is kept. In other files it stays a conflict, since two inserted lines can break JSON or code. The list is a protocol constant.
 - A file whose last line has no newline gives a non-empty base range and stays a conflict. Cover it with a test. Handling it better is optional.
 - No common ancestor, or its content is already removed by retention: conflict.
-- The peer that first sees the fork merges after a random wait of 0 to 500 ms. If two do it anyway, they produce the same `VersionId`. Readers never merge.
+- The peer that first sees the fork merges after a random wait of 0 to 500 ms. If two do it anyway, they produce the same `VersionId`. Readers never merge. A device that cannot merge now holds the conflict copies back for up to 10 s, since another one may merge, so that copies do not appear and go again. At most 16 versions of one path are looked at.
 - The result is a `Merge` op, with the daemon's agent as author. `blame` looks through it to the original writers. Only what `merge3` returns may go in one, unchanged (5.1).
 
 ### 5.5 Content store (`mylla::store`)
@@ -462,13 +466,21 @@ The owner in `Genesis` is the root. The records are a set that only grows, so th
 
 ### 5.8 Files (`mylla::fs`)
 
+What a change means and what has to be written is decided in `mylla_core::files`, which the simulation runs on directories in memory. `mylla::fs` does the reading and writing. `Mount::open(folder, path, options)` takes care of one folder's directory until it is closed, and a folder has at most one. Merges run in a task of their own (`mylla::merge`), so a folder that is only used through the API is merged too.
+
+- **Which directory.** Its inode is recorded once every file in it has been looked at. Another directory is refused, since all files would look deleted, unless `Options::has_moved` says that it was moved. Then the disk table is forgotten, and the files are compared with the folder's history as on a new device. The path has to lead to the same directory before each look and each write, or the mount stops.
 - **Size first:** check a file's size against `MAX_FILE` before `import`, and skip it with a reason in `status`. `import` itself stops only at the limit, and the 64 GiB it has stored by then stay, since nothing is deleted yet. The same goes for `write` in the agent API.
-- **Watcher:** a burst of events settles for 100 ms, with a cap of 400 ms so that T1 holds. A cheap rescan (size, mtime, inode) runs at start, when the watcher reports overflow, and every 10 minutes.
+- **Watcher:** `notify`, recursive, never following links. Changed places settle 100 ms after the last event, at most 400 ms after the first, so that T1 holds. An overflow, an error or more than 4,096 places mean a look at everything. A full look runs at the start and every 10 minutes, or every 10 s if the system cannot watch. Events below ignored paths are dropped, so a build in `target/` costs nothing.
+- **Looking:** list the places, compare the size, mtime, inode and executable bit with the disk table, and read what may have changed. Small files (up to 1 MiB) are read eight at a time, and all of them go to the engine in one call together with the files that are gone, so that a move becomes one op. A large file is read when it has not changed for 1 s, two at a time, together with the files that are gone and had its inode. A file is checked before and after it is read, and read again later if it changed. A listing can miss a file that is replaced at that moment, so a file only counts as gone after a look at its name.
 - **No echo:** the disk table records which versions each file shows, as `tree` gave them. Together they are the base of the next write (D2). When a new version has the same content as the file, only the table changes. Size, mtime, inode and the executable bit only tell that a file has to be looked at. It has changed if its hash *or* its executable bit differs from the recorded versions.
-- **Warm start:** `Index::may_have_changed` gives the known files that have to be read again. That includes files that were read within one step of the file system's clock after they were written (50 ms, or 2 s if it keeps whole seconds), since a second write in that step leaves the same mtime. So record the time *before* reading a file, and record it again after a check that found no change.
-- **Write:** temp file `.mylla~<random>` in the target's own directory, `fsync`, swap with `RENAME_EXCHANGE` (Linux) or `RENAME_SWAP` (macOS), `fsync` the directory, inspect what came out (D3). If the file system cannot swap, check and then rename, and say so in `status`.
-- **No escape:** open each directory part relative to the previous one without following symlinks.
-- **Moves:** a file that disappears and one that appears with the same inode and content in one burst become a `Move`. If unsure, use a delete and a put.
+- **Warm start:** the disk table is in the index, and `OpStore::save` stores it in the same transaction as the ops that a change made, so after a crash a change is never made twice or forgotten. A file that was read within one step of the file system's clock after it was written (50 ms, or 2 s if it keeps whole seconds) is read again, since a second write in that step leaves the same mtime. So the time is taken *before* a file is read.
+- **Write:** the content goes to `.mylla~new-<random>` in the target's own directory and is synced, and only then is it renamed to `.mylla~<random>`. A new file gets 0666 or 0777 minus the umask. A file that replaces another gets its permission bits, with the executable bit as the version says. Its mtime is set 100 ms back, so that it counts as known at once. Then the steps in `files.rs`: note the swap, check that the old file is still what the table says, swap with `RENAME_EXCHANGE` (Linux) or `RENAME_SWAP` (macOS), sync the directory, note it. A new file is renamed without replacing anything. If the file system cannot swap, three renames do it, and `status.can_swap` says so. The old file waits 1 s with the temporary name, in case a program still writes to it, and then becomes a version if it changed (D3), or goes. At most 64 small and 2 large files are written at a time.
+- **After a crash:** the swaps in the disk table are sorted out before anything else. Of the other temporary files, those that were not finished go, and so do those whose content an op has brought. Any other one stays and is listed in `status.left_over`, since it may be all that is left of someone's change.
+- **No escape:** the directory is opened once, and every path from there one part at a time, with `O_NOFOLLOW` and `O_DIRECTORY`. A file is opened with `O_NOFOLLOW | O_NONBLOCK` and must be a regular file. Links, pipes and devices are skipped with a reason, nothing below a link counts as deleted, and a version whose path goes through one is blocked.
+- **Ignored:** `.env*`, `*.pem` and `.git`, in any letter case, and no rule can let them in (D12). Unless a rule undoes them (`!target/`): `node_modules/`, `.DS_Store` and `target/`. The folder's own rules are in `.myllaignore` at its top, in the syntax of `.gitignore`, and sync like any other file. Only the first 64 KiB count. A device that joins uses the folder's rules before it looks at its own files, and waits if it cannot get them. Ignored files are left alone in both directions: not read, not written over, not deleted.
+- **Moves:** a file that disappears and one that appears with the same content in one look become a `Move`. If unsure, a delete and a put.
+- **Refused:** a reader's changes stay on its own disk and are listed in `status.refused`, and its files are not written over. A device that may have later ops of its own elsewhere waits up to 10 s for them before it writes (D8).
+- **Status:** ready or not, skipped files and why, temporary files that stay, blocked and refused files, bad lines in `.myllaignore`, whether the system tells us of changes, whether files can swap, and why the mount stopped.
 
 ### 5.9 Agent API
 
@@ -542,9 +554,11 @@ After healing, each run checks:
 
 `MYLLA_SIM_SEED=<n> cargo test -p mylla-core --test sim` replays one run. `MYLLA_SIM_SEEDS=<n>` tries that many seeds. A bug that it finds gets a small test of its own with the fix. A change to the simulation gives every seed another meaning, so the list of seeds in D20, `seeds.txt`, starts in the Sim phase. The in-memory disk and the real one pass the same test suite, so that the mock stays honest.
 
-Built so far, in Core and Sync: four real engines write, merge and fetch content. Links are ordered, as in QUIC, but break at any time, and each end notices that on its own. Devices split up, crash between storing and sending, go back to a backup, lose files from their store, are removed or made readers, and get new keys. Ops that arrive in any order are in `tests/state.rs`. Still without files on disk, which come in Files. A test run tries 100 seeds. Each run checks that every device ends up with the content of the whole history, not only of the latest versions. 10,000 seeds passed on 2026-12-14, in 15 minutes in a release build.
+Built so far, in Core and Sync: four real engines write, merge and fetch content. Links are ordered, as in QUIC, but break at any time, and each end notices that on its own. Devices split up, crash between storing and sending, go back to a backup, lose files from their store, are removed or made readers, and get new keys. Ops that arrive in any order are in `tests/state.rs`. A test run tries 100 seeds. Each run checks that every device ends up with the content of the whole history, not only of the latest versions. 10,000 seeds passed on 2026-12-14, in 15 minutes in a release build.
 
 It also checks that no more content is on its way than there are turns, and that a device that was told of later ops of its own does not write before it has them, unless it has waited for long enough.
+
+In Files, each device got a directory in memory: one ignores letter case, as on a Mac, and one keeps no executable bit. People save, delete and move files and directories there at any time, also between the steps of a swap, and a restart can come between any two steps. After healing, each run also checks that every device shows the folder's files, and that no temporary file is left that nobody knows of. A reader's own changes stay on its disk and are not checked. 5,000 seeds passed on 2026-12-15, in 7 minutes in a release build. Found this way: a device could claim that a content was here when it settled a conflict, a moved file and a name in its way could wait for each other forever, and devices whose file system keeps no executable bit disagreed about it.
 
 Found by the simulation in Sync, each with a test of its own now: ops that build on a late op of a reader waited forever, if only the reader had it. The two sides of a forked log could each wait for the other. The rule for which ops are late was not quite the same in the two places that had it.
 
@@ -588,5 +602,9 @@ If time runs short, cut in this order: Git export, leases, `purge`, LAN discover
 - **A lying member can stop our writes** for as long as it is connected, by claiming to have later ops of ours (5.3). Each time that it comes and goes, it can also hold up one write for 10 s. The alternative is to fork our own log after a restored backup. The log shows which device it is, and the owner can remove it.
 - **Who may connect is checked after the handshake.** A stranger costs us a handshake each time, and nothing limits how many. It learns that this device speaks `mylla/0`, and nothing about folders.
 - **Ops can come twice.** A new device that is connected to several others gets the ops from each of them. A blob only comes twice if a device went silent or took more than 10 s for it, and then sent it after all.
+- **A replaced file is a new file.** The swap gives it a new inode. Hard links to it break, and extended attributes and ACLs are lost. Permission bits and the executable bit stay.
+- **Late writes to a replaced file.** A program that still writes into the old file more than 1 s after Mylla replaced it writes into a file that is gone. Before that, the write is kept (D3). Between the last look at the old file and its removal there are microseconds in which a save would be lost. Editors that save into a new file and rename it are safe.
+- **macOS is not tested yet.** The code has the paths for it (`RENAME_SWAP`, names in decomposed form, names that differ only in letter case, FSEvents through `notify`), but only Linux has run it. A directory that is renamed only in letter case on a Mac is not seen as a move.
+- **inotify needs one watch per directory.** If the system limit is reached, Mylla looks at everything every 10 s and says so in `status`.
 - **Members are trusted.** A member can write a script into the folder that someone else runs. Mylla shows who did it, but does not prevent it.
 - **8 GB build machine.** Two build jobs, and heavy tests one at a time.

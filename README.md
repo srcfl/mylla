@@ -29,7 +29,7 @@ cargo test
 
 The tests use no network outside the machine. A few that take longer or need the internet only run when asked for, with `cargo test -- --ignored`.
 
-There is no `mylla` command yet. So far, there is chunking, the content store, the signed op log with its version history, the index that brings a folder back after a restart, and sync: devices that are members of a folder get each other's ops and content, live and after they were apart. Nothing is written to a real folder yet. See [docs/PLAN.md](docs/PLAN.md) for the phases.
+There is no `mylla` command yet. So far, there is chunking, the content store, the signed op log with its version history, the index that brings a folder back after a restart, sync: devices that are members of a folder get each other's ops and content, live and after they were apart, and files: a folder lives in a directory, where saved files become versions and versions from others appear, with merges and conflict copies when two changed the same file. There is no way yet to start it outside of the tests. See [docs/PLAN.md](docs/PLAN.md) for the phases.
 
 ## License
 
