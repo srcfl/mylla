@@ -1144,6 +1144,45 @@ async fn a_restore_does_not_replace_a_change_that_nobody_saw() {
     a.stop().await;
 }
 
+/// One op names at most 16 versions. Writes that did not see each other can leave more, all with the
+/// same content and shown as one file. A write or a restore that saw them all is made in steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_over_many_versions_of_a_file_is_made() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    let blind = WriteRequest {
+        caller: Caller {
+            session: None,
+            client: None,
+        },
+        ..write("n.md", "same\n", "")
+    };
+    for _ in 0..20 {
+        a.client.write(&blind).await.unwrap();
+    }
+    let seen = a.client.read(&read("n.md", "s")).await.unwrap();
+    assert_eq!(seen.base.len(), 20);
+    let reply = a.client.write(&write("n.md", "new\n", "s")).await.unwrap();
+    assert_eq!(reply.outcome, Outcome::Written, "{reply:?}");
+
+    for _ in 0..20 {
+        a.client.write(&blind).await.unwrap();
+    }
+    let restore = RestoreRequest {
+        target: target("n.md"),
+        caller: caller("s"),
+        version: "v1".into(),
+        why: None,
+        base: None,
+        force: false,
+    };
+    let reply = a.client.restore(&restore).await.unwrap();
+    assert_eq!(reply.outcome, Outcome::Written, "{reply:?}");
+    let log = a.client.log(&target("n.md")).await.unwrap();
+    assert_eq!(log.base.len(), 1);
+    a.stop().await;
+}
+
 /// A daemon stops while an agent watches.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_watch_does_not_keep_the_server_up() {

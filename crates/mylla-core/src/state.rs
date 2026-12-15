@@ -547,6 +547,12 @@ impl FolderState {
         self.remember_dropped(op.writer, tip);
     }
 
+    /// Forgets that a later op of a writer was dropped. If this device is the writer, it can go on
+    /// with its log, and that forks the log if the op exists.
+    pub(crate) fn forget_dropped(&mut self, writer: DeviceId) {
+        self.dropped.remove(&writer);
+    }
+
     fn remember_dropped(&mut self, writer: DeviceId, tip: Tip) {
         // Bounded, since anyone can make keys.
         if self.members.get(writer).is_some() || self.dropped.len() < MAX_HELD {

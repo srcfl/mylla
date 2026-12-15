@@ -322,18 +322,40 @@ impl<S: OpStore> Engine<S> {
     }
 
     /// Makes an op of a change on this device. The content has to be in the content store already.
+    ///
+    /// One op names at most [`Op::MAX_PARENTS`] versions. If the base has more, the same change is
+    /// made in steps: the first op names 16 of them, and each one after it the version before it
+    /// and up to 15 more (docs/PLAN.md, 5.2). Returns the last op.
     pub fn write(
         &mut self,
         wall_ms: i64,
         write: LocalWrite,
     ) -> Result<(OpId, Vec<Effect>), WriteError<S::Error>> {
         self.can_write()?;
+        // Each step looks up its own, so look at all of them first. Then all steps or none are made.
+        for id in &write.base {
+            if self.state.version(id).is_none() {
+                return Err(DraftError::UnknownVersion(*id).into());
+            }
+        }
         let content = write.kind.content().copied();
-        let (id, changes) = self.sign(wall_ms, write)?;
-        content.inspect(|content| self.imported(content));
-        let stored = self.applied(changes, FilesChange::default(), None);
-        stored.map_err(WriteError::Store)?;
-        Ok((id, self.finish()))
+        let (first, rest) = write.base.split_at(write.base.len().min(Op::MAX_PARENTS));
+        let mut steps = rest.chunks(Op::MAX_PARENTS - 1);
+        let mut base = first.to_vec();
+        loop {
+            let step = LocalWrite {
+                base,
+                ..write.clone()
+            };
+            let (id, changes) = self.sign(wall_ms, step)?;
+            content.inspect(|content| self.imported(content));
+            let stored = self.applied(changes, FilesChange::default(), None);
+            stored.map_err(WriteError::Store)?;
+            let Some(more) = steps.next() else {
+                return Ok((id, self.finish()));
+            };
+            base = [&[self.state.made(&id)], more].concat();
+        }
     }
 
     /// Whether this device can go on with its log now.
@@ -384,11 +406,13 @@ impl<S: OpStore> Engine<S> {
         Ok((id, changes))
     }
 
-    /// Forgets what devices that are gone have said about later ops of ours. Nobody can tell when
-    /// they will be back, so call this when a [`write`](Self::write) has waited for long enough. If
-    /// it was true, the write forks the log (decision D8).
+    /// Forgets what devices that are gone have said about later ops of ours, and later ops of ours
+    /// that came when there was no room for them. Nobody can tell when they will be back, so call
+    /// this when a [`write`](Self::write) has waited for long enough. If they exist, the write
+    /// forks the log (decision D8).
     pub fn stop_waiting(&mut self) {
         self.claims.clear();
+        self.state.forget_dropped(self.key.id());
     }
 
     fn up(&mut self, link: Link, device: DeviceId) {

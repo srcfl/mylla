@@ -276,6 +276,29 @@ fn the_largest_ops_fit_in_a_message() {
     assert!(longest > MAX_MSG / 2, "{longest}");
 }
 
+/// One op names at most 16 versions. A write that saw more is made of several.
+#[test]
+fn a_write_over_many_versions_is_made_in_steps() {
+    let mut net = Net::new(&writers(1), &[0]);
+    let node = net.nodes.get_mut(&0).unwrap();
+    // Writes that did not see each other, with the same content or not.
+    for i in 0..40 {
+        let write = local_write(0, put("a.md", &(i % 2).to_string()), Vec::new());
+        node.engine.write(NOON, write).unwrap();
+    }
+    let seen = heads(node.state(), &put("a.md", ""));
+    assert_eq!(seen.len(), 40);
+    let write = local_write(0, put("a.md", "x"), seen);
+    let (id, _) = node.engine.write(NOON, write).unwrap();
+    let state = node.engine.state();
+    assert_eq!(heads(state, &put("a.md", "")), [state.made(&id)]);
+    // The first op names 16 versions, and each one after it the version before it and 15 more.
+    let history = state.history(&path("a.md"));
+    let parents = history.iter().take(3).map(|entry| entry.op.parents.len());
+    assert_eq!(parents.collect::<Vec<_>>(), [10, 16, 16]);
+    assert_eq!(net.disk(0).ops.len(), 43);
+}
+
 #[test]
 fn two_links_to_the_same_device_do_no_harm() {
     let mut net = Net::new(&writers(2), &[0, 1]);
@@ -570,6 +593,32 @@ mod a_restored_backup {
         net.step(0, 0, Event::Msg(link, msg));
         net.nodes.get_mut(&0).unwrap().engine.stop_waiting();
         assert!(behind(write(&mut net)));
+    }
+
+    /// A later op of ours came, but there was no room for it or no program to read it. The peer
+    /// that had it may never send it again, so a write that has waited long enough forks the log
+    /// (decision D8), as it would for a peer that has gone.
+    #[test]
+    fn a_dropped_op_of_ours_is_waited_for_until_nobody_wants_to() {
+        let mut net = Net::new(&writers(2), &[0]);
+        net.up(0, 0, 1, 1);
+        let mut backup = Device::new(0, &writers(2));
+        let first = backup.write(put("a.md", "1"));
+        let mut newer = backup.draft(put("a.md", "2"), &[]).unwrap();
+        newer.v = Op::VERSION + 1;
+        let newer = backup.key.sign(&newer);
+        net.step(0, 0, Event::Msg(Link(1), Msg::Ops(vec![first, newer])));
+        let write = |net: &mut Net| {
+            let node = net.nodes.get_mut(&0).unwrap();
+            let write = local_write(0, put("b.md", "3"), vec![]);
+            node.engine.write(NOON, write).map(drop)
+        };
+        assert!(matches!(
+            write(&mut net),
+            Err(WriteError::Draft(DraftError::Behind))
+        ));
+        net.nodes.get_mut(&0).unwrap().engine.stop_waiting();
+        write(&mut net).unwrap();
     }
 
     #[test]
