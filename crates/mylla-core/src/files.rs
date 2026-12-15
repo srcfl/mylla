@@ -359,6 +359,50 @@ impl<S: OpStore> Engine<S> {
         &self.refused
     }
 
+    /// Files that show a change that no longer counts, such as one by a device that was removed
+    /// after this one had written it: see [`is_held`](Self::is_held).
+    pub fn held(&self) -> Vec<RelPath> {
+        let entries = self.files.entries.values();
+        entries
+            .filter(|entry| self.is_held(entry))
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    /// The names in the folder that held files keep off the disk: one with the name of a held file
+    /// in another case or form, or one that would need a directory where a held file is, or the
+    /// other way round. Also those that a file keeps out which waits for a held one: one that was
+    /// moved to the name of a held file stays where it was (decision D7). They come once the held
+    /// file is saved or deleted.
+    pub fn kept_out(&self) -> Vec<RelPath> {
+        let tree = self.state.tree();
+        let stays = self.files.entries.values();
+        let stays = stays.filter(|entry| tree.get(&entry.path) != Some(&entry.versions));
+        let stays = stays.map(|entry| fold(entry.path.as_str())).collect();
+        let out = tree.into_keys();
+        let out = out.filter(|name| !self.files.entries.contains_key(name));
+        out.filter(|name| in_the_way(&stays, name)).collect()
+    }
+
+    /// Whether a file shows only versions that no longer count, and no version that counts builds
+    /// on them. Then the plan neither writes over it nor removes it: a device that is removed, or
+    /// made a reader, takes nothing off the disks of the others (OPEN-QUESTIONS Q21). Whoever saves
+    /// the file makes it a change of this device, on top of what it showed (decision D2). Whoever
+    /// deletes it lets the folder's version come back.
+    fn is_held(&self, entry: &DiskEntry) -> bool {
+        let state = &self.state;
+        let is_void = |id: &VersionId| state.version(id).is_some() && !state.counts(id);
+        if entry.versions.is_empty() || !entry.versions.iter().all(is_void) {
+            return false;
+        }
+        let heads = state.heads(&self.path_of(entry));
+        let builds_on = |head: &&Version| {
+            let mut shown = entry.versions.iter();
+            shown.any(|id| state.merge_base(&head.id, id) == Some(*id))
+        };
+        !heads.iter().any(builds_on)
+    }
+
     /// Compares what is on disk at and below `places` with what we know. An empty place is the whole
     /// folder. Names that cannot be in a folder are left out.
     pub fn compare(&self, places: &BTreeSet<String>, listing: &Listing) -> Suspects {
@@ -551,6 +595,13 @@ impl<S: OpStore> Engine<S> {
         mut gone: BTreeMap<RelPath, DiskEntry>,
         mut new: BTreeMap<RelPath, New>,
     ) {
+        // A held file that is gone was a change that does not count: it needs no op, and the
+        // folder's version comes back.
+        let held = gone.iter().filter(|(_, entry)| self.is_held(entry));
+        for name in held.map(|(name, _)| name.clone()).collect::<Vec<_>>() {
+            gone.remove(&name);
+            work.files.forget(&mut self.files, &name);
+        }
         // All names of the files that belong to another path than their name says.
         let mut copies = BTreeMap::<RelPath, Vec<RelPath>>::new();
         for entry in self.files.entries.values().filter(|_| !gone.is_empty()) {
@@ -809,6 +860,9 @@ impl<S: OpStore> Engine<S> {
             }
             let content = version.content.expect("it is a file");
             let before = self.files.entries.get(name);
+            if before.is_some_and(|before| self.is_held(before)) {
+                continue;
+            }
             // A file that was there before the folder can have the right text and still not be
             // executable.
             let is_right = before.is_some_and(|before| {
@@ -842,7 +896,7 @@ impl<S: OpStore> Engine<S> {
         }
         for entry in leaving {
             let path = self.path_of(&entry);
-            if skip(&entry.path).is_some() || skip_all(&path) {
+            if skip(&entry.path).is_some() || skip_all(&path) || self.is_held(&entry) {
                 continue;
             }
             // A file that was moved is there under the new name before the old one goes (decision

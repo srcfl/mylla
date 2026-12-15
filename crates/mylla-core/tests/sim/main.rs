@@ -1431,16 +1431,50 @@ impl World {
             (name.clone(), (ids.clone(), content))
         });
         let expected: BTreeMap<_, _> = expected.collect();
-        for (name, file) in &expected {
+        // A file that shows a change which stopped counting stays as it is (Q21).
+        let held: BTreeSet<_> = engine.held().into_iter().collect();
+        for name in &held {
+            let entry = &engine.files().entries[name];
+            let versions = entry.versions.iter();
+            assert!(
+                versions
+                    .map(|id| engine.state().version(id).unwrap())
+                    .all(|v| {
+                        let ops = v.ops.iter().map(|op| engine.state().entry(op).unwrap());
+                        ops.into_iter().all(|op| !op.counts)
+                    }),
+                "{name:?} on device {i} is held, but counts"
+            );
+            seen.push("file held");
+        }
+        let out: BTreeSet<_> = engine.kept_out().into_iter().collect();
+        if !out.is_empty() {
+            seen.push("held file in the way");
+        }
+        let here = |name: &&RelPath| !held.contains(*name) && !out.contains(*name);
+        for (name, file) in expected.iter().filter(|(name, _)| here(name)) {
             assert_eq!(on_disk.get(name), Some(file), "{name:?} on device {i}");
         }
         let temps = dir.temps();
         let names: Vec<_> = dir.files.keys().collect();
         let paths: Vec<_> = tree.keys().collect();
+        let shown = tree
+            .keys()
+            .filter(here)
+            .chain(&held)
+            .collect::<BTreeSet<_>>();
+        // A file that was moved to a name that a held file keeps out stays where it was until
+        // then (decision D7).
+        let waiting = on_disk.keys().filter(|name| !shown.contains(name));
+        let waiting: Vec<_> = waiting.collect();
+        assert!(
+            waiting.is_empty() || !held.is_empty(),
+            "{waiting:?} on device {i}"
+        );
         assert_eq!(
             dir.files.len(),
-            tree.len() + temps.len(),
-            "{names:?} {paths:?} on device {i}"
+            shown.len() + waiting.len() + temps.len(),
+            "{names:?} {paths:?} {held:?} on device {i}"
         );
         if !temps.is_empty() {
             assert!(*was_restored, "{temps:?} on device {i}");
@@ -1538,6 +1572,7 @@ fn devices_agree_and_no_write_is_lost() {
         "large file",
         "empty directory in the way",
         "collected",
+        "file held",
     ] {
         let count = total.get(trouble).copied().unwrap_or_default();
         assert!(u64::from(count) > seeds / 50, "too kind: {total:?}");

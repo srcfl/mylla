@@ -799,6 +799,39 @@ mod steps {
         assert_eq!(a.engine.store().ops.len(), 5);
     }
 
+    /// A change by a device that was removed before the others heard of it does not count, and it
+    /// stays on their disks all the same, until someone there saves or deletes the file
+    /// (OPEN-QUESTIONS Q21).
+    #[test]
+    fn a_change_that_stopped_counting_stays_on_disk() {
+        let [mut a, mut b] = two_with("a.md", "1");
+        b.dir.write("a.md", "2");
+        b.dir.write("b.md", "late");
+        b.dir.write("c.md", "late too");
+        b.look();
+        sync(&mut a, &mut b);
+        a.apply();
+        let mut members = writers(2);
+        members.remove(key(1).id(), None);
+        let Ok(_) = a.engine.step(0, Event::Members(members));
+        assert_eq!(a.engine.held(), [path("a.md"), path("b.md"), path("c.md")]);
+        assert_eq!(a.engine.state().tree().len(), 1);
+        assert_eq!(a.plan(), []);
+        assert_eq!(a.look(), []);
+        let texts = [("a.md", "2"), ("b.md", "late"), ("c.md", "late too")];
+        assert_eq!(a.texts(), texts);
+        // Deleted, the folder's version comes back, or none: no op.
+        a.dir.remove("a.md");
+        a.dir.remove("b.md");
+        assert_eq!(a.look(), []);
+        // Saved, it is a change of this device.
+        a.dir.write("c.md", "kept");
+        assert_eq!(kinds(&a.look()), [&put("c.md", "kept")]);
+        a.apply();
+        assert_eq!(a.texts(), [("a.md", "1"), ("c.md", "kept")]);
+        assert_eq!(a.engine.held(), []);
+    }
+
     /// Large files have their own limit, so that the small ones do not wait for them.
     #[test]
     fn large_files_do_not_hold_up_small_ones() {
