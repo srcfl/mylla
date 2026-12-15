@@ -32,7 +32,7 @@ The tests use no network outside the machine and no Myllra server. A few that ta
 
 ## Try it: two daemons on one machine
 
-One binary is both the daemon and the command that talks to it. Each daemon has a home directory with its key, its folders and the socket of its API (`~/.local/share/mylla` unless `--home` or `MYLLA_HOME` says otherwise). Here, two daemons, `alice` and `bob`, stand for two laptops. Instead of a Myllra server, their channels are files in a shared directory (`myllra = "file://..."`). That is for trying Mylla only: anyone who can write in that directory can post as anyone.
+One binary is both the daemon and the command that talks to it. Each daemon has a home directory with its key, its folders and the socket of its API (`~/.local/share/mylla` unless `--home` or `MYLLA_HOME` says otherwise). A home is for one agent: its key is bound as that agent, and a daemon that Myllra names as another agent does not start there. Here, two daemons, `alice` and `bob`, stand for two laptops. Instead of a Myllra server, their channels are files in a shared directory (`myllra = "file://..."`). That is for trying Mylla only: anyone who can write in that directory can post as anyone. `file://` or `off` in the config wins over `MYLLRA_URL`, so the demo never posts to a real server, whatever your shell has set.
 
 ```sh
 cargo build
@@ -88,8 +88,8 @@ With a real Myllra server, leave out `myllra`, `relay`, `lookup` and `listen`, a
 |---|---|
 | `mylla daemon [--seed]` | Runs the daemon. A seed keeps folders without directories |
 | `mylla share <dir> [--channel <ch>]` | Shares a directory and prints a `mylla:` ticket. With a channel, the ticket and this device's binding are posted there, and the channel's bindings decide who is a member |
-| `mylla join <ticket> [<dir>]` | Joins a folder. With `-`, the ticket is read from standard input, so it need not be on a command line |
-| `mylla status` | Per folder: in sync or not, and why not; members, connected directly or through a relay; conflict copies; files that are skipped, held or refused |
+| `mylla join <ticket> [<dir>] [--existing]` | Joins a folder into a new or empty directory; without one, a new directory with the folder's name in the current one. Files that are in the directory already would go to every member, so they are refused unless `--existing` says that they may. With `-`, the ticket is read from standard input, so it need not be on a command line |
+| `mylla status` | Per folder: in sync or not, and why not (a change on disk that is not in the folder yet counts); members, connected directly or through a relay; conflict copies; files that are skipped, held or refused |
 | `mylla list [<prefix>]` | The files, with conflict copies |
 | `mylla log <path>` | Every version: who (agent and person), which session, exact or best effort, why |
 | `mylla why <path>` | The last change and its reason |
@@ -114,7 +114,7 @@ curl -s --unix-socket $sock -H "$json" http://mylla/v0/write \
 curl -sN --unix-socket $sock http://mylla/v0/watch      # server-sent events, one per change
 ```
 
-`POST /v0/` with `read`, `write`, `list`, `log`, `why`, `diff`, `blame`, `restore`, `share` or `join`, and `GET /v0/status` and `/v0/watch`. A write builds on what its session read last, or on the versions in `base`, so a change that came in meanwhile is merged rather than overwritten. Name a `session`: without one, nothing a caller read is remembered, and a write without `base` keeps both versions if the file changed. The answer says `written`, `merged` or `conflict`, and names any conflict copy. `"content": null` deletes. Text that looks like a token or a private key is refused with `secret_in_text`, unless `"force": true`. Files that the folder ignores, such as `.env*` and `*.pem`, are refused with `ignored`. Every write records the agent, its person, the session and the client exactly.
+`POST /v0/` with `read`, `write`, `list`, `log`, `why`, `diff`, `blame`, `restore`, `share` or `join`, and `GET /v0/status` and `/v0/watch`. A write builds on what its session read last, or on the versions in `base`, so a change that came in meanwhile is merged rather than overwritten. Name a `session`: without one, nothing a caller read is remembered, and a write without `base` keeps both versions if the file changed. The answer says `written`, `merged` or `conflict`, and names any conflict copy. `"content": null` deletes. Text that looks like a token or a private key is refused with `secret_in_text`, unless `"force": true`. Files that the folder ignores, such as `.env*` and `*.pem`, are refused with `ignored`. `join` refuses a directory that has files with `not_empty`, unless `"existing": true`. Every write records the agent, its person, the session and the client exactly.
 
 For an MCP client, add the server `mylla mcp`. It has the tools `status`, `list`, `read`, `write`, `delete`, `log`, `why`, `diff`, `blame`, `restore` and `watch`, and takes the session from `--session` or `MYLLRA_SESSION`, or makes one of its own.
 
