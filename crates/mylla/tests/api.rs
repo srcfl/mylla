@@ -19,7 +19,11 @@ use mylla::{
     identity,
     myllra::{Identity, Local, Message, Myllra, MyllraError, record::Record},
 };
-use mylla_core::{id::DeviceId, member::Role};
+use mylla_core::{
+    id::{DeviceId, OpId},
+    member::Role,
+    op::Tip,
+};
 use tempfile::TempDir;
 use tokio::{task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
@@ -69,11 +73,18 @@ impl Device {
     }
 
     async fn start_with(options: Options) -> Self {
+        Self::start_with_config(options, "").await
+    }
+
+    /// With more lines in the config.
+    async fn start_with_config(options: Options, more: &str) -> Self {
         let dir = tempdir();
         let home = dir.path().join("home");
         fs::create_dir(&home).unwrap();
-        let config = "relay = \"off\"\nlookup = \"off\"\nlisten = \"127.0.0.1:0\"\n\
-                      poll_secs = 1\nsummary_secs = 1\nmyllra = \"off\"\n";
+        let config = format!(
+            "relay = \"off\"\nlookup = \"off\"\nlisten = \"127.0.0.1:0\"\n\
+             poll_secs = 1\nsummary_secs = 1\nmyllra = \"off\"\n{more}"
+        );
         fs::write(home.join("config.toml"), config).unwrap();
         let daemon = Daemon::start(&home, options).await.unwrap();
         let stop = CancellationToken::new();
@@ -101,6 +112,22 @@ impl Device {
         self.dir.path().join("home")
     }
 
+    /// How far this device has read the channel of a folder.
+    fn cursor(&self, folder: &str) -> Option<i64> {
+        let meta = self.home().join("folders").join(folder).join("folder.toml");
+        let meta = fs::read_to_string(meta).ok()?;
+        let line = meta.lines().find_map(|line| line.strip_prefix("cursor = "));
+        line?.parse().ok()
+    }
+
+    /// Waits until this device has read the channel of a folder up to message `id`.
+    async fn has_read(&self, folder: &str, id: i64) {
+        until("the channel is read", || async {
+            self.cursor(folder).is_some_and(|cursor| cursor >= id)
+        })
+        .await;
+    }
+
     async fn status_of_folder(&self) -> mylla::api::types::FolderStatus {
         let mut status = self.client.status().await.unwrap();
         status.folders.remove(0)
@@ -119,6 +146,12 @@ impl Device {
         self.daemon.close().await;
         drop(self.dir);
     }
+}
+
+/// The id of the last message in a channel.
+fn last_message(channels: &Path, channel: &str) -> i64 {
+    let posts = fs::read_to_string(channels.join(format!("{channel}.jsonl"))).unwrap_or_default();
+    posts.lines().count() as i64
 }
 
 /// Channels in a directory, posting as `name`.
@@ -250,6 +283,7 @@ async fn two_daemons_share_a_folder_through_a_channel() {
     let join = JoinRequest {
         ticket: shared.ticket.clone(),
         path: Some(b.files.display().to_string()),
+        existing: false,
     };
     let joined = b.client.join(&join).await.unwrap();
     assert_eq!(joined.folder, shared.folder);
@@ -586,6 +620,7 @@ async fn a_directory_is_in_one_folder_only() {
     let join = |path: PathBuf| JoinRequest {
         ticket: ticket.clone(),
         path: Some(path.display().to_string()),
+        existing: false,
     };
     let error = b.client.join(&join(b.home().join("x"))).await.unwrap_err();
     assert_eq!(error.code(), "invalid", "{error}");
@@ -630,6 +665,169 @@ async fn a_directory_is_in_one_folder_only() {
     b.stop().await;
 }
 
+/// A ticket can come from anyone. Joining never sends what was in the directory before to the
+/// folder's members, unless the caller says so, and a join that fails leaves nothing behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_sends_the_files_that_were_there_only_if_asked() {
+    let channels = tempdir();
+    let a = Device::start("mallory", Some(channels.path())).await;
+    let b = Device::start("bob", Some(channels.path())).await;
+    let ticket = a.share(Some("team")).await;
+    fs::write(b.files.join("id_test"), "PRIVATE KEY MATERIAL\n").unwrap();
+    let join = |path: &Path, existing| JoinRequest {
+        ticket: ticket.clone(),
+        path: Some(path.display().to_string()),
+        existing,
+    };
+    let error = b.client.join(&join(&b.files, false)).await.unwrap_err();
+    assert_eq!(error.code(), "not_empty", "{error}");
+    assert!(b.client.status().await.unwrap().folders.is_empty());
+    assert_eq!(fs::read_dir(b.home().join("folders")).unwrap().count(), 0);
+    let kept = fs::read_to_string(b.files.join("id_test")).unwrap();
+    assert_eq!(kept, "PRIVATE KEY MATERIAL\n");
+
+    // A join that fails after it made the directory takes it away again.
+    let id = ticket
+        .parse::<mylla::ticket::Ticket>()
+        .unwrap()
+        .genesis
+        .id();
+    let taken = b.home().join("folders").join(id.to_string());
+    fs::create_dir_all(&taken).unwrap();
+    fs::write(taken.join("folder.toml"), "").unwrap();
+    let new = b.dir.path().join("new");
+    let error = b.client.join(&join(&new.join("deeper"), false)).await;
+    assert_eq!(error.unwrap_err().code(), "conflict");
+    assert!(!new.exists());
+    fs::remove_dir_all(&taken).unwrap();
+
+    // Bob says that they may go.
+    b.client.join(&join(&b.files, true)).await.unwrap();
+    until("bob's file is at the owner's", || async {
+        content(&a.client, "id_test").await.is_some()
+    })
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// Names that Myllra never confirmed vouch for nothing: a write made under them is unverified,
+/// here as on every other device, and they do not stick once Myllra has answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_myllra_never_confirmed_vouch_for_nothing() {
+    let channels = tempdir();
+    let unsure = Unsure {
+        local: local(channels.path(), "bob"),
+        failures: Mutex::new(3),
+    };
+    let options = Options {
+        myllra: Some(Arc::new(unsure)),
+        ..Options::default()
+    };
+    // Names that sort after the ones that Myllra gives.
+    let b = Device::start_with_config(options, "agent = \"zz-config\"\nperson = \"zz\"\n").await;
+    let ticket: mylla::ticket::Ticket = b.share(Some("team")).await.parse().unwrap();
+    let folder = ticket.genesis.id().to_string();
+    b.client
+        .write(&write("early.md", "x\n", "s"))
+        .await
+        .unwrap();
+    let early = b.client.why(&target("early.md")).await.unwrap();
+    assert_eq!(early.agent, "zz-config", "Myllra answered too soon");
+    assert!(!early.verified, "{early:?}");
+
+    until("bob is bound as himself", || async {
+        let posts = fs::read_to_string(channels.path().join("team.jsonl")).unwrap_or_default();
+        posts.contains("agent=bob-claude")
+    })
+    .await;
+    b.has_read(&folder, last_message(channels.path(), "team"))
+        .await;
+    let status = b.status_of_folder().await;
+    let me = status.members.iter().find(|m| m.is_me).unwrap();
+    assert_eq!(
+        (me.agent.as_str(), me.person.as_str()),
+        ("bob-claude", "bob")
+    );
+    b.client
+        .write(&write("later.md", "y\n", "s"))
+        .await
+        .unwrap();
+    let later = b.client.why(&target("later.md")).await.unwrap();
+    assert_eq!(later.agent, "bob-claude");
+    assert!(later.verified, "{later:?}");
+    assert!(!b.client.why(&target("early.md")).await.unwrap().verified);
+    // A file saved on disk is his too, though the folder was made before Myllra answered.
+    fs::write(b.files.join("saved.md"), "z\n").unwrap();
+    until("the saved file is in the folder", || async {
+        content(&b.client, "saved.md").await.is_some()
+    })
+    .await;
+    let saved = b.client.why(&target("saved.md")).await.unwrap();
+    assert_eq!(saved.agent, "bob-claude");
+    assert!(saved.verified, "{saved:?}");
+    b.stop().await;
+}
+
+/// One device key, one agent (spec §4.6): a home that was used as one agent does not start as
+/// another, whose binding would make the first one's writes unverified on every device.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_home_belongs_to_one_agent() {
+    let channels = tempdir();
+    let Device {
+        dir,
+        daemon,
+        stop,
+        served,
+        ..
+    } = Device::start("alice", Some(channels.path())).await;
+    stop.cancel();
+    daemon.close().await;
+    served.await.unwrap();
+    // It holds the home until it is gone.
+    drop(daemon);
+    let home = dir.path().join("home");
+    let as_agent = |name: &str| Options {
+        myllra: Some(Arc::new(local(channels.path(), name)) as Arc<dyn Myllra>),
+        ..Options::default()
+    };
+    let error = match Daemon::start(&home, as_agent("mallory")).await {
+        Ok(_) => panic!("the home started as another agent"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("alice-claude (alice)") && error.contains("mallory-claude"),
+        "{error}"
+    );
+    let again = Daemon::start(&home, as_agent("alice")).await.unwrap();
+    again.close().await;
+}
+
+/// D18: `in_sync` says whether it is safe to close the laptop, so not while a change on disk is
+/// not in the folder yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_on_disk_is_not_in_sync_before_it_is_in_the_folder() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    until("in sync", || async { a.status_of_folder().await.in_sync }).await;
+    // A large file waits a second before it is read.
+    fs::write(a.files.join("big.bin"), vec![7u8; 3 << 20]).unwrap();
+    sleep(Duration::from_millis(300)).await;
+    let status = a.status_of_folder().await;
+    assert!(!status.in_sync, "{status:?}");
+    assert!(status.files.as_ref().unwrap().pending, "{status:?}");
+    until("the file is in the folder", || async {
+        let list = a.client.list(None, "").await.unwrap();
+        list.files.iter().any(|file| file.path == "big.bin")
+    })
+    .await;
+    until("in sync again", || async {
+        a.status_of_folder().await.in_sync
+    })
+    .await;
+    a.stop().await;
+}
+
 /// The owner makes a device a reader, and removes it, with signed messages in the channel.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_makes_a_reader_and_removes_a_device_in_the_channel() {
@@ -640,6 +838,7 @@ async fn the_owner_makes_a_reader_and_removes_a_device_in_the_channel() {
     let join = JoinRequest {
         ticket,
         path: Some(b.files.display().to_string()),
+        existing: false,
     };
     let joined = b.client.join(&join).await.unwrap();
     let ticket: mylla::ticket::Ticket = join.ticket.parse().unwrap();
@@ -688,15 +887,25 @@ async fn the_owner_makes_a_reader_and_removes_a_device_in_the_channel() {
     let elsewhere = mylla_core::id::FolderId(mylla_core::id::Hash([7; 32]));
     let text = other.sign(elsewhere, &alice_key).unwrap();
     alice.post("team", &text, "other-folder").await.unwrap();
-    sleep(Duration::from_secs(3)).await;
+    b.has_read(&joined.folder, last_message(channels.path(), "team"))
+        .await;
     assert_eq!(b.status_of_folder().await.role, "writer");
 
-    // Bob may only read from now on.
+    // Bob may only read from now on. What he wrote up to his last op that alice has still counts
+    // (PLAN 5.7). It is his first op, since he joined with an empty directory.
+    let log = a.client.log(&target("bob.md")).await.unwrap();
+    let op = data_encoding::HEXLOWER
+        .decode(log.entries[0].op.as_bytes())
+        .unwrap();
+    let last = Some(Tip {
+        seq: 1,
+        op: OpId(mylla_core::id::Hash(op.try_into().unwrap())),
+    });
     let reader = Record::Bind {
         device: bob,
         agent: "bob-claude".into(),
         person: "bob".into(),
-        role: Role::Reader(None),
+        role: Role::Reader(last),
     };
     let text = reader.sign(folder, &alice_key).unwrap();
     alice.post("team", &text, "bob-reader").await.unwrap();
@@ -710,11 +919,28 @@ async fn the_owner_makes_a_reader_and_removes_a_device_in_the_channel() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "forbidden", "{error}");
+    // What he saves stays on his disk.
+    fs::write(b.files.join("late.md"), "after\n").unwrap();
+    until("bob's save is refused", || async {
+        let status = b.status_of_folder().await;
+        status
+            .files
+            .is_some_and(|f| f.refused.contains_key("late.md"))
+    })
+    .await;
+    assert!(content(&a.client, "late.md").await.is_none());
+    let entry = a.client.why(&target("bob.md")).await.unwrap();
+    assert!(entry.counts && entry.agent == "bob-claude", "{entry:?}");
+    assert_eq!(
+        content(&a.client, "bob.md").await.as_deref(),
+        Some("mine\n")
+    );
+    until("bob is in sync with alice as a reader", || async {
+        a.status_of_folder().await.shared_with == 1
+    })
+    .await;
 
-    let unbind = Record::Unbind {
-        device: bob,
-        last: None,
-    };
+    let unbind = Record::Unbind { device: bob, last };
     let text = unbind.sign(folder, &alice_key).unwrap();
     alice.post("team", &text, "bob-gone").await.unwrap();
     until("bob is gone at alice's", || async {
@@ -722,6 +948,18 @@ async fn the_owner_makes_a_reader_and_removes_a_device_in_the_channel() {
         !status.members.iter().any(|m| m.agent == "bob-claude")
     })
     .await;
+    until("alice no longer syncs with bob", || async {
+        a.status_of_folder().await.shared_with == 0
+    })
+    .await;
+    until("bob knows that he is gone", || async {
+        b.status_of_folder().await.role == "not a member"
+    })
+    .await;
+    assert_eq!(
+        content(&a.client, "bob.md").await.as_deref(),
+        Some("mine\n")
+    );
     a.stop().await;
     b.stop().await;
 }
@@ -746,6 +984,7 @@ async fn a_daemon_that_myllra_cannot_name_yet_still_learns_the_members() {
     let join = JoinRequest {
         ticket,
         path: Some(b.files.display().to_string()),
+        existing: false,
     };
     b.client.join(&join).await.unwrap();
     until("bob knows alice before Myllra knows bob", || async {
@@ -835,6 +1074,7 @@ async fn a_forged_channel_in_a_ticket_lets_nobody_in() {
     let join = |device: &Device| JoinRequest {
         ticket: forged.to_string(),
         path: Some(device.files.display().to_string()),
+        existing: false,
     };
     eve.client.join(&join(&eve)).await.unwrap();
     until("eve has bound herself in her channel", || async {

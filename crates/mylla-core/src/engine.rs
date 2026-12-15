@@ -113,6 +113,9 @@ pub struct Engine<S> {
     pub(crate) refused: BTreeMap<RelPath, DraftError>,
     /// The versions that a program could not put together. We find out again after a restart.
     pub(crate) conflicts: BTreeSet<Vec<VersionId>>,
+    /// The person and agent that this device's changes on disk and merges are made by, if the
+    /// caller has said. Else the names that the device was bound to.
+    pub(crate) writes_as: Option<(String, String)>,
     peers: BTreeMap<Link, Peer>,
     /// The devices that have told us what they have, since the start.
     heard: BTreeSet<DeviceId>,
@@ -180,6 +183,7 @@ impl<S: OpStore> Engine<S> {
             file_system: FileSystem::default(),
             refused: BTreeMap::new(),
             conflicts: BTreeSet::new(),
+            writes_as: None,
             peers: BTreeMap::new(),
             heard: BTreeSet::new(),
             claims: BTreeMap::new(),
@@ -195,6 +199,12 @@ impl<S: OpStore> Engine<S> {
             engine.retries.insert((0, content));
         }
         engine
+    }
+
+    /// Who this device's changes on disk and merges are made by from now on: the person and agent
+    /// that the program runs as. Whether they are verified is for the bindings to say, as for any op.
+    pub fn write_as(&mut self, person: String, agent: String) {
+        self.writes_as = Some((person, agent));
     }
 
     pub fn state(&self) -> &FolderState {

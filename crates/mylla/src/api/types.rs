@@ -57,6 +57,10 @@ pub struct JoinRequest {
     /// daemon, as on a seed.
     #[serde(default)]
     pub path: Option<String>,
+    /// Whether the files that are in the directory already may go to the folder's members. Without
+    /// it, a directory with files is refused with `not_empty`.
+    #[serde(default)]
+    pub existing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +104,8 @@ pub struct FolderStatus {
     pub stored: Option<u64>,
     /// How many connected devices have all ops of this one. Their content may still be on its way.
     pub shared_with: usize,
-    /// Whether all that others changed is here, and another device has every change from here.
+    /// Whether nothing waits: all that others changed is here, every change on disk is in the
+    /// folder, and another device has every change from here, or no other device is a member yet.
     /// That device may still be fetching the content of the latest ones.
     pub in_sync: bool,
     pub files: Option<FilesStatus>,
@@ -125,6 +130,10 @@ pub struct Member {
 pub struct FilesStatus {
     pub ready: bool,
     pub waiting: bool,
+    /// Whether a change on disk is not in the folder yet: it settles, waits to be read, or is
+    /// being read.
+    #[serde(default)]
+    pub pending: bool,
     pub watching: bool,
     pub can_swap: bool,
     pub skipped: BTreeMap<String, String>,

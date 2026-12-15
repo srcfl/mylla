@@ -726,16 +726,20 @@ impl<S: OpStore> Engine<S> {
         Ok(self.state.made(&id))
     }
 
-    /// The agent that this device was bound to. Nobody else can be known to have changed a file.
+    /// The agent that this device runs as, or else the one that it was bound to. Nobody else can be
+    /// known to have changed a file.
     pub(crate) fn author(&self, client: &str) -> Author {
-        let member = self.state.members().get(self.key.id());
+        let (person, agent) = match &self.writes_as {
+            Some((person, agent)) => (person.clone(), agent.clone()),
+            None => {
+                let member = self.state.members().get(self.key.id());
+                let names = member.map(|member| (member.person.clone(), member.agent.clone()));
+                names.unwrap_or_default()
+            }
+        };
         Author {
-            person: member
-                .map(|member| member.person.clone())
-                .unwrap_or_default(),
-            agent: member
-                .map(|member| member.agent.clone())
-                .unwrap_or_default(),
+            person,
+            agent,
             session: None,
             client: Some(client.to_owned()),
         }

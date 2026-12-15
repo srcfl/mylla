@@ -308,3 +308,55 @@ fn mcp_tools_reach_the_daemon() {
     );
     assert!(why.contains("exact"), "{why}");
 }
+
+/// A ticket names its folder, and anyone can make one. Without a directory, `mylla join` makes a
+/// new one with that name here, and never takes one that is there already, such as `.ssh`.
+#[test]
+fn join_without_a_directory_makes_a_new_one() {
+    use mylla::ticket::{Inviter, Ticket};
+    use mylla_core::op::{DeviceKey, Genesis};
+
+    let dir = tempdir();
+    let bob = Daemon::start(dir.path(), "bob", &dir.path().join("channels"));
+    let owner = DeviceKey::from_bytes(&[1; 32]).id();
+    let ticket = |name: &str| {
+        let ticket = Ticket {
+            genesis: Genesis {
+                v: Genesis::VERSION,
+                owner,
+                name: name.into(),
+                nonce: [7; 16],
+            },
+            inviters: vec![Inviter {
+                device: owner,
+                addrs: Vec::new(),
+                relay: None,
+            }],
+            channel: None,
+        };
+        ticket.to_string()
+    };
+    let here = dir.path().join("here");
+    fs::create_dir_all(here.join(".ssh")).unwrap();
+    fs::write(here.join(".ssh/id_test"), "PRIVATE KEY MATERIAL\n").unwrap();
+    fs::create_dir(here.join("notes")).unwrap();
+    let join = |ticket: &str| {
+        let output = command(&bob.home, &bob.env)
+            .current_dir(&here)
+            .args(["join", ticket])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), stderr)
+    };
+    let (ok, stderr) = join(&ticket(".ssh"));
+    assert!(!ok && stderr.contains("starts with a dot"), "{stderr}");
+    let (ok, stderr) = join(&ticket("notes"));
+    assert!(!ok && stderr.contains("here already"), "{stderr}");
+    assert!(bob.ok(&["status"]).contains("No folders yet"));
+
+    fs::remove_dir(here.join("notes")).unwrap();
+    let (ok, stderr) = join(&ticket("notes"));
+    assert!(ok, "{stderr}");
+    assert!(here.join("notes").is_dir());
+}

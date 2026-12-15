@@ -35,7 +35,11 @@ struct Inner {
     now: BTreeSet<String>,
     /// When the first and the last of them were added.
     since: Option<(Instant, Instant)>,
+    /// Whether something told of a change in `now`, not only a routine look.
+    is_change: bool,
     later: BTreeMap<String, Instant>,
+    /// Those in `later` that only try again what could not be read: no change that waits.
+    retries: BTreeSet<String>,
 }
 
 impl Places {
@@ -54,7 +58,17 @@ impl Places {
         ignore.is_ignored(place, false)
     }
 
+    /// Places where something may have changed.
     pub fn add(&self, places: impl IntoIterator<Item = String>) {
+        self.add_now(places, true);
+    }
+
+    /// The whole folder, as a routine look: nothing is known to have changed.
+    pub fn rescan(&self) {
+        self.add_now([String::new()], false);
+    }
+
+    fn add_now(&self, places: impl IntoIterator<Item = String>, is_change: bool) {
         let mut inner = self.lock();
         let before = inner.now.len();
         let mut is_empty = true;
@@ -65,6 +79,7 @@ impl Places {
         if is_empty {
             return;
         }
+        inner.is_change |= is_change;
         if inner.now.contains("") || inner.now.len() > MAX_PLACES {
             inner.now = [String::new()].into();
         }
@@ -77,14 +92,38 @@ impl Places {
         }
     }
 
-    /// Adds a place after a while. One that comes earlier replaces it.
+    /// Adds a place after a while, where a change waits until it can be read. One that comes
+    /// earlier replaces it.
     pub fn add_later(&self, place: String, wait: Duration) {
+        self.lock().retries.remove(&place);
+        self.later(place, wait, false);
+    }
+
+    /// Adds a place after a while, to try again what could not be read. Nothing waits for it.
+    pub fn retry_later(&self, place: String, wait: Duration) {
+        self.later(place, wait, true);
+    }
+
+    fn later(&self, place: String, wait: Duration, is_retry: bool) {
         let at = Instant::now() + wait;
         let mut inner = self.lock();
+        if is_retry && !inner.later.contains_key(&place) {
+            inner.retries.insert(place.clone());
+        }
         let before = inner.later.entry(place).or_insert(at);
         *before = at.min(*before);
         drop(inner);
         self.wake.notify_one();
+    }
+
+    /// Whether a change was told of that nobody has looked at yet, or one waits to be read.
+    pub fn has_changes(&self) -> bool {
+        let inner = self.lock();
+        let waits = inner
+            .later
+            .keys()
+            .any(|place| !inner.retries.contains(place));
+        (inner.is_change && !inner.now.is_empty()) || waits
     }
 
     /// Returns when there are places where nothing has changed for a moment.
@@ -107,19 +146,23 @@ impl Places {
         }
     }
 
-    pub fn take(&self) -> BTreeSet<String> {
+    /// The places to look at now, and whether something told of a change in them.
+    pub fn take(&self) -> (BTreeSet<String>, bool) {
         let mut inner = self.lock();
         let now = Instant::now();
         inner.since = None;
+        let mut is_change = std::mem::take(&mut inner.is_change);
         let mut places = std::mem::take(&mut inner.now);
-        inner.later.retain(|place, at| {
+        let Inner { later, retries, .. } = &mut *inner;
+        later.retain(|place, at| {
             let is_due = *at <= now;
             if is_due {
+                is_change |= !retries.remove(place);
                 places.insert(place.clone());
             }
             !is_due
         });
-        places
+        (places, is_change)
     }
 }
 
@@ -161,7 +204,7 @@ mod tests {
     use super::*;
 
     fn names(places: &Places) -> Vec<String> {
-        places.take().into_iter().collect()
+        places.take().0.into_iter().collect()
     }
 
     #[tokio::test(start_paused = true)]
@@ -175,7 +218,7 @@ mod tests {
         places.settled().await;
         assert_eq!(start.elapsed().as_millis(), 200);
         assert_eq!(names(&places), ["a", "b"]);
-        assert!(places.take().is_empty());
+        assert!(places.take().0.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -209,6 +252,31 @@ mod tests {
         assert_eq!(names(&places), ["a"]);
         places.settled().await;
         assert_eq!(names(&places), ["b"]);
+    }
+
+    /// A routine look and a file that could not be read are no change that waits.
+    #[tokio::test(start_paused = true)]
+    async fn changes_that_wait() {
+        let places = Places::default();
+        assert!(!places.has_changes());
+        places.rescan();
+        assert!(!places.has_changes());
+        assert_eq!(places.take(), ([String::new()].into(), false));
+        places.retry_later("bad".into(), Duration::from_secs(60));
+        assert!(!places.has_changes());
+        places.add_later("large".into(), Duration::from_secs(1));
+        assert!(places.has_changes());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(places.take(), (["large".to_owned()].into(), true));
+        assert!(!places.has_changes());
+        places.add(["a".to_owned()]);
+        assert!(places.has_changes());
+        assert!(places.take().1);
+        // A retry that turns out to be a change waits after all.
+        places.add_later("bad".into(), Duration::from_secs(1));
+        assert!(places.has_changes());
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(places.take(), (["bad".to_owned()].into(), true));
     }
 
     #[tokio::test]

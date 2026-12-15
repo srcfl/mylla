@@ -357,6 +357,13 @@ mod changes {
         assert_eq!(a.engine.state().heads(&path("b/c.md")).len(), 1);
         a.restart();
         a.check();
+
+        // The program says whom it runs as, which the binding then verifies or not.
+        a.engine.write_as("person9".into(), "agent9".into());
+        a.dir.write("a.md", "two");
+        let ops = a.look();
+        let author = &ops[0].author;
+        assert_eq!((&*author.person, &*author.agent), ("person9", "agent9"));
     }
 
     #[test]

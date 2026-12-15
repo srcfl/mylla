@@ -12,7 +12,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, ErrorKind, Read},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -177,8 +180,26 @@ pub struct Status {
 /// folder is closed.
 pub struct Mount {
     status: channel::Receiver<Status>,
+    pending: Pending,
     task: JoinHandle<()>,
     cancel: DropGuard,
+}
+
+/// Tells whether changes in the directory wait to be in the folder. Cheap to clone.
+#[derive(Clone)]
+pub struct Pending {
+    places: Arc<Places>,
+    /// Whether the worker is looking at or reading a change.
+    busy: Arc<AtomicBool>,
+}
+
+impl Pending {
+    /// Whether a change on disk that was told of, or that a look found, has no op yet. A routine
+    /// look, and files that cannot be read and are only tried again now and then, do not count.
+    pub fn has_changes(&self) -> bool {
+        // The places first: the worker says that it is busy before it takes them.
+        self.places.has_changes() || self.busy.load(Ordering::Acquire)
+    }
 }
 
 impl Mount {
@@ -219,6 +240,10 @@ impl Mount {
         };
         let (status, seen) = channel::channel(status);
         let cancel = CancellationToken::new();
+        let pending = Pending {
+            places: places.clone(),
+            busy: Arc::default(),
+        };
         let worker = Worker {
             folder: folder.clone(),
             dir,
@@ -226,6 +251,8 @@ impl Mount {
             rules: Vec::new(),
             rules_heads: Vec::new(),
             places,
+            busy: pending.busy.clone(),
+            is_change: false,
             status,
             jobs: JoinSet::new(),
             has_looked: false,
@@ -253,6 +280,7 @@ impl Mount {
         });
         Ok(Self {
             status: seen,
+            pending,
             task,
             cancel: cancel.drop_guard(),
         })
@@ -260,6 +288,10 @@ impl Mount {
 
     pub fn status(&self) -> channel::Receiver<Status> {
         self.status.clone()
+    }
+
+    pub fn pending(&self) -> Pending {
+        self.pending.clone()
     }
 
     /// Stops, and returns when nothing in the directory is touched any more.
@@ -288,6 +320,10 @@ struct Worker {
     /// The versions of the rules that the folder had when they were last read.
     rules_heads: Vec<VersionId>,
     places: Arc<Places>,
+    /// See [`Pending`].
+    busy: Arc<AtomicBool>,
+    /// Whether the look on its way is at a change, not only a routine one.
+    is_change: bool,
     status: channel::Sender<Status>,
     jobs: JoinSet<Done>,
     /// Whether we have looked at all files since the start. Before that, we write none.
@@ -466,7 +502,7 @@ impl Worker {
                     }
                     if Instant::now() >= rescan_at {
                         rescan_at = Instant::now() + rescan;
-                        self.places.add([String::new()]);
+                        self.places.rescan();
                     }
                 }
             }
@@ -474,6 +510,10 @@ impl Worker {
             self.remove_old().await?;
             self.plan().await?;
             self.complete().await?;
+            let is_busy = (self.looking.is_some() && self.is_change)
+                || !self.reading.is_empty()
+                || self.refused_since.is_some();
+            self.busy.store(is_busy, Ordering::Release);
         }
     }
 
@@ -576,7 +616,12 @@ impl Worker {
     /// Starts to look at the places that may have changed.
     async fn look(&mut self) -> Result<(), Stop> {
         self.check_dir().await?;
-        let mut places = self.places.take();
+        // Before the places are taken, so that `Pending` sees a change in one or the other.
+        if self.places.has_changes() {
+            self.busy.store(true, Ordering::Release);
+        }
+        let (mut places, is_change) = self.places.take();
+        self.is_change = is_change;
         if places.contains("") || places.contains(RULES) {
             let (rules, problem) = self.read_rules().await?;
             let Some(rules) = rules else {
@@ -713,7 +758,7 @@ impl Worker {
                         self.skip(&suspect.spelling, problem);
                         let gone = suspect.gone.iter().map(|path| path.as_str().to_owned());
                         for place in gone.chain([suspect.spelling]) {
-                            self.places.add_later(place, LAST_RETRY);
+                            self.places.retry_later(place, LAST_RETRY);
                         }
                     }
                 }

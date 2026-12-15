@@ -45,7 +45,7 @@ impl IntoResponse for ApiError {
         let status = match self.code {
             "invalid" | "secret_in_text" | "ignored" => StatusCode::BAD_REQUEST,
             "not_found" => StatusCode::NOT_FOUND,
-            "conflict" => StatusCode::CONFLICT,
+            "conflict" | "not_empty" => StatusCode::CONFLICT,
             "forbidden" => StatusCode::FORBIDDEN,
             "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
@@ -129,7 +129,7 @@ async fn share(
 
 async fn join(State(daemon): State<Daemon>, Json(r): Json<JoinRequest>) -> Reply<types::JoinReply> {
     let path = r.path.as_deref().map(Path::new);
-    Ok(Json(daemon.join(&r.ticket, path).await?))
+    Ok(Json(daemon.join(&r.ticket, path, r.existing).await?))
 }
 
 #[derive(Deserialize)]

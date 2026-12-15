@@ -116,10 +116,12 @@ impl FromStr for Ticket {
     }
 }
 
-/// Whether this can be the name of a Myllra channel. Names go into a URL path, so only a safe set.
+/// Whether this can be the name of a Myllra channel. Names go into a URL path, so only a safe set,
+/// and not one of dots alone: `.` and `..` would be steps in the path and lead to another route.
 pub fn is_channel(name: &str) -> bool {
     let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.');
-    !name.is_empty() && name.len() <= MAX_CHANNEL && name.chars().all(safe)
+    let is_dots = name.chars().all(|c| c == '.');
+    !name.is_empty() && !is_dots && name.len() <= MAX_CHANNEL && name.chars().all(safe)
 }
 
 #[cfg(test)]
@@ -187,6 +189,20 @@ mod tests {
         let newer = postcard::to_stdvec(&(2u8, ticket())).unwrap();
         let newer = format!("mylla:{}", BASE32_NOPAD.encode(&newer));
         assert_eq!(newer.parse::<Ticket>(), Err(TicketError::Newer));
+    }
+
+    /// `.` and `..` would be steps up in the URL of the channel, and lead to another route.
+    #[test]
+    fn a_channel_name_stays_in_its_place_in_a_url() {
+        for name in [".", "..", "...", "", "a/b", "a b", "a%2e", &"a".repeat(101)] {
+            assert!(!is_channel(name), "{name:?}");
+        }
+        for name in ["hw", "team-memory", "a.b", ".hidden", "..x", "x:y", "_x"] {
+            assert!(is_channel(name), "{name:?}");
+        }
+        let mut bad = ticket();
+        bad.channel = Some("..".into());
+        assert_eq!(bad.to_string().parse::<Ticket>(), Err(TicketError::Damaged));
     }
 
     #[test]

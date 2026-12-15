@@ -30,14 +30,14 @@ use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, task::spawn_blocking, time::sleep};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub use self::ops::ApiError;
 use self::ops::Reads;
 use crate::{
     api::types::{self, FilesStatus, FolderStatus, JoinReply, ShareReply, Status},
     config::Settings,
-    fs::{Mount, MountError, Options as MountOptions, Status as Files},
+    fs::{Mount, MountError, Options as MountOptions, Pending, Status as Files},
     identity,
     index::{Index, IndexError},
     myllra::{self, Identity, Local, Myllra},
@@ -116,6 +116,8 @@ struct Inner {
     /// Whether Myllra has said who we are. Until it has, this device does not bind itself in a
     /// channel, since a binding under another name would not count.
     is_known: AtomicBool,
+    /// Why this device binds itself nowhere, if Myllra named another agent than the key is for.
+    not_known: Mutex<Option<String>>,
     key: DeviceKey,
     myllra: Option<Arc<dyn Myllra>>,
     node: Node,
@@ -137,6 +139,7 @@ struct Open {
     meta: Mutex<Meta>,
     mount: tokio::sync::Mutex<Option<Mount>>,
     files: Mutex<Option<watch::Receiver<Files>>>,
+    pending: Mutex<Option<Pending>>,
     /// Why the files are not taken care of, if the mount could not start.
     mount_error: Mutex<Option<String>>,
     channel_error: Mutex<Option<String>>,
@@ -209,7 +212,7 @@ impl Daemon {
         };
         let myllra = match options.myllra {
             Some(myllra) => Some(myllra),
-            None => connect(&settings, &configured)?,
+            None => connect(&settings, &configured, myllra::env_var)?,
         };
         let (me, is_known) = match &myllra {
             Some(myllra) => match myllra.me().await {
@@ -217,6 +220,7 @@ impl Daemon {
                     if !configured.agent.is_empty() && configured.agent != me.agent {
                         warn!("Myllra says that this is another agent; we go by Myllra");
                     }
+                    identity::check_names(home, &me.agent, &me.person)?;
                     (me, true)
                 }
                 Err(error) => {
@@ -236,6 +240,7 @@ impl Daemon {
             seed: options.seed,
             me: Mutex::new(me),
             is_known: AtomicBool::new(is_known),
+            not_known: Mutex::default(),
             key,
             myllra,
             node,
@@ -287,6 +292,15 @@ impl Daemon {
         self.0.is_known.load(Ordering::Acquire)
     }
 
+    /// Why this device does not bind itself in channels: Myllra has not said who we are, or named
+    /// an agent that this home is not for.
+    fn not_known(&self) -> String {
+        let why = lock(&self.0.not_known).clone();
+        why.unwrap_or_else(|| {
+            "this device is not bound in the channel until Myllra says who we are".into()
+        })
+    }
+
     /// Asks Myllra who we are until it answers, since it did not at the start. Until then, writes
     /// carry the names in the config, and this device binds itself nowhere.
     async fn learn_who_we_are(self, myllra: Arc<dyn Myllra>) {
@@ -296,8 +310,18 @@ impl Daemon {
             match myllra.me().await {
                 Ok(me) => {
                     info!(agent = %crate::text::shown(&me.agent), "Myllra says who we are");
+                    if let Err(error) = identity::check_names(&self.0.home, &me.agent, &me.person) {
+                        error!(%error, "this device binds itself in no channel");
+                        *lock(&self.0.not_known) = Some(error.to_string());
+                        return;
+                    }
                     *lock(&self.0.me) = me;
                     self.0.is_known.store(true, Ordering::Release);
+                    for open in self.folders() {
+                        if let Err(error) = self.write_as(&open.folder).await {
+                            debug!(folder = %open.id(), %error, "cannot say whom the folder's changes are by");
+                        }
+                    }
                     return;
                 }
                 Err(error) => {
@@ -310,6 +334,16 @@ impl Daemon {
 
     pub fn device(&self) -> DeviceId {
         self.0.key.id()
+    }
+
+    /// Tells a folder whom this daemon writes as, for what changes in its directory.
+    async fn write_as(&self, folder: &Folder) -> Result<(), crate::sync::SyncError> {
+        let me = self.me();
+        let change = move |engine: &mut mylla_core::engine::Engine<Index>, _| {
+            engine.write_as(me.person, me.agent);
+            Ok(((), Vec::new()))
+        };
+        folder.change(change).await
     }
 
     /// Where other devices can reach this one.
@@ -355,6 +389,7 @@ impl Daemon {
             if let Some(members) = members {
                 folder.add_members(members).await?;
             }
+            self.write_as(&folder).await?;
             folder.view(|e| e.state().genesis().clone()).await
         };
         let genesis = match started.await {
@@ -376,6 +411,7 @@ impl Daemon {
             meta: Mutex::new(meta.clone()),
             mount: tokio::sync::Mutex::default(),
             files: Mutex::default(),
+            pending: Mutex::default(),
             mount_error: Mutex::default(),
             channel_error: Mutex::default(),
         });
@@ -383,6 +419,7 @@ impl Daemon {
             match Mount::open(&open.folder, path, MountOptions::default()).await {
                 Ok(mount) => {
                     *lock(&open.files) = Some(mount.status());
+                    *lock(&open.pending) = Some(mount.pending());
                     *open.mount.lock().await = Some(mount);
                 }
                 Err(error) => {
@@ -398,6 +435,10 @@ impl Daemon {
             }
         }
         lock(&self.0.folders).insert(open.id(), open.clone());
+        // Again, in case Myllra has said who we are since.
+        if let Err(error) = self.write_as(&open.folder).await {
+            debug!(folder = %open.id(), %error, "cannot say whom the folder's changes are by");
+        }
         if let (Some(_), Some(myllra)) = (&meta.channel, &self.0.myllra) {
             let (daemon, open2, myllra) = (self.clone(), open.clone(), myllra.clone());
             let cancel = self.0.cancel.clone();
@@ -408,15 +449,6 @@ impl Daemon {
             });
         }
         Ok(open)
-    }
-
-    fn me_as_member(&self) -> Member {
-        let me = self.me();
-        Member {
-            role: Role::Writer,
-            person: me.person,
-            agent: me.agent,
-        }
     }
 
     /// Refuses a directory that would mix the files of two folders, or hold the daemon's own
@@ -533,8 +565,17 @@ impl Daemon {
         })
     }
 
-    /// Joins a folder from a ticket.
-    pub async fn join(&self, ticket: &str, path: Option<&Path>) -> Result<JoinReply, ApiError> {
+    /// Joins a folder from a ticket, with its files in `path`.
+    ///
+    /// The files that are in the directory already become this device's writes, and go to every
+    /// member of the folder. A ticket can come from anyone, so a directory with files in it is
+    /// refused unless the caller says so with `existing`. A join that fails leaves nothing behind.
+    pub async fn join(
+        &self,
+        ticket: &str,
+        path: Option<&Path>,
+        existing: bool,
+    ) -> Result<JoinReply, ApiError> {
         let ticket: Ticket = ticket
             .parse()
             .map_err(|error: crate::ticket::TicketError| ApiError::invalid(error.to_string()))?;
@@ -545,16 +586,20 @@ impl Daemon {
                 "this device has joined the folder already",
             ));
         }
-        let path = match path.filter(|_| !self.0.seed) {
+        let (path, made) = match path.filter(|_| !self.0.seed) {
             Some(path) => {
                 // Checked before anything is made, and again once links are resolved.
                 self.check_place(&resolved(path)?)?;
-                fs::create_dir_all(path).map_err(|error| ApiError::invalid(error.to_string()))?;
-                let path = canonical_dir(path)?;
-                self.check_place(&path)?;
-                Some(path)
+                let made = make_dirs(path).map_err(|e| ApiError::invalid(e.to_string()))?;
+                match self.check_join_place(path, existing) {
+                    Ok(path) => (Some(path), made),
+                    Err(error) => {
+                        unmake_dirs(&made);
+                        return Err(error);
+                    }
+                }
             }
-            None => None,
+            None => (None, Vec::new()),
         };
         let meta = Meta {
             path: path.clone(),
@@ -563,12 +608,40 @@ impl Daemon {
             vouched: false,
             inviters: ticket.inviters.clone(),
         };
-        let open = self.create(&ticket.genesis, meta).await?;
+        let open = match self.create(&ticket.genesis, meta).await {
+            Ok(open) => open,
+            Err(error) => {
+                unmake_dirs(&made);
+                return Err(error);
+            }
+        };
         Ok(JoinReply {
             folder: open.id().to_string(),
             name: open.genesis.name.clone(),
             path: path.map(|path| path.display().to_string()),
         })
+    }
+
+    /// The directory to join into, without links, once it is there.
+    fn check_join_place(&self, path: &Path, existing: bool) -> Result<PathBuf, ApiError> {
+        let path = canonical_dir(path)?;
+        self.check_place(&path)?;
+        let has_files = fs::read_dir(&path)
+            .map_err(|error| ApiError::invalid(format!("{}: {error}", path.display())))?
+            .next()
+            .is_some();
+        if has_files && !existing {
+            return Err(ApiError::new(
+                "not_empty",
+                format!(
+                    "{} has files, and they would go to every member of the folder; join into a \
+                     new or empty directory, or say that they may go (`existing`, or \
+                     `mylla join --existing`)",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(path)
     }
 
     /// Makes the directory of a new folder in the home directory, and opens it.
@@ -598,8 +671,17 @@ impl Daemon {
             made.map_err(ApiError::internal)?
                 .map_err(ApiError::internal)?;
             write_meta(&dir, &meta).map_err(ApiError::internal)?;
+            // This device may write from the start, but under no names: only its binding in the
+            // channel, which every member reads, says who it is. With names that only it had, it
+            // would see its writes as verified where the others do not (spec §4.5), and an unbind
+            // could count here and not there.
             let mut members = MemberSet::new(genesis);
-            members.bind(self.device(), self.me_as_member());
+            let unnamed = Member {
+                role: Role::Writer,
+                person: String::new(),
+                agent: String::new(),
+            };
+            members.bind(self.device(), unnamed);
             self.open(&dir, meta, Some(members)).await
         };
         let error = match made.await {
@@ -693,15 +775,23 @@ impl Daemon {
             })
             .collect();
         let alone = members.iter().all(|member| member.is_me);
-        let files = lock(&open.files)
+        let pending = lock(&open.pending)
             .as_ref()
-            .map(|files| files_status(&files.borrow()));
+            .is_some_and(Pending::has_changes);
+        let files = lock(&open.files).as_ref().map(|files| FilesStatus {
+            pending,
+            ..files_status(&files.borrow())
+        });
         let files = files.or_else(|| {
             let error = lock(&open.mount_error).clone()?;
             Some(FilesStatus {
                 stopped: Some(error),
                 ..FilesStatus::default()
             })
+        });
+        // A seed has no files, so none wait.
+        let files_done = files.as_ref().is_none_or(|files| {
+            files.ready && !files.waiting && !files.pending && files.stopped.is_none()
         });
         let meta = open.meta();
         Ok(FolderStatus {
@@ -718,7 +808,11 @@ impl Daemon {
             waiting_for_history: history,
             conflicts,
             shared_with: shared,
-            in_sync: wanted == 0 && history == 0 && held == 0 && (alone || shared > 0),
+            in_sync: files_done
+                && wanted == 0
+                && history == 0
+                && held == 0
+                && (alone || shared > 0),
             files,
             channel_error: lock(&open.channel_error).clone(),
         })
@@ -734,6 +828,7 @@ fn files_status(status: &Files) -> FilesStatus {
     FilesStatus {
         ready: status.is_ready,
         waiting: status.is_waiting,
+        pending: false,
         watching: status.is_watching,
         can_swap: status.can_swap,
         skipped: shown(&status.skipped),
@@ -750,6 +845,42 @@ fn files_status(status: &Files) -> FilesStatus {
             .collect(),
         bad_rules: status.bad_rules.clone(),
         stopped: status.stopped.clone(),
+    }
+}
+
+/// Makes a directory and those above it that are missing. Returns the ones that it made, the
+/// highest first.
+fn make_dirs(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut missing = Vec::new();
+    let mut at = Some(path);
+    while let Some(dir) = at {
+        match fs::symlink_metadata(dir) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(dir.to_owned()),
+            _ => break,
+        }
+        at = dir.parent();
+    }
+    let mut made = Vec::new();
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(&dir) {
+            Ok(()) => made.push(dir),
+            // Made by someone else in the meantime: it is not ours to take away.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                unmake_dirs(&made);
+                return Err(error);
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// Takes away the directories that [`make_dirs`] made, if they are still empty.
+fn unmake_dirs(made: &[PathBuf]) {
+    for dir in made.iter().rev() {
+        if let Err(error) = fs::remove_dir(dir) {
+            debug!(dir = %dir.display(), %error, "cannot take away a directory that was made");
+        }
     }
 }
 
@@ -799,9 +930,21 @@ fn resolved(path: &Path) -> Result<PathBuf, ApiError> {
 }
 
 /// The Myllra in the config: a server, if there is a token for it, or channels in a directory.
-fn connect(settings: &Settings, me: &Identity) -> Result<Option<Arc<dyn Myllra>>, StartError> {
+///
+/// `off` or a `file://` directory in the config wins over `MYLLRA_URL`, so that a test or a demo
+/// never reaches a real server because of what someone exported in their shell.
+fn connect(
+    settings: &Settings,
+    me: &Identity,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn Myllra>>, StartError> {
     let agent = Some(me.agent.as_str()).filter(|agent| !agent.is_empty());
-    let configured = myllra::env_var("MYLLRA_URL").or(settings.myllra.clone());
+    let in_config = settings.myllra.as_deref().map(str::trim);
+    let is_kept_here = in_config.is_some_and(|url| url == "off" || url.starts_with("file://"));
+    let configured = match is_kept_here {
+        true => in_config.map(str::to_owned),
+        false => var("MYLLRA_URL").or(settings.myllra.clone()),
+    };
     if configured.as_deref() == Some("off") {
         return Ok(None);
     }
@@ -812,7 +955,7 @@ fn connect(settings: &Settings, me: &Identity) -> Result<Option<Arc<dyn Myllra>>
         let local = Local::new(Path::new(dir), me.clone())?;
         return Ok(Some(Arc::new(local)));
     }
-    let (url, token) = myllra::credentials(myllra::env_var, settings.myllra.as_deref(), agent);
+    let (url, token) = myllra::credentials(var, settings.myllra.as_deref(), agent);
     match (url, token) {
         (Some(url), Some(token)) => {
             let http = myllra::Http::new(&url, token, agent.map(str::to_owned))?;
@@ -823,5 +966,50 @@ fn connect(settings: &Settings, me: &Identity) -> Result<Option<Arc<dyn Myllra>>
             Ok(None)
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `MYLLRA_URL` and a token in the environment, as in a shell that is set up for Myllra.
+    fn shell(name: &str) -> Option<String> {
+        match name {
+            "MYLLRA_URL" => Some("https://myllra.invalid".into()),
+            "MYLLRA_TOKEN" => Some("not-a-real-token".into()),
+            _ => None,
+        }
+    }
+
+    fn me() -> Identity {
+        Identity {
+            agent: "a-claude".into(),
+            person: "a".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn off_or_a_directory_in_the_config_wins_over_the_environment() {
+        let settings = Settings {
+            myllra: Some("off".into()),
+            ..Settings::default()
+        };
+        assert!(connect(&settings, &me(), shell).unwrap().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            myllra: Some(format!("file://{}", dir.path().display())),
+            ..Settings::default()
+        };
+        let local = connect(&settings, &me(), shell).unwrap().unwrap();
+        // Channels in the directory know who we are without asking a server.
+        assert_eq!(local.me().await.unwrap(), me());
+
+        // Without either, the environment counts.
+        let server = connect(&Settings::default(), &me(), shell).unwrap();
+        assert!(server.is_some());
+        let nothing = connect(&Settings::default(), &me(), |_| None).unwrap();
+        assert!(nothing.is_none());
     }
 }

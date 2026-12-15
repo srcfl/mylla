@@ -9,7 +9,9 @@
 //! `by` signs everything before ` sig=`. Myllra has checked who posted the message, and the
 //! signature shows that the poster has the key of `by`. Since only members of the channel can read
 //! it, channel membership is folder membership. Every member reads the same messages in the same
-//! order, so all come to the same set of members.
+//! order, and a device's own set holds no names for it but those from the channel, so all come to
+//! the same set of members. Except for a message that is redacted: a device that read it before
+//! keeps what it said, and one that reads the channel later never sees it (OPEN-QUESTIONS Q31).
 
 use data_encoding::HEXLOWER;
 use mylla_core::{

@@ -12,6 +12,8 @@ use mylla_core::op::DeviceKey;
 use rand::{TryRng, rngs::SysRng};
 
 const FILE: &str = "device.key";
+/// The agent and person that the key is bound as in channels.
+const NAMES: &str = "device.names";
 /// Names the format, so that a later one can be told apart.
 const START: &str = "mylla-device-key-v1 ";
 
@@ -24,6 +26,11 @@ pub enum KeyError {
     Damaged(PathBuf),
     #[error("cannot use {0}: {1}")]
     Io(PathBuf, #[source] io::Error),
+    #[error(
+        "the device key in this home is bound as {bound}, so it cannot be {now} too; start {now} \
+         with a home of its own (--home or MYLLA_HOME)"
+    )]
+    OtherAgent { bound: String, now: String },
 }
 
 /// Makes the state directory if there is none. Only this user may open it: next to the key, it has
@@ -65,6 +72,42 @@ pub fn device_key(state_dir: &Path) -> Result<DeviceKey, KeyError> {
         // Another process was faster. Its key is the one that counts.
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             read(&path)?.ok_or_else(|| io(error))
+        }
+        Err(error) => Err(io(error)),
+    }
+}
+
+/// Checks that the device key is used as the agent and person that it was first used as, and notes
+/// them the first time.
+///
+/// A device binds itself in a folder's channel under the names that Myllra gives. Bound again under
+/// other names, the greater ones would count on every device, and the writes of the other agent
+/// would no longer be verified. So a home and its key belong to one agent (one key per daemon and
+/// agent, spec §4.6).
+pub fn check_names(state_dir: &Path, agent: &str, person: &str) -> Result<(), KeyError> {
+    let path = state_dir.join(NAMES);
+    let io = |error| KeyError::Io(path.clone(), error);
+    let now = format!("{agent} ({person})");
+    match fs::read_to_string(&path) {
+        Ok(bound) => match bound.trim_end() == now {
+            true => Ok(()),
+            false => Err(KeyError::OtherAgent {
+                bound: bound.trim_end().to_owned(),
+                now,
+            }),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut file = tempfile::NamedTempFile::new_in(state_dir).map_err(io)?;
+            writeln!(file, "{now}").map_err(io)?;
+            file.as_file().sync_all().map_err(io)?;
+            match file.persist_noclobber(&path) {
+                Ok(_) => Ok(()),
+                // Another process was faster. Its names count.
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    check_names(state_dir, agent, person)
+                }
+                Err(error) => Err(io(error.error)),
+            }
         }
         Err(error) => Err(io(error)),
     }
@@ -161,6 +204,22 @@ mod tests {
             assert!(matches!(error, KeyError::Damaged(_)), "{error}");
             assert!(!format!("{error} {error:?}").contains(&secret[..8]));
             assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+        }
+    }
+
+    #[test]
+    fn a_key_is_used_by_one_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        device_key(dir.path()).unwrap();
+        check_names(dir.path(), "alice-claude", "alice").unwrap();
+        check_names(dir.path(), "alice-claude", "alice").unwrap();
+        for (agent, person) in [("alice-codex", "alice"), ("alice-claude", "bob")] {
+            let error = check_names(dir.path(), agent, person).unwrap_err();
+            assert!(matches!(error, KeyError::OtherAgent { .. }), "{error}");
+            assert!(
+                error.to_string().contains("alice-claude (alice)"),
+                "{error}"
+            );
         }
     }
 

@@ -4,6 +4,7 @@
 //! (decision D13).
 
 use std::{
+    fs,
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -69,8 +70,12 @@ enum Command {
     /// Joins a folder with a ticket (`-` reads it from standard input).
     Join {
         ticket: String,
-        /// Where the files go. Without it, a directory with the folder's name here.
+        /// Where the files go: a new or empty directory. Without it, a new directory here, with
+        /// the folder's name.
         dir: Option<PathBuf>,
+        /// Let the files that are in the directory already go to every member of the folder.
+        #[arg(long)]
+        existing: bool,
     },
     /// The folders: in sync or not, members, conflicts and files that are skipped.
     Status,
@@ -172,7 +177,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 text
             })
         }
-        Command::Join { ticket, dir } => {
+        Command::Join {
+            ticket,
+            dir,
+            existing,
+        } => {
             let ticket = match ticket.as_str() {
                 "-" => read_ticket()?,
                 _ => ticket,
@@ -180,10 +189,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let parsed: crate::ticket::Ticket = ticket.parse()?;
             let dir = match dir {
                 Some(dir) => dir,
-                None => PathBuf::from(&parsed.genesis.name),
+                None => new_dir_for(&parsed.genesis.name)?,
             };
             let path = Some(absolute(&dir)?.display().to_string());
-            let reply = client()?.join(&JoinRequest { ticket, path }).await?;
+            let request = JoinRequest {
+                ticket,
+                path,
+                existing,
+            };
+            let reply = client()?.join(&request).await?;
             print.out(&reply, || {
                 let place = reply.path.as_deref().map_or_else(
                     || " (without a directory)".to_owned(),
@@ -372,6 +386,27 @@ async fn daemon(home: &Path, seed: bool, agent: Option<String>) -> anyhow::Resul
     served.with_context(|| format!("cannot answer at {}", socket.display()))
 }
 
+/// The directory for a folder that someone else named, in the current directory: always a new
+/// one. The name comes with the ticket, and a ticket can come from anyone, so it must not lead to a
+/// directory that is there already, such as `.ssh`.
+fn new_dir_for(name: &str) -> anyhow::Result<PathBuf> {
+    if name.starts_with('.') {
+        bail!(
+            "the folder is called {}, which starts with a dot; say where it goes: \
+             mylla join <ticket> <dir>",
+            shown(name)
+        );
+    }
+    let dir = PathBuf::from(name);
+    if fs::symlink_metadata(&dir).is_ok() {
+        bail!(
+            "{} is here already; say where the folder goes: mylla join <ticket> <dir>",
+            shown(name)
+        );
+    }
+    Ok(dir)
+}
+
 fn read_ticket() -> anyhow::Result<String> {
     if io::stdin().is_terminal() {
         eprint!("Ticket: ");
@@ -467,12 +502,22 @@ fn folder_status(folder: &FolderStatus) -> String {
     let mut text = format!("\n{}  ", shown(&folder.name));
     let alone = folder.members.iter().all(|m| m.is_me);
     if folder.in_sync && alone {
-        text.push_str("in sync");
+        text.push_str("in sync: no other device is a member yet");
     } else if folder.in_sync {
         // Another device has every change, but it may not have fetched all of their content.
         text.push_str("in sync: another device has every change from here");
     } else {
         let mut why = Vec::new();
+        if let Some(files) = &folder.files {
+            if files.stopped.is_some() {
+                why.push("the files are not taken care of".to_owned());
+            } else if !files.ready || files.waiting {
+                why.push("the files are not all looked at yet".to_owned());
+            }
+            if files.pending {
+                why.push("changes on disk are not in the folder yet".to_owned());
+            }
+        }
         if folder.waiting_for_content > 0 {
             why.push(format!("{} files on their way", folder.waiting_for_content));
         }

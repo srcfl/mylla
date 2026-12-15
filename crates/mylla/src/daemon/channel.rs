@@ -3,7 +3,11 @@
 //!
 //! If Myllra cannot be reached, nothing else stops: devices that know each other go on syncing.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
 use mylla_core::{
     chunk::Content,
@@ -95,8 +99,7 @@ pub(super) async fn run(daemon: Daemon, open: Arc<Open>, myllra: Arc<dyn Myllra>
         }
         // A binding under a name that Myllra has not confirmed would not count.
         if !bound && !daemon.is_known() {
-            errors[1] =
-                Some("this device is not bound in the channel until Myllra says who we are".into());
+            errors[1] = Some(daemon.not_known());
         } else if !bound && binding.is_due() {
             errors[1] = match bind(&daemon, &open, &*myllra, &channel).await {
                 Ok(()) => {
@@ -266,18 +269,25 @@ async fn summarize(
             }
         }
         let upto = ops.keys().last().copied().unwrap_or(from);
-        let tree = state.tree();
+        if ops.is_empty() {
+            return (Vec::new(), upto);
+        }
+        // The versions that are shown as conflict copies, and their names: one pass over the
+        // files, since this runs on the engine's thread and nothing syncs until it is done.
+        let mut copies = HashMap::new();
+        for (name, versions) in state.tree() {
+            for version in versions {
+                if state.version(&version).is_some_and(|v| v.path != name) {
+                    copies.insert(version, name.as_str().to_owned());
+                }
+            }
+        }
         let changes: Vec<_> = ops
             .into_values()
             // A merge is made by a program, and every device makes it.
             .filter(|(_, op)| !matches!(op.kind, OpKind::Merge { .. }))
             .map(|(id, op)| {
-                let version = state.made(&id);
-                let copy = tree.iter().find(|(name, versions)| {
-                    versions.contains(&version)
-                        && state.version(&version).is_some_and(|v| v.path != **name)
-                });
-                let copy = copy.map(|(name, _)| name.as_str().to_owned());
+                let copy = copies.get(&state.made(&id)).cloned();
                 let before = previous(state, &op);
                 (id, op, before, copy)
             })
