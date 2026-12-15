@@ -305,7 +305,7 @@ fn find<'a, 'b>(
 
 impl Daemon {
     /// The folder, and the path in it, that a request is about.
-    fn locate(&self, target: &Target) -> Result<(Arc<Open>, RelPath), ApiError> {
+    pub(super) fn locate(&self, target: &Target) -> Result<(Arc<Open>, RelPath), ApiError> {
         let folders = self.folders();
         if let Some(name) = &target.folder {
             let name = name.to_ascii_lowercase();

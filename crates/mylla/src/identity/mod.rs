@@ -1,4 +1,11 @@
-//! Who this device is.
+//! Who this device is, and who the person behind it is: the device key, passkeys, the page where
+//! they are used, certificates that they sign, and whether the person is here now.
+
+pub mod cert;
+pub mod oauth;
+pub mod page;
+pub mod passkey;
+pub mod presence;
 
 use std::{
     fs::{self, DirBuilder, File, Permissions},

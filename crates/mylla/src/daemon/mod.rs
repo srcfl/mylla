@@ -5,7 +5,10 @@
 //! bound to.
 
 mod channel;
+mod keys;
 mod ops;
+mod pairing;
+mod records;
 
 use std::{
     collections::BTreeMap,
@@ -20,6 +23,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use mylla_core::{
     id::{DeviceId, FolderId},
     member::{Member, MemberSet, Role},
@@ -40,7 +44,9 @@ use crate::{
     fs::{Mount, MountError, Options as MountOptions, Pending, Status as Files},
     identity,
     index::{Index, IndexError},
+    invite::Invitation,
     myllra::{self, Identity, Local, Myllra},
+    pair::rendezvous::Rendezvous,
     store::IrohStore,
     sync::{Folder, Node},
     ticket::{Inviter, Ticket, is_channel},
@@ -84,6 +90,8 @@ pub struct Options {
     pub agent: Option<String>,
     /// Use this Myllra instead of the one in the config. For tests.
     pub myllra: Option<Arc<dyn Myllra>>,
+    /// Pair through this instead of a Myllra channel. For tests.
+    pub rendezvous: Option<Arc<dyn Rendezvous>>,
 }
 
 /// What `folder.toml` says.
@@ -120,6 +128,11 @@ struct Inner {
     not_known: Mutex<Option<String>>,
     key: DeviceKey,
     myllra: Option<Arc<dyn Myllra>>,
+    /// The Myllra server, for signing in in the browser. Not for channels in a directory.
+    myllra_url: Option<String>,
+    rendezvous: Option<Arc<dyn Rendezvous>>,
+    keys: keys::Keys,
+    pairing: pairing::Pairing,
     node: Node,
     folders: Mutex<BTreeMap<FolderId, Arc<Open>>>,
     /// Held while a folder is shared or joined, so that two cannot take the same place.
@@ -143,6 +156,9 @@ struct Open {
     /// Why the files are not taken care of, if the mount could not start.
     mount_error: Mutex<Option<String>>,
     channel_error: Mutex<Option<String>>,
+    records: Mutex<records::Records>,
+    /// Held while invitations are taken, so that two takes do not miss each other's.
+    taking: tokio::sync::Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -210,9 +226,12 @@ impl Daemon {
                 .unwrap_or_default(),
             person: settings.person.clone().unwrap_or_default(),
         };
-        let myllra = match options.myllra {
-            Some(myllra) => Some(myllra),
-            None => connect(&settings, &configured, myllra::env_var)?,
+        let (myllra, myllra_url) = match options.myllra {
+            Some(myllra) => (Some(myllra), None),
+            None => (
+                connect(&settings, &configured, myllra::env_var)?,
+                server(&settings, myllra::env_var),
+            ),
         };
         let (me, is_known) = match &myllra {
             Some(myllra) => match myllra.me().await {
@@ -234,6 +253,11 @@ impl Daemon {
         info!(device = %key.id(), agent = %crate::text::shown(&me.agent), "started");
         // The home as the paths of folders are compared with it.
         let home = home.canonicalize()?;
+        let keys = keys::Keys::new(
+            settings.passkey_rp_id(),
+            settings.passkey_port(),
+            settings.passkey_link_lasts(),
+        );
         let daemon = Self(Arc::new(Inner {
             home,
             settings,
@@ -243,6 +267,10 @@ impl Daemon {
             not_known: Mutex::default(),
             key,
             myllra,
+            myllra_url,
+            rendezvous: options.rendezvous,
+            keys,
+            pairing: pairing::Pairing::default(),
             node,
             folders: Mutex::default(),
             adding: tokio::sync::Mutex::default(),
@@ -414,6 +442,8 @@ impl Daemon {
             pending: Mutex::default(),
             mount_error: Mutex::default(),
             channel_error: Mutex::default(),
+            records: Mutex::default(),
+            taking: tokio::sync::Mutex::default(),
         });
         if let Some(path) = meta.path.as_ref().filter(|_| !self.0.seed) {
             match Mount::open(&open.folder, path, MountOptions::default()).await {
@@ -438,6 +468,21 @@ impl Daemon {
         // Again, in case Myllra has said who we are since.
         if let Err(error) = self.write_as(&open.folder).await {
             debug!(folder = %open.id(), %error, "cannot say whom the folder's changes are by");
+        }
+        let invitations = records::load(&open.dir);
+        if !invitations.is_empty()
+            && let Err(error) = self.take_invitations(&open, invitations).await
+        {
+            warn!(folder = %open.id(), %error, "cannot take the invitations");
+        }
+        {
+            let (daemon, open2) = (self.clone(), open.clone());
+            let cancel = self.0.cancel.clone();
+            self.0.tasks.spawn(async move {
+                cancel
+                    .run_until_cancelled(records::run(daemon, open2))
+                    .await;
+            });
         }
         if let (Some(_), Some(myllra)) = (&meta.channel, &self.0.myllra) {
             let (daemon, open2, myllra) = (self.clone(), open.clone(), myllra.clone());
@@ -543,7 +588,7 @@ impl Daemon {
             vouched: false,
             inviters: Vec::new(),
         };
-        let open = self.create(&genesis, meta).await?;
+        let open = self.create(&genesis, meta, None).await?;
         let ticket = self.ticket(&open);
         let mut posted = false;
         if let (Some(channel), Some(myllra)) = (&ticket.channel, &self.0.myllra) {
@@ -579,6 +624,18 @@ impl Daemon {
         let ticket: Ticket = ticket
             .parse()
             .map_err(|error: crate::ticket::TicketError| ApiError::invalid(error.to_string()))?;
+        self.join_with(ticket, path, existing, None).await
+    }
+
+    /// Joins, and with an invitation from pairing, as a member from the start: with the members
+    /// that the inviter knows, and the invitation, which goes on to the others.
+    async fn join_with(
+        &self,
+        ticket: Ticket,
+        path: Option<&Path>,
+        existing: bool,
+        invited: Option<(MemberSet, Invitation, Bytes)>,
+    ) -> Result<JoinReply, ApiError> {
         let id = ticket.genesis.id();
         let _adding = self.0.adding.lock().await;
         if lock(&self.0.folders).contains_key(&id) {
@@ -608,13 +665,22 @@ impl Daemon {
             vouched: false,
             inviters: ticket.inviters.clone(),
         };
-        let open = match self.create(&ticket.genesis, meta).await {
+        let (known, bytes) = match invited {
+            Some((members, invitation, bytes)) => (Some((members, invitation)), Some(bytes)),
+            None => (None, None),
+        };
+        let open = match self.create(&ticket.genesis, meta, known).await {
             Ok(open) => open,
             Err(error) => {
                 unmake_dirs(&made);
                 return Err(error);
             }
         };
+        if let Some(bytes) = bytes
+            && let Err(error) = self.take_invitations(&open, vec![bytes]).await
+        {
+            warn!(folder = %open.id(), %error, "cannot keep the invitation");
+        }
         Ok(JoinReply {
             folder: open.id().to_string(),
             name: open.genesis.name.clone(),
@@ -649,7 +715,12 @@ impl Daemon {
     /// If that fails, nothing of it is left, so that it can be tried again. What is left of an
     /// earlier try that stopped halfway, without `folder.toml`, is put aside in `broken/`, since
     /// it may hold changes of this device that nobody else has.
-    async fn create(&self, genesis: &Genesis, meta: Meta) -> Result<Arc<Open>, ApiError> {
+    async fn create(
+        &self,
+        genesis: &Genesis,
+        meta: Meta,
+        invited: Option<(MemberSet, Invitation)>,
+    ) -> Result<Arc<Open>, ApiError> {
         let dir = self.0.home.join(FOLDERS).join(genesis.id().to_string());
         if dir.join(META).exists() {
             return Err(ApiError::conflict("this device has the folder already"));
@@ -682,6 +753,16 @@ impl Daemon {
                 agent: String::new(),
             };
             members.bind(self.device(), unnamed);
+            // An invitation names this device, and every member takes it.
+            if let Some((known, invitation)) = invited {
+                members.merge(known);
+                let member = Member {
+                    role: invitation.role,
+                    person: invitation.person,
+                    agent: invitation.agent,
+                };
+                members.bind(self.device(), member);
+            }
             self.open(&dir, meta, Some(members)).await
         };
         let error = match made.await {
@@ -692,6 +773,15 @@ impl Daemon {
             warn!(dir = %dir.display(), %error, "cannot remove a folder that was not made in full");
         }
         Err(error)
+    }
+
+    /// The folder with this name or id, or the only one.
+    fn folder_named(&self, folder: Option<String>) -> Result<Arc<Open>, ApiError> {
+        let target = types::Target {
+            folder,
+            path: "x".into(),
+        };
+        Ok(self.locate(&target)?.0)
     }
 
     fn folders(&self) -> Vec<Arc<Open>> {
@@ -710,6 +800,7 @@ impl Daemon {
             person: me.person,
             myllra: self.0.myllra.is_some(),
             seed: self.0.seed,
+            presence: self.shown_presence(),
             folders,
         })
     }
@@ -759,6 +850,7 @@ impl Daemon {
             }
         };
         let connected = self.0.node.connected();
+        let attested = lock(&open.records).attested.clone();
         let members: Vec<_> = list
             .into_iter()
             .map(|(device, member)| types::Member {
@@ -772,6 +864,7 @@ impl Daemon {
                 is_me: device == me,
                 connected: connected.contains(&device),
                 relayed: self.0.node.is_relayed(device),
+                attested: attested.contains(&device),
             })
             .collect();
         let alone = members.iter().all(|member| member.is_me);
@@ -927,6 +1020,18 @@ fn resolved(path: &Path) -> Result<PathBuf, ApiError> {
             }
         }
     }
+}
+
+/// The Myllra server that this device would talk to, for a sign-in in the browser. Not when the
+/// config says `off` or names a directory.
+fn server(settings: &Settings, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let in_config = settings.myllra.as_deref().map(str::trim);
+    if in_config.is_some_and(|url| url == "off" || url.starts_with("file://")) {
+        return None;
+    }
+    let (url, _) = myllra::credentials(var, settings.myllra.as_deref(), None);
+    let url = url?.trim().trim_end_matches('/').to_owned();
+    (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
 }
 
 /// The Myllra in the config: a server, if there is a token for it, or channels in a directory.

@@ -78,7 +78,21 @@ pub struct Status {
     /// Whether a Myllra is configured.
     pub myllra: bool,
     pub seed: bool,
+    /// Whether the person signed in on this device within the last ten minutes.
+    #[serde(default)]
+    pub presence: Option<Presence>,
     pub folders: Vec<FolderStatus>,
+}
+
+/// A sign-in of the person, which lets them invite devices and change passkeys for a while.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Presence {
+    /// `passkey` or `myllra`.
+    pub via: String,
+    /// The short id of the passkey.
+    pub passkey: Option<String>,
+    /// Until when, in milliseconds since 1970.
+    pub until_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +138,9 @@ pub struct Member {
     pub connected: bool,
     /// Whether the connection goes through a relay. `None` if unknown or not connected.
     pub relayed: Option<bool>,
+    /// Whether a passkey of its person vouched for the device when it was invited.
+    #[serde(default)]
+    pub attested: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,4 +370,132 @@ pub struct ErrorReply {
 pub struct ErrorBody {
     pub code: String,
     pub message: String,
+}
+
+/// A ceremony that waits for the person in their browser.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CeremonyReply {
+    pub ceremony: String,
+    /// The link to open.
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CeremonyRequest {
+    pub ceremony: String,
+}
+
+/// How a ceremony ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CeremonyOutcome {
+    pub done: bool,
+    pub message: String,
+    pub presence: Option<Presence>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    #[serde(default)]
+    pub label: String,
+}
+
+/// A passkey: only its public parts are kept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyInfo {
+    pub id: String,
+    pub label: String,
+    pub added_ms: i64,
+    pub used_ms: Option<i64>,
+    pub rp_id: String,
+    pub origin: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyList {
+    pub passkeys: Vec<PasskeyInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveRequest {
+    /// The label or the start of the id.
+    pub passkey: String,
+    /// Whether the last passkey may go.
+    #[serde(default)]
+    pub last: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairOfferRequest {
+    /// The folder's name or the start of its id. Not needed if there is one folder.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Whether the device may only read.
+    #[serde(default)]
+    pub reader: bool,
+    /// Whether to invite without a passkey's signature, though there is a passkey.
+    #[serde(default)]
+    pub no_passkey: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairOfferReply {
+    pub offer: String,
+    /// The code for the other device. Once.
+    pub code: String,
+    pub expires_ms: i64,
+    pub folder: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairNextRequest {
+    pub offer: String,
+    /// The step that the caller has seen. Waits for a later one.
+    #[serde(default)]
+    pub after: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairAnswerRequest {
+    pub offer: String,
+    pub yes: bool,
+}
+
+/// Where a pairing is, on the member's side.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairState {
+    pub step: u64,
+    /// `waiting` for the code, `tried` (the code is used up), `asking` whether the device may join,
+    /// `signing` with the passkey at `url`, `done` or `failed`.
+    pub state: String,
+    pub device: Option<String>,
+    pub agent: Option<String>,
+    pub person: Option<String>,
+    /// The name of the other machine, as it says.
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub message: Option<String>,
+    #[serde(default)]
+    pub attested: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairAcceptRequest {
+    pub code: String,
+    /// As for a join.
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub existing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairAcceptReply {
+    pub folder: String,
+    pub name: String,
+    pub path: Option<String>,
+    /// The device that invited this one.
+    pub by: String,
+    /// Whether a passkey of the person vouched for this device.
+    pub attested: bool,
 }

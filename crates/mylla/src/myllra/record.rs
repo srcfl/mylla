@@ -109,7 +109,7 @@ fn tip(tip: &Option<Tip>) -> String {
 }
 
 /// Whether a name can be in a record.
-fn is_handle(name: &str) -> bool {
+pub(crate) fn is_handle(name: &str) -> bool {
     let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
     !name.is_empty() && name.len() <= MAX_HANDLE && name.chars().all(safe)
 }

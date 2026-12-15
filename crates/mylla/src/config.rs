@@ -43,7 +43,25 @@ pub struct Settings {
     pub poll_secs: Option<u64>,
     /// The shortest time between two summaries of one folder, in seconds.
     pub summary_secs: Option<u64>,
+    /// The port of the page on this machine where passkeys are used, `http://localhost:<port>`.
+    /// A passkey works only at the origin that it was made at, so this should not change. With 0,
+    /// any free port, for tests.
+    pub passkey_port: Option<u16>,
+    /// The relying party of the passkeys: `localhost`, or a name below it such as
+    /// `mylla.localhost`. Browsers let only those use passkeys without https.
+    pub passkey_rp_id: Option<String>,
+    /// How long a link to the passkey page works, in seconds. Five minutes if not set.
+    pub passkey_link_secs: Option<u64>,
+    /// The Myllra channel where two devices meet to pair. By default the person's own channel,
+    /// `own-<person>`, which only they and their agents can post in. With `off`, devices pair
+    /// with a ticket instead.
+    pub pair_channel: Option<String>,
+    /// How long a pairing code can be used, in seconds. Ten minutes if not set.
+    pub pair_code_secs: Option<u64>,
 }
+
+/// The port of the passkey page (docs/OPEN-QUESTIONS.md, Q5).
+pub const PASSKEY_PORT: u16 = 47913;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -98,6 +116,38 @@ impl Settings {
         self.poll_secs
             .map_or(POLL, Duration::from_secs)
             .max(Duration::from_millis(100))
+    }
+
+    pub fn passkey_port(&self) -> u16 {
+        self.passkey_port.unwrap_or(PASSKEY_PORT)
+    }
+
+    pub fn passkey_link_lasts(&self) -> Duration {
+        let lasts = self.passkey_link_secs.map(Duration::from_secs);
+        lasts
+            .unwrap_or(Duration::from_secs(300))
+            .max(Duration::from_secs(1))
+    }
+
+    pub fn passkey_rp_id(&self) -> String {
+        let rp_id = self.passkey_rp_id.as_deref().map(str::trim);
+        rp_id.unwrap_or("localhost").to_ascii_lowercase()
+    }
+
+    pub fn pair_code_lasts(&self) -> Duration {
+        let lasts = self.pair_code_secs.map(Duration::from_secs);
+        lasts
+            .unwrap_or(crate::pair::CODE_LASTS)
+            .max(Duration::from_secs(1))
+    }
+
+    /// The channel to pair in, for a person. `None` if pairing through Myllra is off.
+    pub fn pair_channel(&self, person: &str) -> Option<String> {
+        match self.pair_channel.as_deref().map(str::trim) {
+            Some("off") => None,
+            Some(channel) => Some(channel.to_owned()),
+            None => (!person.is_empty()).then(|| format!("own-{person}")),
+        }
     }
 
     /// At least a second, so that a folder cannot use up what Myllra lets an agent post.

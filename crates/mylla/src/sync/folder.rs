@@ -14,7 +14,7 @@ use mylla_core::{
     id::{DeviceId, FolderId, OpId},
     member::MemberSet,
     op::DeviceKey,
-    proto::{MAX_MSG, Msg, Priority},
+    proto::{MAX_MSG, MAX_RECORD, MAX_RECORDS, Msg, Priority},
     state::{DraftError, LocalWrite},
 };
 use tokio::{
@@ -51,6 +51,14 @@ const LEAD: usize = 4;
 pub(crate) const CATCH_UP: Duration = Duration::from_secs(10);
 /// Ops go before all blobs.
 const OPS_FIRST: i32 = Priority::Asked as i32 + 1;
+/// Records from peers that wait for whoever checks them. More are dropped: they come again with
+/// the next stream, or when the sender learns of a new one.
+const FOUND: usize = 256;
+/// Records go in parts of this many, so that a part stays under the longest message.
+const RECORDS_AT_ONCE: usize = 32;
+
+/// Records from peers, with the device that sent them.
+pub type Found = mpsc::Receiver<(DeviceId, Vec<Bytes>)>;
 
 /// A folder that is being kept the same on all its devices. Cheap to clone.
 #[derive(Clone)]
@@ -69,6 +77,11 @@ struct Shared {
     write_at: Instant,
     /// Whoever has this takes care of the files on disk.
     files: Arc<Mutex<()>>,
+    /// The records about members that this device has, to send to peers.
+    records: watch::Sender<Vec<Bytes>>,
+    /// Records that peers sent, until someone checks them.
+    found: mpsc::Sender<(DeviceId, Vec<Bytes>)>,
+    found_rx: std::sync::Mutex<Option<Found>>,
     cancel: CancellationToken,
 }
 
@@ -127,6 +140,7 @@ impl Folder {
         let engine = context.tasks.spawn_blocking(load).await;
         let engine = engine.map_err(|_| SyncError::Closed)??;
         let (commands, inbox) = mpsc::channel(COMMANDS);
+        let (found, found_rx) = mpsc::channel(FOUND);
         let folder = Self(Arc::new(Shared {
             id: engine.state().genesis().id(),
             store,
@@ -137,6 +151,9 @@ impl Folder {
             changes: watch::Sender::new(0),
             write_at: Instant::now() + context.first_write_wait,
             files: Arc::default(),
+            records: watch::Sender::new(Vec::new()),
+            found,
+            found_rx: std::sync::Mutex::new(Some(found_rx)),
             cancel: context.cancel.clone(),
         }));
         let driver = Driver {
@@ -224,6 +241,23 @@ impl Folder {
     async fn send(&self, command: Command) -> Result<(), SyncError> {
         let sent = self.0.commands.send(command).await;
         sent.map_err(|_| SyncError::Closed)
+    }
+
+    /// The records about members that this device passes on to every peer of the folder, now and
+    /// whenever they change. Only records that the caller has checked.
+    pub fn set_records(&self, records: Vec<Bytes>) {
+        self.0.records.send_if_modified(|now| {
+            let changed = *now != records;
+            *now = records;
+            changed
+        });
+    }
+
+    /// The records that peers send, with the device that sent each part. They are not checked:
+    /// whoever takes them has to. Only the first call gets them.
+    pub fn found_records(&self) -> Option<Found> {
+        let mut found = self.0.found_rx.lock().unwrap_or_else(|e| e.into_inner());
+        found.take()
     }
 
     /// Adds what was learned about members. The caller has checked that it is true.
@@ -386,15 +420,36 @@ impl Folder {
             return Ok(());
         }
         let _ = to.set_priority(OPS_FIRST);
+        let mut records = self.0.records.subscribe();
+        // Those that we have now go first.
+        records.mark_changed();
         let write = async {
-            while let Some(msg) = outbox.recv().await {
-                wire::write(&mut to, &msg, MAX_MSG).await?;
+            loop {
+                select! {
+                    msg = outbox.recv() => match msg {
+                        Some(msg) => wire::write(&mut to, &msg, MAX_MSG).await?,
+                        None => return Ok(()),
+                    },
+                    Ok(()) = records.changed() => {
+                        let list = records.borrow_and_update().clone();
+                        for part in list.chunks(RECORDS_AT_ONCE) {
+                            wire::write(&mut to, &Msg::Records(part.to_vec()), MAX_MSG).await?;
+                        }
+                    }
+                }
             }
-            Ok(())
         };
         let read = async {
             loop {
                 let msg = wire::read(&mut from, MAX_MSG).await?;
+                if let Msg::Records(list) = msg {
+                    let fits =
+                        list.len() <= MAX_RECORDS && list.iter().all(|r| r.len() <= MAX_RECORD);
+                    if fits && !list.is_empty() && self.0.found.try_send((device, list)).is_err() {
+                        debug!(%device, "records from a peer are dropped: too many wait");
+                    }
+                    continue;
+                }
                 let event = Event::Msg(link, msg);
                 if self.send(Command::Event(event)).await.is_err() {
                     return Ok(());

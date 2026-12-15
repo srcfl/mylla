@@ -7,9 +7,12 @@ use serde_json::json;
 use tokio::time::{Instant, timeout_at};
 
 use super::types::{
-    BlameReply, BlameRequest, DiffReply, DiffRequest, ErrorReply, JoinReply, JoinRequest,
-    ListReply, LogEntry, LogReply, ReadReply, ReadRequest, RestoreRequest, ShareReply,
-    ShareRequest, Status, Target, WriteReply, WriteRequest,
+    BlameReply, BlameRequest, CeremonyOutcome, CeremonyReply, CeremonyRequest, DiffReply,
+    DiffRequest, ErrorReply, JoinReply, JoinRequest, ListReply, LogEntry, LogReply,
+    PairAcceptReply, PairAcceptRequest, PairAnswerRequest, PairNextRequest, PairOfferReply,
+    PairOfferRequest, PairState, PasskeyInfo, PasskeyList, ReadReply, ReadRequest, RegisterRequest,
+    RemoveRequest, RestoreRequest, ShareReply, ShareRequest, Status, Target, WriteReply,
+    WriteRequest,
 };
 
 /// The host name in the URLs. The socket decides where they go.
@@ -134,6 +137,78 @@ impl Client {
 
     pub async fn blame(&self, request: &BlameRequest) -> Result<BlameReply, ClientError> {
         self.post("blame", request).await
+    }
+
+    pub async fn register_passkey(&self, label: &str) -> Result<CeremonyReply, ClientError> {
+        let request = RegisterRequest {
+            label: label.into(),
+        };
+        self.post("passkey/register", &request).await
+    }
+
+    pub async fn login_passkey(&self) -> Result<CeremonyReply, ClientError> {
+        self.post("passkey/login", &json!({})).await
+    }
+
+    pub async fn login_myllra(&self) -> Result<CeremonyReply, ClientError> {
+        self.post("login", &json!({})).await
+    }
+
+    pub async fn passkeys(&self) -> Result<Vec<PasskeyInfo>, ClientError> {
+        let request = self.http.get(format!("{BASE}/v0/passkey/list"));
+        let list: PasskeyList = self.answer(request.send().await).await?;
+        Ok(list.passkeys)
+    }
+
+    pub async fn remove_passkey(
+        &self,
+        request: &RemoveRequest,
+    ) -> Result<PasskeyInfo, ClientError> {
+        self.post("passkey/remove", request).await
+    }
+
+    /// Waits until a ceremony has ended.
+    pub async fn ceremony(&self, ceremony: &str) -> Result<CeremonyOutcome, ClientError> {
+        let request = CeremonyRequest {
+            ceremony: ceremony.into(),
+        };
+        loop {
+            match self.post("ceremony", &request).await {
+                Err(error) if error.code() == "waiting" => continue,
+                result => return result,
+            }
+        }
+    }
+
+    pub async fn pair_offer(
+        &self,
+        request: &PairOfferRequest,
+    ) -> Result<PairOfferReply, ClientError> {
+        self.post("pair/offer", request).await
+    }
+
+    /// The next step of a pairing after `after`, or the same if none came for a while.
+    pub async fn pair_next(&self, offer: &str, after: u64) -> Result<PairState, ClientError> {
+        let request = PairNextRequest {
+            offer: offer.into(),
+            after,
+        };
+        self.post("pair/next", &request).await
+    }
+
+    pub async fn pair_answer(&self, offer: &str, yes: bool) -> Result<PairState, ClientError> {
+        let request = PairAnswerRequest {
+            offer: offer.into(),
+            yes,
+        };
+        self.post("pair/answer", &request).await
+    }
+
+    pub async fn pair_accept(
+        &self,
+        request: &PairAcceptRequest,
+    ) -> Result<PairAcceptReply, ClientError> {
+        self.post("pair/accept", request).await
     }
 
     /// The ops that come within `wait`. Returns soon after the first ones.

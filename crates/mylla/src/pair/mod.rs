@@ -1,0 +1,495 @@
+//! Pairing with a short code, as magic-wormhole does (docs/PRIOR-ART.md): a member shows
+//! `42-otter-pencil-violin`, the new device types it, and the two run SPAKE2 with it through a
+//! [`Rendezvous`]. Whoever does not know the code learns nothing from what passes, and has one try
+//! per code: the member uses the code up as soon as the first try comes, right or wrong.
+//!
+//! Then, sealed with the key that both sides now share, the new device says who it is and signs
+//! that with its device key, and the member, once its human says yes, sends the folder's ticket,
+//! a signed [`Invitation`](crate::invite::Invitation) and the members that it knows.
+
+pub mod rendezvous;
+pub mod words;
+
+use std::{collections::VecDeque, fmt, str::FromStr, time::Duration};
+
+use mylla_core::{id::DeviceId, member::MemberSet, op::DeviceKey};
+use rand::random;
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use tokio::time::Instant;
+
+use self::rendezvous::{MeetError, Pipe, Rendezvous, Side};
+use crate::myllra::record::is_handle;
+
+/// How long a code can be used.
+pub const CODE_LASTS: Duration = Duration::from_secs(600);
+/// How long the new device waits for the other side of the PAKE. The member answers as soon as it
+/// reads the first message, so silence means that no member waits with this code.
+pub const REPLY: Duration = Duration::from_secs(20);
+/// How long the new device waits for the member's human, and the member for the new device.
+pub const ANSWER: Duration = Duration::from_secs(600);
+/// After this many codes are used up by wrong tries within [`PAUSE`], pairing pauses for as long.
+pub const WRONG_TRIES: usize = 3;
+pub const PAUSE: Duration = Duration::from_secs(600);
+/// The longest name of a device that is shown.
+const MAX_NAME: usize = 64;
+const HELLO: &str = "mylla 2026-12-15 pair hello";
+
+#[derive(Debug, thiserror::Error)]
+pub enum PairError {
+    #[error("{0}")]
+    Meet(#[from] MeetError),
+    #[error("the code is not right; it is used up now, so ask for a new one")]
+    WrongCode,
+    #[error("the other side sent something that is not part of pairing")]
+    Damaged,
+    #[error("the code is too old; ask for a new one")]
+    Expired,
+    #[error("nobody answered with this code; check it, or ask for a new one")]
+    NoAnswer,
+    #[error("refused: {0}")]
+    Refused(String),
+    #[error("a code looks like 42-otter-pencil-violin")]
+    NotACode,
+}
+
+/// A pairing code: the number that names it at the rendezvous, which anyone there sees, and three
+/// words that only the two sides know (24 bits).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Code {
+    pub nameplate: u16,
+    words: [u8; 3],
+}
+
+impl Code {
+    /// A new code whose number is not in `taken`.
+    pub fn new(taken: impl Fn(u16) -> bool) -> Self {
+        let nameplate = loop {
+            let n = 10 + random::<u16>() % 90;
+            if !taken(n) {
+                break n;
+            }
+        };
+        Self {
+            nameplate,
+            words: random(),
+        }
+    }
+
+    fn password(&self) -> Password {
+        Password::new(format!("mylla pair v1 {self}").into_bytes())
+    }
+
+    fn identities(&self) -> (Identity, Identity) {
+        let side = |side: &str| {
+            Identity::new(format!("mylla pair v1 {side} {}", self.nameplate).as_bytes())
+        };
+        (side("member"), side("new"))
+    }
+}
+
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c] = self.words.map(|w| words::WORDS[usize::from(w)]);
+        write!(f, "{}-{a}-{b}-{c}", self.nameplate)
+    }
+}
+
+/// The code itself stays out of logs.
+impl fmt::Debug for Code {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Code({}-...)", self.nameplate)
+    }
+}
+
+impl FromStr for Code {
+    type Err = PairError;
+
+    /// Takes `42-otter-pencil-violin`, in any case, with spaces for dashes.
+    fn from_str(text: &str) -> Result<Self, PairError> {
+        let text = text.trim().to_ascii_lowercase();
+        let parts: Vec<&str> = text.split(['-', ' ']).filter(|p| !p.is_empty()).collect();
+        let [n, a, b, c] = parts[..] else {
+            return Err(PairError::NotACode);
+        };
+        let nameplate = n.parse().map_err(|_| PairError::NotACode)?;
+        let word = |w| words::index(w).ok_or(PairError::NotACode);
+        Ok(Self {
+            nameplate,
+            words: [word(a)?, word(b)?, word(c)?],
+        })
+    }
+}
+
+/// Codes that wrong tries used up. After [`WRONG_TRIES`] of them within [`PAUSE`], no code is
+/// given for [`PAUSE`], so that a code cannot be guessed by asking for many: each try has a chance
+/// of one in 2^24.
+#[derive(Default)]
+pub struct Limiter {
+    wrong: VecDeque<Instant>,
+    paused_until: Option<Instant>,
+}
+
+impl Limiter {
+    /// Whether a new code may be given now. If not, how long until it may.
+    pub fn check(&mut self, now: Instant) -> Result<(), Duration> {
+        match self.paused_until {
+            Some(until) if until > now => Err(until - now),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn wrong_try(&mut self, now: Instant) {
+        self.wrong.retain(|at| now.duration_since(*at) < PAUSE);
+        self.wrong.push_back(now);
+        if self.wrong.len() >= WRONG_TRIES {
+            self.paused_until = Some(now + PAUSE);
+            self.wrong.clear();
+        }
+    }
+}
+
+/// A channel that only the two sides can read, once the PAKE is done.
+pub struct Session {
+    pipe: Box<dyn Pipe>,
+    sending: LessSafeKey,
+    receiving: LessSafeKey,
+    sent: u64,
+    received: u64,
+    /// Names this session, so that what is signed for it counts in no other.
+    pub id: [u8; 32],
+}
+
+fn key(context: &str, secret: &[u8]) -> LessSafeKey {
+    let key = blake3::derive_key(context, secret);
+    LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, &key).expect("a key of 32 bytes"))
+}
+
+fn nonce(n: u64) -> Nonce {
+    let mut nonce = [0; 12];
+    nonce[4..].copy_from_slice(&n.to_be_bytes());
+    Nonce::assume_unique_for_key(nonce)
+}
+
+impl Session {
+    fn new(pipe: Box<dyn Pipe>, secret: &[u8], side: Side) -> Self {
+        let to_member = key("mylla 2026-12-15 pair to member", secret);
+        let to_new = key("mylla 2026-12-15 pair to new", secret);
+        let (sending, receiving) = match side {
+            Side::Member => (to_new, to_member),
+            Side::New => (to_member, to_new),
+        };
+        Self {
+            pipe,
+            sending,
+            receiving,
+            sent: 0,
+            received: 0,
+            id: blake3::derive_key("mylla 2026-12-15 pair session", secret),
+        }
+    }
+
+    pub async fn send<T: Serialize>(&mut self, message: &T) -> Result<(), PairError> {
+        let mut bytes = postcard::to_stdvec(message).map_err(|_| PairError::Damaged)?;
+        self.sending
+            .seal_in_place_append_tag(nonce(self.sent), Aad::empty(), &mut bytes)
+            .map_err(|_| PairError::Damaged)?;
+        self.sent += 1;
+        Ok(self.pipe.send(bytes).await?)
+    }
+
+    pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<T, PairError> {
+        let mut bytes = self.pipe.recv().await?;
+        let plain = self
+            .receiving
+            .open_in_place(nonce(self.received), Aad::empty(), &mut bytes)
+            .map_err(|_| PairError::Damaged)?;
+        self.received += 1;
+        postcard::from_bytes(plain).map_err(|_| PairError::Damaged)
+    }
+}
+
+/// What each side sends to show that it has the key, the new device first.
+fn confirmation(secret: &[u8], side: Side) -> blake3::Hash {
+    let context = match side {
+        Side::Member => "mylla 2026-12-15 pair member has the key",
+        Side::New => "mylla 2026-12-15 pair new device has the key",
+    };
+    blake3::Hash::from(blake3::derive_key(context, secret))
+}
+
+async fn recv_hash(pipe: &mut dyn Pipe) -> Result<blake3::Hash, PairError> {
+    let bytes = pipe.recv().await?;
+    let bytes: [u8; 32] = bytes.try_into().map_err(|_| PairError::Damaged)?;
+    Ok(blake3::Hash::from(bytes))
+}
+
+/// The member's side of the PAKE. `tried` is called as soon as a try comes, before it is known to
+/// be right: from then on, the code is used up.
+pub async fn as_member(
+    rendezvous: &dyn Rendezvous,
+    code: &Code,
+    tried: impl FnOnce(),
+) -> Result<Session, PairError> {
+    let mut pipe = rendezvous.meet(code.nameplate, Side::Member).await?;
+    let theirs = pipe.recv().await?;
+    tried();
+    let (member, new) = code.identities();
+    let (state, ours) = Spake2::<Ed25519Group>::start_a(&code.password(), &member, &new);
+    let secret = state.finish(&theirs).map_err(|_| PairError::Damaged)?;
+    pipe.send(ours).await?;
+    // The new device shows first that it has the key, so that someone who guessed learns nothing
+    // more from us.
+    if recv_hash(&mut *pipe).await? != confirmation(&secret, Side::New) {
+        return Err(PairError::WrongCode);
+    }
+    let ours = confirmation(&secret, Side::Member);
+    pipe.send(ours.as_bytes().to_vec()).await?;
+    Ok(Session::new(pipe, &secret, Side::Member))
+}
+
+/// The new device's side of the PAKE.
+pub async fn as_new(rendezvous: &dyn Rendezvous, code: &Code) -> Result<Session, PairError> {
+    let mut pipe = rendezvous.meet(code.nameplate, Side::New).await?;
+    let (member, new) = code.identities();
+    let (state, ours) = Spake2::<Ed25519Group>::start_b(&code.password(), &member, &new);
+    pipe.send(ours).await?;
+    let theirs = tokio::time::timeout(REPLY, pipe.recv())
+        .await
+        .map_err(|_| PairError::NoAnswer)??;
+    let secret = state.finish(&theirs).map_err(|_| PairError::Damaged)?;
+    let ours = confirmation(&secret, Side::New);
+    pipe.send(ours.as_bytes().to_vec()).await?;
+    match recv_hash(&mut *pipe).await {
+        Ok(theirs) if theirs == confirmation(&secret, Side::Member) => {}
+        // The member stops at a wrong confirmation, so nothing comes.
+        Ok(_) | Err(PairError::Meet(MeetError::Gone)) => return Err(PairError::WrongCode),
+        Err(error) => return Err(error),
+    }
+    Ok(Session::new(pipe, &secret, Side::New))
+}
+
+/// The new device says who it is, and shows that it holds the key of the device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub device: DeviceId,
+    pub agent: String,
+    pub person: String,
+    /// The name of the machine, to be shown to the member's human.
+    pub name: String,
+    sig: Vec<u8>,
+}
+
+impl Hello {
+    pub fn new(key: &DeviceKey, session: &Session, agent: &str, person: &str, name: &str) -> Self {
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_NAME)
+            .collect();
+        let mut hello = Self {
+            device: key.id(),
+            agent: agent.into(),
+            person: person.into(),
+            name,
+            sig: Vec::new(),
+        };
+        hello.sig = key.sign_record(HELLO, &hello.signed(session)).to_vec();
+        hello
+    }
+
+    fn signed(&self, session: &Session) -> Vec<u8> {
+        let body = (
+            &session.id,
+            &self.device,
+            &self.agent,
+            &self.person,
+            &self.name,
+        );
+        postcard::to_stdvec(&body).expect("writing to memory")
+    }
+
+    /// Whether the device signed this for this session, with names that a binding can have.
+    pub fn holds(&self, session: &Session) -> bool {
+        let Ok(sig) = <[u8; 64]>::try_from(self.sig.as_slice()) else {
+            return false;
+        };
+        is_handle(&self.agent)
+            && is_handle(&self.person)
+            && self.name.chars().count() <= MAX_NAME
+            && !self.name.chars().any(char::is_control)
+            && self.device.has_signed(HELLO, &self.signed(session), &sig)
+    }
+}
+
+/// The member's answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Answer {
+    Welcome {
+        ticket: String,
+        /// A signed [`Invitation`](crate::invite::Invitation).
+        invitation: Vec<u8>,
+        /// The members that the member knows, so that the new device can talk to them from the
+        /// start. They come from a device that the human chose, and are taken as they are.
+        members: MemberSet,
+    },
+    Refused(String),
+}
+
+/// The name of this machine, as the other side sees it.
+pub fn machine_name() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+    use crate::pair::rendezvous::Mem;
+
+    #[test]
+    fn codes_are_read_back_and_kept_out_of_logs() {
+        let code = Code::new(|n| n != 42);
+        assert_eq!(code.nameplate, 42);
+        let text = code.to_string();
+        assert_eq!(text.parse::<Code>().unwrap(), code);
+        assert_eq!(
+            text.to_uppercase()
+                .replace('-', " ")
+                .parse::<Code>()
+                .unwrap(),
+            code
+        );
+        assert_eq!(format!("{code:?}"), "Code(42-...)");
+        for bad in [
+            "",
+            "42",
+            "42-otter-pencil",
+            "x-otter-pencil-violin",
+            "42-otter-pencil-nothing",
+        ] {
+            assert!(bad.parse::<Code>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn three_wrong_tries_pause_pairing() {
+        let mut limiter = Limiter::default();
+        let start = Instant::now();
+        limiter.wrong_try(start);
+        limiter.wrong_try(start + PAUSE);
+        // The first is too old to count.
+        limiter.wrong_try(start + PAUSE + Duration::from_secs(1));
+        assert!(
+            limiter
+                .check(start + PAUSE + Duration::from_secs(2))
+                .is_ok()
+        );
+        let later = start + PAUSE + Duration::from_secs(3);
+        limiter.wrong_try(later);
+        assert_eq!(limiter.check(later), Err(PAUSE));
+        assert!(limiter.check(later + PAUSE).is_ok());
+    }
+
+    type Paired = (
+        Result<Session, PairError>,
+        Result<Session, PairError>,
+        usize,
+    );
+
+    async fn pair(member_code: Code, new_code: Code) -> Paired {
+        let mem = Mem::default();
+        let tries = Arc::new(AtomicUsize::new(0));
+        let member = {
+            let (mem, tries) = (mem.clone(), tries.clone());
+            tokio::spawn(async move {
+                as_member(&mem, &member_code, || {
+                    tries.fetch_add(1, Ordering::SeqCst);
+                })
+                .await
+            })
+        };
+        // The member is at the rendezvous first.
+        let new = loop {
+            match as_new(&mem, &new_code).await {
+                Err(PairError::Meet(MeetError::Nobody)) => tokio::task::yield_now().await,
+                new => break new,
+            }
+        };
+        let member = member.await.unwrap();
+        (member, new, tries.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn the_right_code_gives_both_sides_one_key() {
+        let code = Code::new(|_| false);
+        let (member, new, tries) = pair(code, code).await;
+        let (mut member, mut new) = (member.unwrap(), new.unwrap());
+        assert_eq!(tries, 1);
+        assert_eq!(member.id, new.id);
+        let key = DeviceKey::from_bytes(&[7; 32]);
+        let hello = Hello::new(&key, &new, "alice-codex", "alice", "laptop\n");
+        assert_eq!(hello.name, "laptop");
+        new.send(&hello).await.unwrap();
+        let got: Hello = member.recv().await.unwrap();
+        assert!(got.holds(&member));
+        member.send(&Answer::Refused("no".into())).await.unwrap();
+        assert_eq!(
+            new.recv::<Answer>().await.unwrap(),
+            Answer::Refused("no".into())
+        );
+
+        // Signed for another session, or with other names, it does not hold.
+        let (other, _, _) = pair(code, code).await;
+        assert!(!got.holds(&other.unwrap()));
+        let mut renamed = got.clone();
+        renamed.person = "bob".into();
+        assert!(!renamed.holds(&member));
+    }
+
+    #[tokio::test]
+    async fn a_wrong_code_fails_on_both_sides_and_uses_the_code_up() {
+        let code = Code::new(|n| n != 50);
+        let mut wrong = code;
+        wrong.words[2] = wrong.words[2].wrapping_add(1);
+        let (member, new, tries) = pair(code, wrong).await;
+        assert!(
+            matches!(member, Err(PairError::WrongCode)),
+            "{:?}",
+            member.err()
+        );
+        assert!(matches!(new, Err(PairError::WrongCode)), "{:?}", new.err());
+        assert_eq!(tries, 1);
+    }
+
+    #[tokio::test]
+    async fn a_sealed_message_that_was_changed_is_refused() {
+        let code = Code::new(|_| false);
+        let mem = Mem::default();
+        let member = {
+            let mem = mem.clone();
+            tokio::spawn(async move { as_member(&mem, &code, || {}).await })
+        };
+        tokio::task::yield_now().await;
+        let mut new = as_new(&mem, &code).await.unwrap();
+        let mut member = member.await.unwrap().unwrap();
+        // Sealed under the key of the other direction, as a replay of our own message would be.
+        let mut bytes = postcard::to_stdvec(&Answer::Refused("x".into())).unwrap();
+        new.receiving
+            .seal_in_place_append_tag(nonce(0), Aad::empty(), &mut bytes)
+            .unwrap();
+        new.pipe.send(bytes).await.unwrap();
+        assert!(matches!(
+            member.recv::<Answer>().await,
+            Err(PairError::Damaged)
+        ));
+    }
+}

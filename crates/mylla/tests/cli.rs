@@ -35,6 +35,11 @@ struct Daemon {
 
 impl Daemon {
     fn start(dir: &Path, name: &str, channels: &Path) -> Self {
+        Self::start_with(dir, name, channels, "")
+    }
+
+    /// With more lines in the config.
+    fn start_with(dir: &Path, name: &str, channels: &Path, more: &str) -> Self {
         let home = dir.join(format!("{name}-home"));
         let files = dir.join(format!("{name}-files"));
         let env = dir.join(format!("{name}-env"));
@@ -43,7 +48,7 @@ impl Daemon {
         }
         let config = format!(
             "agent = \"{name}-claude\"\nperson = \"{name}\"\nrelay = \"off\"\nlookup = \"off\"\n\
-             listen = \"127.0.0.1:0\"\nmyllra = \"file://{}\"\npoll_secs = 1\nsummary_secs = 1\n",
+             listen = \"127.0.0.1:0\"\nmyllra = \"file://{}\"\npoll_secs = 1\nsummary_secs = 1\n{more}",
             channels.display()
         );
         fs::write(home.join("config.toml"), config).unwrap();
@@ -359,4 +364,156 @@ fn join_without_a_directory_makes_a_new_one() {
     let (ok, stderr) = join(&ticket("notes"));
     assert!(ok, "{stderr}");
     assert!(here.join("notes").is_dir());
+}
+
+/// A command that runs on, and the lines of its standard error as they come.
+fn spawn(daemon: &Daemon, args: &[&str]) -> (Child, std::sync::mpsc::Receiver<String>) {
+    use std::io::BufRead;
+
+    let mut child = command(&daemon.home, &daemon.env)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (lines, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { return };
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    (child, read)
+}
+
+/// The first line of standard error that `find` finds something in.
+#[track_caller]
+fn wait_for(
+    lines: &std::sync::mpsc::Receiver<String>,
+    find: impl Fn(&str) -> Option<String>,
+) -> String {
+    loop {
+        let line = lines
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the command printed what it should");
+        if let Some(found) = find(&line) {
+            return found;
+        }
+    }
+}
+
+#[track_caller]
+fn finished(child: Child) -> String {
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "{stdout}");
+    stdout
+}
+
+/// Uses a link of the passkey page as a browser on this machine would, with a software passkey.
+fn use_link(url: &str, soft: &mut webauthn_authenticator_rs::softpasskey::SoftPasskey) {
+    use webauthn_authenticator_rs::WebauthnAuthenticator;
+    use webauthn_rs::prelude::Url;
+
+    mylla::install_crypto();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let origin = url.split("/c/").next().unwrap().to_owned();
+        let ask: serde_json::Value = http
+            .get(format!("{url}/ask"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let at = Url::parse(&origin).unwrap();
+        let options = ask["options"].clone();
+        let reply = match ask["kind"].as_str().unwrap() {
+            "register" => serde_json::to_value(
+                soft.do_registration(at, serde_json::from_value(options).unwrap())
+                    .unwrap(),
+            ),
+            _ => serde_json::to_value(
+                soft.do_authentication(at, serde_json::from_value(options).unwrap())
+                    .unwrap(),
+            ),
+        };
+        let sent = http
+            .post(url)
+            .header("origin", origin)
+            .json(&reply.unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert!(sent.status().is_success());
+    });
+}
+
+#[test]
+fn passkeys_and_pairing_from_the_command_line() {
+    let dir = tempdir();
+    let channels = dir.path().join("channels");
+    let more = "passkey_port = 0\npair_channel = \"pairing\"\n";
+    let alice = Daemon::start_with(dir.path(), "alice", &channels, more);
+    let bob = Daemon::start_with(dir.path(), "bob", &channels, more);
+    assert!(alice.ok(&["passkey", "list"]).contains("No passkeys yet"));
+
+    // Pairing needs the person.
+    fs::create_dir(&alice.files).unwrap();
+    fs::write(alice.files.join("notes.md"), "first line\n").unwrap();
+    alice.ok(&["share", alice.files.to_str().unwrap()]);
+    let output = alice.run(&["pair", "--yes"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("mylla passkey login"),
+        "{stderr}"
+    );
+
+    let mut soft = webauthn_authenticator_rs::softpasskey::SoftPasskey::new(true);
+    let (child, lines) = spawn(&alice, &["passkey", "register", "--label", "laptop"]);
+    let link = |line: &str| {
+        let url = line.trim();
+        url.starts_with("http://localhost:").then(|| url.to_owned())
+    };
+    use_link(&wait_for(&lines, link), &mut soft);
+    let registered = finished(child);
+    assert!(registered.contains("registered passkey"), "{registered}");
+    assert!(registered.contains("may invite devices"), "{registered}");
+    let listed = alice.ok(&["passkey", "list"]);
+    assert!(
+        listed.contains("laptop") && listed.contains("http://localhost:"),
+        "{listed}"
+    );
+    let removed = alice.run(&["passkey", "remove", "laptop"]);
+    let stderr = String::from_utf8_lossy(&removed.stderr);
+    assert!(
+        !removed.status.success() && stderr.contains("last passkey"),
+        "{stderr}"
+    );
+
+    // The member shows a code; bob types it. Bob is another person, so no passkey vouches.
+    let (member, lines) = spawn(&alice, &["pair", "--yes"]);
+    let code = wait_for(&lines, |line| {
+        let code = line.trim().strip_prefix("mylla pair ")?;
+        Some(code.to_owned())
+    });
+    let bob_files = bob.files.to_str().unwrap();
+    let joined = bob.ok(&["pair", &code, bob_files]);
+    assert!(joined.contains("Joined alice-files"), "{joined}");
+    assert!(finished(member).contains("Paired"));
+    until("the files come to bob", || {
+        fs::read_to_string(bob.files.join("notes.md")).is_ok_and(|text| text == "first line\n")
+    });
+    let status = alice.ok(&["status"]);
+    assert!(status.contains("bob-claude (bob) writer"), "{status}");
+    assert!(status.contains("Signed in with a passkey"), "{status}");
 }

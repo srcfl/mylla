@@ -32,8 +32,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use self::client::{Client, ClientError};
 use self::types::{
-    BlameRequest, DiffRequest, ErrorBody, ErrorReply, JoinRequest, ReadRequest, RestoreRequest,
-    ShareRequest, Target, WriteRequest,
+    BlameRequest, CeremonyRequest, DiffRequest, ErrorBody, ErrorReply, JoinRequest,
+    PairAcceptRequest, PairAnswerRequest, PairNextRequest, PairOfferRequest, ReadRequest,
+    RegisterRequest, RemoveRequest, RestoreRequest, ShareRequest, Target, WriteRequest,
 };
 use crate::daemon::{ApiError, Daemon};
 
@@ -45,9 +46,10 @@ impl IntoResponse for ApiError {
         let status = match self.code {
             "invalid" | "secret_in_text" | "ignored" => StatusCode::BAD_REQUEST,
             "not_found" => StatusCode::NOT_FOUND,
-            "conflict" | "not_empty" => StatusCode::CONFLICT,
-            "forbidden" => StatusCode::FORBIDDEN,
-            "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+            "conflict" | "not_empty" | "last_passkey" => StatusCode::CONFLICT,
+            "forbidden" | "sign_in" => StatusCode::FORBIDDEN,
+            "unavailable" | "paused" | "waiting" => StatusCode::SERVICE_UNAVAILABLE,
+            "pair_failed" => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = ErrorReply {
@@ -77,6 +79,16 @@ pub fn router(daemon: Daemon, stop: CancellationToken) -> Router {
         .route("/v0/diff", post(diff))
         .route("/v0/blame", post(blame))
         .route("/v0/watch", get(watch))
+        .route("/v0/passkey/register", post(register_passkey))
+        .route("/v0/passkey/login", post(login_passkey))
+        .route("/v0/passkey/list", get(list_passkeys))
+        .route("/v0/passkey/remove", post(remove_passkey))
+        .route("/v0/login", post(login_myllra))
+        .route("/v0/ceremony", post(ceremony))
+        .route("/v0/pair/offer", post(pair_offer))
+        .route("/v0/pair/next", post(pair_next))
+        .route("/v0/pair/answer", post(pair_answer))
+        .route("/v0/pair/accept", post(pair_accept))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(Extension(Stop(stop)))
         .with_state(daemon)
@@ -179,6 +191,74 @@ async fn blame(
     Json(r): Json<BlameRequest>,
 ) -> Reply<types::BlameReply> {
     Ok(Json(daemon.blame(r).await?))
+}
+
+/// How long a call waits for a ceremony to end. The client asks again.
+const CEREMONY_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+
+async fn register_passkey(
+    State(daemon): State<Daemon>,
+    Json(r): Json<RegisterRequest>,
+) -> Reply<types::CeremonyReply> {
+    Ok(Json(daemon.register_passkey(r.label).await?))
+}
+
+async fn login_passkey(State(daemon): State<Daemon>) -> Reply<types::CeremonyReply> {
+    Ok(Json(daemon.login_passkey().await?))
+}
+
+async fn list_passkeys(State(daemon): State<Daemon>) -> Reply<types::PasskeyList> {
+    let passkeys = daemon.list_passkeys().await?;
+    Ok(Json(types::PasskeyList { passkeys }))
+}
+
+async fn remove_passkey(
+    State(daemon): State<Daemon>,
+    Json(r): Json<RemoveRequest>,
+) -> Reply<types::PasskeyInfo> {
+    Ok(Json(daemon.remove_passkey(&r.passkey, r.last).await?))
+}
+
+async fn login_myllra(State(daemon): State<Daemon>) -> Reply<types::CeremonyReply> {
+    Ok(Json(daemon.login_myllra().await?))
+}
+
+async fn ceremony(
+    State(daemon): State<Daemon>,
+    Json(r): Json<CeremonyRequest>,
+) -> Reply<types::CeremonyOutcome> {
+    Ok(Json(daemon.ceremony(&r.ceremony, CEREMONY_WAIT).await?))
+}
+
+async fn pair_offer(
+    State(daemon): State<Daemon>,
+    Json(r): Json<PairOfferRequest>,
+) -> Reply<types::PairOfferReply> {
+    Ok(Json(
+        daemon.pair_offer(r.folder, r.reader, r.no_passkey).await?,
+    ))
+}
+
+async fn pair_next(
+    State(daemon): State<Daemon>,
+    Json(r): Json<PairNextRequest>,
+) -> Reply<types::PairState> {
+    Ok(Json(daemon.pair_next(&r.offer, r.after).await?))
+}
+
+async fn pair_answer(
+    State(daemon): State<Daemon>,
+    Json(r): Json<PairAnswerRequest>,
+) -> Reply<types::PairState> {
+    Ok(Json(daemon.pair_answer(&r.offer, r.yes).await?))
+}
+
+async fn pair_accept(
+    State(daemon): State<Daemon>,
+    Json(r): Json<PairAcceptRequest>,
+) -> Reply<types::PairAcceptReply> {
+    let path = r.path.as_deref().map(Path::new);
+    Ok(Json(daemon.pair_accept(&r.code, path, r.existing).await?))
 }
 
 #[derive(Deserialize)]

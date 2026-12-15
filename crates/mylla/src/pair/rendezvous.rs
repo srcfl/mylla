@@ -1,0 +1,399 @@
+//! Where two devices meet to pair: a place that passes messages between exactly two sides, and
+//! knows only the number of the code. Nothing it carries is secret before the PAKE, and after it
+//! everything is sealed, so it needs no trust. It can be a Myllra channel or anything else that
+//! carries messages (decision D17).
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use rand::random;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep},
+};
+
+use crate::myllra::{MsgId, Myllra, MyllraError};
+
+/// The longest message that a pipe carries.
+pub const MAX_MESSAGE: usize = 256 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum MeetError {
+    #[error("nobody waits with this code; check the number, or ask for a new code")]
+    Nobody,
+    #[error("someone else is pairing with this code already")]
+    Taken,
+    #[error("the other side has gone")]
+    Gone,
+    #[error("a message is too long")]
+    TooLong,
+    #[error("cannot pass messages through Myllra: {0}")]
+    Myllra(#[from] MyllraError),
+}
+
+/// Which side of a pairing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// The device that is a member already and shows the code.
+    Member,
+    /// The device that types the code.
+    New,
+}
+
+/// Two-way, in order, between the two sides of one pairing.
+#[async_trait]
+pub trait Pipe: Send {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), MeetError>;
+    /// The next message from the other side. Waits for as long as it takes: the caller sets the
+    /// time limits.
+    async fn recv(&mut self) -> Result<Vec<u8>, MeetError>;
+}
+
+#[async_trait]
+pub trait Rendezvous: Send + Sync + 'static {
+    /// Meets the other side of the code with this number. The member comes first.
+    async fn meet(&self, nameplate: u16, side: Side) -> Result<Box<dyn Pipe>, MeetError>;
+}
+
+/// In memory, for tests: both sides in one process.
+#[derive(Clone, Default)]
+pub struct Mem(Arc<Mutex<HashMap<u16, MemSlot>>>);
+
+struct MemSlot {
+    to_member: mpsc::UnboundedSender<Vec<u8>>,
+    /// Until a new device takes it.
+    new_inbox: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
+}
+
+struct MemPipe {
+    to: mpsc::UnboundedSender<Vec<u8>>,
+    from: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+#[async_trait]
+impl Pipe for MemPipe {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), MeetError> {
+        if message.len() > MAX_MESSAGE {
+            return Err(MeetError::TooLong);
+        }
+        self.to.send(message).map_err(|_| MeetError::Gone)
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>, MeetError> {
+        self.from.recv().await.ok_or(MeetError::Gone)
+    }
+}
+
+#[async_trait]
+impl Rendezvous for Mem {
+    async fn meet(&self, nameplate: u16, side: Side) -> Result<Box<dyn Pipe>, MeetError> {
+        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match side {
+            Side::Member => {
+                let (to_member, member_inbox) = mpsc::unbounded_channel();
+                let (to_new, new_inbox) = mpsc::unbounded_channel();
+                let member = MemPipe {
+                    to: to_new,
+                    from: member_inbox,
+                };
+                let slot = MemSlot {
+                    to_member,
+                    new_inbox: Some(new_inbox),
+                };
+                slots.insert(nameplate, slot);
+                Ok(Box::new(member))
+            }
+            Side::New => {
+                let slot = slots.get_mut(&nameplate).ok_or(MeetError::Nobody)?;
+                // The member has gone: the code ran out, or was used.
+                if slot.to_member.is_closed() {
+                    return Err(MeetError::Nobody);
+                }
+                let inbox = slot.new_inbox.take().ok_or(MeetError::Taken)?;
+                Ok(Box::new(MemPipe {
+                    to: slot.to_member.clone(),
+                    from: inbox,
+                }))
+            }
+        }
+    }
+}
+
+/// Messages in a Myllra channel, such as the person's own `own-<handle>`. Each message is one or
+/// more posts:
+///
+/// ~~~text
+/// mylla:pair v=1 n=<nameplate> open
+/// mylla:pair v=1 n=<nameplate> s=<session> from=m|n i=<message> part=<j>/<k> <base64url>
+/// ~~~
+///
+/// The member posts `open` before it shows the code, and reads only what comes after it. The new
+/// device picks a session of its own, and the member takes the first session that speaks: anyone
+/// who can post in the channel can try a code, but each try uses it up.
+pub struct Channel {
+    myllra: Arc<dyn Myllra>,
+    channel: String,
+    /// The shortest wait between two reads of the channel. It grows while nothing comes.
+    poll: Duration,
+}
+
+/// The most bytes in one post, so that it stays under Myllra's limit in base64.
+const PART: usize = 8 * 1024;
+const MAX_PARTS: usize = MAX_MESSAGE / PART;
+const PREFIX: &str = "mylla:pair v=1";
+/// The longest wait between two reads of the channel.
+const MAX_POLL: Duration = Duration::from_secs(2);
+
+impl Channel {
+    pub fn new(myllra: Arc<dyn Myllra>, channel: String, poll: Duration) -> Self {
+        Self {
+            myllra,
+            channel,
+            poll,
+        }
+    }
+}
+
+#[async_trait]
+impl Rendezvous for Channel {
+    async fn meet(&self, nameplate: u16, side: Side) -> Result<Box<dyn Pipe>, MeetError> {
+        let mut pipe = ChannelPipe {
+            myllra: self.myllra.clone(),
+            channel: self.channel.clone(),
+            poll: self.poll,
+            nameplate,
+            side,
+            session: None,
+            cursor: None,
+            sent: 0,
+            received: 0,
+            parts: BTreeMap::new(),
+            ready: BTreeMap::new(),
+        };
+        match side {
+            Side::Member => {
+                let text = format!("{PREFIX} n={nameplate} open");
+                let nonce = HEXLOWER.encode(&random::<[u8; 8]>());
+                let id = self
+                    .myllra
+                    .post(&self.channel, &text, &format!("mylla-pair-open-{nonce}"))
+                    .await?;
+                pipe.cursor = Some(id);
+            }
+            Side::New => pipe.session = Some(HEXLOWER.encode(&random::<[u8; 8]>())),
+        }
+        Ok(Box::new(pipe))
+    }
+}
+
+struct ChannelPipe {
+    myllra: Arc<dyn Myllra>,
+    channel: String,
+    poll: Duration,
+    nameplate: u16,
+    side: Side,
+    /// The new device's session. The member learns it from the first message.
+    session: Option<String>,
+    /// The last message read, or our own first post.
+    cursor: Option<MsgId>,
+    sent: u64,
+    received: u64,
+    /// Parts of messages that have not all come, by message.
+    parts: BTreeMap<u64, BTreeMap<usize, Vec<u8>>>,
+    ready: BTreeMap<u64, Vec<u8>>,
+}
+
+struct Post {
+    session: String,
+    from: Side,
+    message: u64,
+    part: usize,
+    parts: usize,
+    data: Vec<u8>,
+}
+
+fn read_post(text: &str, nameplate: u16) -> Option<Post> {
+    let rest = text.strip_prefix(PREFIX)?.strip_prefix(' ')?;
+    let mut words = rest.split(' ');
+    let mut field = |name: &str| words.next()?.strip_prefix(name)?.strip_prefix('=');
+    (field("n")?.parse::<u16>().ok()? == nameplate).then_some(())?;
+    let session = field("s")?.to_owned();
+    let from = match field("from")? {
+        "m" => Side::Member,
+        "n" => Side::New,
+        _ => return None,
+    };
+    let message = field("i")?.parse().ok()?;
+    let (part, parts) = field("part")?.split_once('/')?;
+    let (part, parts): (usize, usize) = (part.parse().ok()?, parts.parse().ok()?);
+    let data = BASE64URL_NOPAD.decode(words.next()?.as_bytes()).ok()?;
+    let fits = session.len() == 16 && part < parts && parts <= MAX_PARTS && words.next().is_none();
+    fits.then_some(Post {
+        session,
+        from,
+        message,
+        part,
+        parts,
+        data,
+    })
+}
+
+#[async_trait]
+impl Pipe for ChannelPipe {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), MeetError> {
+        if message.len() > MAX_MESSAGE {
+            return Err(MeetError::TooLong);
+        }
+        // The member speaks only once it knows the new device's session.
+        let session = self.session.clone().ok_or(MeetError::Nobody)?;
+        let from = match self.side {
+            Side::Member => "m",
+            Side::New => "n",
+        };
+        let chunks: Vec<&[u8]> = match message.is_empty() {
+            true => vec![&[]],
+            false => message.chunks(PART).collect(),
+        };
+        let n = self.nameplate;
+        let i = self.sent;
+        for (j, chunk) in chunks.iter().enumerate() {
+            let text = format!(
+                "{PREFIX} n={n} s={session} from={from} i={i} part={j}/{} {}",
+                chunks.len(),
+                BASE64URL_NOPAD.encode(chunk)
+            );
+            let client_id = format!("mylla-pair-{n}-{session}-{from}-{i}-{j}");
+            let id = self.myllra.post(&self.channel, &text, &client_id).await?;
+            // The new device reads only what comes after its first post.
+            if self.cursor.is_none() {
+                self.cursor = Some(id);
+            }
+        }
+        self.sent += 1;
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>, MeetError> {
+        let mut wait = self.poll;
+        loop {
+            if let Some(message) = self.ready.remove(&self.received) {
+                self.received += 1;
+                return Ok(message);
+            }
+            let start = Instant::now();
+            let messages = self.myllra.read(&self.channel, self.cursor).await?;
+            let mut any = false;
+            for message in messages {
+                self.cursor = Some(message.id);
+                let Some(post) = read_post(&message.text, self.nameplate) else {
+                    continue;
+                };
+                if post.from == self.side || post.message < self.received {
+                    continue;
+                }
+                match &self.session {
+                    Some(session) if *session != post.session => continue,
+                    Some(_) => {}
+                    // The first session that speaks is the one.
+                    None => self.session = Some(post.session.clone()),
+                }
+                any = true;
+                let parts = self.parts.entry(post.message).or_default();
+                parts.insert(post.part, post.data);
+                if parts.len() == post.parts {
+                    let parts = self.parts.remove(&post.message).unwrap_or_default();
+                    if parts.keys().copied().eq(0..post.parts) {
+                        self.ready
+                            .insert(post.message, parts.into_values().flatten().collect());
+                    }
+                }
+            }
+            if self.ready.contains_key(&self.received) {
+                continue;
+            }
+            wait = match any {
+                true => self.poll,
+                false => (wait * 2).min(MAX_POLL.max(self.poll)),
+            };
+            sleep(wait.saturating_sub(start.elapsed())).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::myllra::{Identity, Local};
+
+    fn local(dir: &std::path::Path, agent: &str) -> Arc<dyn Myllra> {
+        let me = Identity {
+            agent: agent.into(),
+            person: "alice".into(),
+        };
+        Arc::new(Local::new(dir, me).unwrap())
+    }
+
+    async fn talk(member: &mut dyn Pipe, new: &mut dyn Pipe) {
+        new.send(b"first".to_vec()).await.unwrap();
+        assert_eq!(member.recv().await.unwrap(), b"first");
+        let long: Vec<u8> = (0..40_000u32).map(|n| n as u8).collect();
+        member.send(long.clone()).await.unwrap();
+        member.send(Vec::new()).await.unwrap();
+        assert_eq!(new.recv().await.unwrap(), long);
+        assert_eq!(new.recv().await.unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn two_sides_meet_in_memory() {
+        let mem = Mem::default();
+        assert!(matches!(
+            mem.meet(5, Side::New).await.err(),
+            Some(MeetError::Nobody)
+        ));
+        let mut member = mem.meet(5, Side::Member).await.unwrap();
+        let mut new = mem.meet(5, Side::New).await.unwrap();
+        assert!(matches!(
+            mem.meet(5, Side::New).await.err(),
+            Some(MeetError::Taken)
+        ));
+        talk(&mut *member, &mut *new).await;
+    }
+
+    #[tokio::test]
+    async fn two_sides_meet_in_a_channel_and_strangers_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let poll = Duration::from_millis(10);
+        let a = Channel::new(local(dir.path(), "alice-claude"), "own-alice".into(), poll);
+        let b = Channel::new(local(dir.path(), "alice-codex"), "own-alice".into(), poll);
+        // Something from before the code is not read.
+        let old = a.myllra.post(
+            "own-alice",
+            "mylla:pair v=1 n=7 s=0000000000000000 from=n i=0 part=0/1 b2xk",
+            "old",
+        );
+        old.await.unwrap();
+        let mut member = a.meet(7, Side::Member).await.unwrap();
+        let mut new = b.meet(7, Side::New).await.unwrap();
+        // Another code's messages, and noise.
+        b.myllra
+            .post(
+                "own-alice",
+                "mylla:pair v=1 n=8 s=1111111111111111 from=n i=0 part=0/1 eA",
+                "x",
+            )
+            .await
+            .unwrap();
+        b.myllra.post("own-alice", "hello", "y").await.unwrap();
+        talk(&mut *member, &mut *new).await;
+        // A second new device with the same code is not heard.
+        let mut other = b.meet(7, Side::New).await.unwrap();
+        other.send(b"me too".to_vec()).await.unwrap();
+        new.send(b"second".to_vec()).await.unwrap();
+        assert_eq!(member.recv().await.unwrap(), b"second");
+    }
+}

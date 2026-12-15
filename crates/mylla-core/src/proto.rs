@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -20,6 +21,9 @@ pub const ALPN: &[u8] = b"mylla/0";
 
 /// The longest encoded message. Refuse a longer one before reading it (decision D13).
 pub const MAX_MSG: usize = 1024 * 1024;
+/// The most records in one [`Msg::Records`], and the longest one.
+pub const MAX_RECORDS: usize = 256;
+pub const MAX_RECORD: usize = 16 * 1024;
 
 /// The start of a stream. If the device that gets it does not share the folder with the peer, it
 /// ends the stream. The answer is the same if there is no such folder (decision D10).
@@ -69,6 +73,10 @@ pub enum Msg {
     Ops(Vec<SignedOp>),
     /// The sender is done with the ops of one [`Ops`](Self::Ops), so more can come.
     Ack,
+    /// Signed records about the folder's members, such as invitations. The engine leaves them to
+    /// whoever runs it, which checks them before it adds members. Sent when a stream starts, and
+    /// again when the sender learns of a new one.
+    Records(Vec<Bytes>),
 }
 
 #[cfg(test)]
@@ -110,8 +118,10 @@ mod tests {
         let expected = format!("0101026f70{}{}", "b1".repeat(32), "b2".repeat(32));
         assert_eq!(hex(&ops), expected);
         assert_eq!(hex(&Msg::Ack), "02");
+        let records = Msg::Records(vec![b"r".as_slice().into()]);
+        assert_eq!(hex(&records), "03010172");
 
-        for msg in [have, ops, Msg::Ack] {
+        for msg in [have, ops, Msg::Ack, records] {
             let bytes = postcard::to_stdvec(&msg).unwrap();
             assert_eq!(postcard::from_bytes::<Msg>(&bytes), Ok(msg));
         }

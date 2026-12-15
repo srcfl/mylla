@@ -61,7 +61,7 @@ impl Hash {
     }
 
     /// The id of a record. `context` names the kind of record and the version of its format.
-    pub(crate) fn of_record(context: &str, record: &[u8]) -> Self {
+    pub fn of_record(context: &str, record: &[u8]) -> Self {
         Self(blake3::derive_key(context, record))
     }
 }

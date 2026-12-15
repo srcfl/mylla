@@ -299,6 +299,8 @@ impl<S: OpStore> Engine<S> {
                     peer.unacked = peer.unacked.saturating_sub(1);
                 }
             }
+            // For whoever runs the engine: members come with `Event::Members`.
+            Event::Msg(_, Msg::Records(_)) => {}
             Event::Members(members) => self.members(members)?,
             Event::Fetched(content, result) => self.fetched(now_ms, content, result),
             Event::Tick => {

@@ -126,7 +126,7 @@ impl Http {
 }
 
 /// Whether the token would only travel encrypted, or not leave this machine.
-fn is_private(url: &str) -> bool {
+pub(crate) fn is_private(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
     };

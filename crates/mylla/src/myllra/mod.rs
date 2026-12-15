@@ -3,7 +3,7 @@
 //! Only routes that Myllra has today are used: `GET /api/v1/me`, and posting and reading messages in
 //! a channel. Nothing in Myllra's core changes.
 
-mod http;
+pub(crate) mod http;
 mod local;
 pub mod record;
 pub mod summary;

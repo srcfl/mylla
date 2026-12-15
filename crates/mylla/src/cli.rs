@@ -21,8 +21,9 @@ use crate::{
         self, Client,
         mcp::Mcp,
         types::{
-            BlameRequest, Caller, DiffRequest, FolderStatus, JoinRequest, LogEntry, Outcome,
-            RestoreRequest, ShareRequest, Target,
+            BlameRequest, Caller, CeremonyReply, DiffRequest, FolderStatus, JoinRequest, LogEntry,
+            Outcome, PairAcceptRequest, PairOfferRequest, RemoveRequest, RestoreRequest,
+            ShareRequest, Target,
         },
     },
     config,
@@ -125,11 +126,61 @@ enum Command {
         #[arg(long)]
         folder: Option<String>,
     },
+    /// Passkeys of the person on this device: they vouch for devices, and agents never use them.
+    Passkey {
+        #[command(subcommand)]
+        command: PasskeyCommand,
+    },
+    /// Signs in to Myllra in the browser, instead of with a passkey: for ten minutes, this device
+    /// may invite devices.
+    Login,
+    /// Pairs a device with a short code. On a member: `mylla pair --folder <name>` shows a code.
+    /// On the new device: `mylla pair <code> [dir]` (`-` reads the code from standard input).
+    Pair {
+        code: Option<String>,
+        /// Where the files go on the new device, as for a join.
+        dir: Option<PathBuf>,
+        /// The folder to invite to, on the member.
+        #[arg(long)]
+        folder: Option<String>,
+        /// The new device may only read.
+        #[arg(long)]
+        reader: bool,
+        /// Invite without the passkey's signature.
+        #[arg(long)]
+        no_passkey: bool,
+        /// Let the device in without asking. Only when you started both sides yourself.
+        #[arg(long)]
+        yes: bool,
+        /// Let the files in the directory go to every member, as for a join.
+        #[arg(long)]
+        existing: bool,
+    },
     /// Serves the agent API as MCP tools on standard input and output.
     Mcp {
         /// The agent's session, for calls that name none.
         #[arg(long, env = "MYLLRA_SESSION")]
         session: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PasskeyCommand {
+    /// Registers a passkey: prints a link to open in the browser on this machine.
+    Register {
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Signs in with a passkey: for ten minutes, this device may invite devices.
+    Login,
+    /// The passkeys that are registered here.
+    List,
+    /// Removes a passkey, by label or the start of its id.
+    Remove {
+        passkey: String,
+        /// Remove it even if it is the last one.
+        #[arg(long)]
+        last: bool,
     },
 }
 
@@ -209,6 +260,37 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 )
             })
         }
+        Command::Passkey { command } => passkey(client()?, &print, command).await,
+        Command::Login => {
+            let client = client()?;
+            let started = client.login_myllra().await?;
+            ceremony(&client, &print, started, "Sign in to Myllra").await
+        }
+        Command::Pair {
+            code,
+            dir,
+            folder,
+            reader,
+            no_passkey,
+            yes,
+            existing,
+        } => match code {
+            Some(code) => {
+                let code = match code.as_str() {
+                    "-" => read_ticket()?,
+                    _ => code,
+                };
+                accept(client()?, &print, code, dir, existing).await
+            }
+            None => {
+                let request = PairOfferRequest {
+                    folder,
+                    reader,
+                    no_passkey,
+                };
+                offer(client()?, &print, request, yes).await
+            }
+        },
         Command::Status => {
             let status = client()?.status().await?;
             print.out(&status, || {
@@ -219,6 +301,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     name(&status.person),
                     if status.seed { ", seed" } else { "" }
                 );
+                if let Some(presence) = &status.presence {
+                    text.push_str(&format!(
+                        "Signed in with {} until {}\n",
+                        presence
+                            .passkey
+                            .as_deref()
+                            .map_or("Myllra", |_| "a passkey"),
+                        time(presence.until_ms)
+                    ));
+                }
                 if status.folders.is_empty() {
                     text.push_str("No folders yet. Share one with `mylla share <dir>`.\n");
                 }
@@ -338,6 +430,188 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             })
         }
     }
+}
+
+async fn passkey(client: Client, print: &Print, command: PasskeyCommand) -> anyhow::Result<()> {
+    match command {
+        PasskeyCommand::Register { label } => {
+            let started = client
+                .register_passkey(label.as_deref().unwrap_or(""))
+                .await?;
+            ceremony(&client, print, started, "Register a passkey").await
+        }
+        PasskeyCommand::Login => {
+            let started = client.login_passkey().await?;
+            ceremony(&client, print, started, "Sign in with your passkey").await
+        }
+        PasskeyCommand::List => {
+            let passkeys = client.passkeys().await?;
+            print.out(&passkeys, || {
+                if passkeys.is_empty() {
+                    return "No passkeys yet. Register one with `mylla passkey register`.\n".into();
+                }
+                let mut text = String::new();
+                for passkey in &passkeys {
+                    let used = passkey
+                        .used_ms
+                        .map_or("never used".into(), |ms| format!("used {}", time(ms)));
+                    text.push_str(&format!(
+                        "{}  {}  added {}, {used}  for {}\n",
+                        passkey.id,
+                        shown(&passkey.label),
+                        time(passkey.added_ms),
+                        shown(&passkey.origin)
+                    ));
+                }
+                text
+            })
+        }
+        PasskeyCommand::Remove { passkey, last } => {
+            let request = RemoveRequest { passkey, last };
+            let removed = match client.remove_passkey(&request).await {
+                Err(error) if error.code() == "last_passkey" && !last => {
+                    let question = "This is the last passkey here. Remove it anyway?";
+                    if !confirm(question)? {
+                        bail!("{error}");
+                    }
+                    let request = RemoveRequest {
+                        last: true,
+                        ..request
+                    };
+                    client.remove_passkey(&request).await?
+                }
+                removed => removed?,
+            };
+            print.out(&removed, || {
+                format!(
+                    "Removed passkey {} ({}).\n",
+                    removed.id,
+                    shown(&removed.label)
+                )
+            })
+        }
+    }
+}
+
+/// Prints the link of a ceremony, and waits until the person has used it.
+async fn ceremony(
+    client: &Client,
+    print: &Print,
+    started: CeremonyReply,
+    what: &str,
+) -> anyhow::Result<()> {
+    eprintln!(
+        "{what}: open this link in a browser on this machine:\n\n  {}\n",
+        started.url
+    );
+    let outcome = client.ceremony(&started.ceremony).await?;
+    if !outcome.done {
+        bail!("{}", outcome.message);
+    }
+    print.out(&outcome, || {
+        let mut text = format!("{}.\n", shown(&outcome.message));
+        if let Some(presence) = &outcome.presence {
+            text.push_str(&format!(
+                "For ten minutes, until {}, this device may invite devices.\n",
+                time(presence.until_ms)
+            ));
+        }
+        text
+    })
+}
+
+/// Asks the person at the terminal. Without one, the answer is no.
+fn confirm(question: &str) -> anyhow::Result<bool> {
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    io::BufRead::read_line(&mut io::stdin().lock().take(64), &mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+/// The member's side: shows the code, asks, and waits until the device has joined.
+async fn offer(
+    client: Client,
+    print: &Print,
+    request: PairOfferRequest,
+    yes: bool,
+) -> anyhow::Result<()> {
+    let offer = client.pair_offer(&request).await?;
+    eprintln!(
+        "On the new device, run:\n\n  mylla pair {}\n\nThe code works once, until {}.",
+        offer.code,
+        time(offer.expires_ms)
+    );
+    let mut step = 0;
+    let mut shown_url = false;
+    loop {
+        let state = client.pair_next(&offer.offer, step).await?;
+        step = state.step;
+        match state.state.as_str() {
+            "asking" => {
+                let who = format!(
+                    "{} ({}) on {}, device {}",
+                    state.agent.as_deref().unwrap_or("?"),
+                    state.person.as_deref().unwrap_or("?"),
+                    state.name.as_deref().unwrap_or("?"),
+                    state.device.as_deref().unwrap_or("?"),
+                );
+                eprintln!("{who} wants to join {}.", shown(&offer.name));
+                let yes = yes || confirm("Let it join?")?;
+                // What comes next, the loop asks for.
+                client.pair_answer(&offer.offer, yes).await?;
+            }
+            "signing" if !shown_url => {
+                if let Some(url) = &state.url {
+                    eprintln!("Vouch for it with your passkey: open\n\n  {url}\n");
+                    shown_url = true;
+                }
+            }
+            "done" => {
+                return print.out(&state, || match state.attested {
+                    true => "Paired. Your passkey vouched for the device.\n".into(),
+                    false => "Paired.\n".into(),
+                });
+            }
+            "failed" => bail!("{}", state.message.as_deref().unwrap_or("pairing failed")),
+            _ => {}
+        }
+    }
+}
+
+/// The new device's side.
+async fn accept(
+    client: Client,
+    print: &Print,
+    code: String,
+    dir: Option<PathBuf>,
+    existing: bool,
+) -> anyhow::Result<()> {
+    let path = match dir {
+        Some(dir) => Some(absolute(&dir)?.display().to_string()),
+        None => None,
+    };
+    eprintln!("Waiting for the other device to let this one in...");
+    let request = PairAcceptRequest {
+        code,
+        path,
+        existing,
+    };
+    let reply = client.pair_accept(&request).await?;
+    print.out(&reply, || {
+        let place = reply.path.as_deref().map_or_else(
+            || " (without a directory)".to_owned(),
+            |path| format!(" in {}", shown(path)),
+        );
+        let vouched = match reply.attested {
+            true => ", vouched for by a passkey",
+            false => "",
+        };
+        format!(
+            "Joined {}{place}, invited by device {}{vouched}.\n",
+            shown(&reply.name),
+            short(&reply.by)
+        )
+    })
 }
 
 struct Print {
@@ -563,11 +837,16 @@ fn folder_status(folder: &FolderStatus) -> String {
             (_, true, None) => "connected",
         };
         text.push_str(&format!(
-            "  {} ({}) {} {}, {how}\n",
+            "  {} ({}) {} {}, {how}{}\n",
             name(&member.agent),
             name(&member.person),
             member.role,
-            short(&member.device)
+            short(&member.device),
+            if member.attested {
+                ", vouched for by a passkey"
+            } else {
+                ""
+            }
         ));
     }
     if !folder.conflicts.is_empty() {
