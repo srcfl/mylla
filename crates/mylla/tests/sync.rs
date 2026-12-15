@@ -779,6 +779,7 @@ async fn what_the_versions_of_a_file_have_in_common_comes_once() {
         }
         blobs.insert(content.chunks, list.len());
     }
+    a.store.count();
     a.knows(&b);
     synced(&[&a, &b], VERSIONS).await;
     until("all here", async || {
@@ -786,11 +787,21 @@ async fn what_the_versions_of_a_file_have_in_common_comes_once() {
         wanted.await.unwrap() == 0
     })
     .await;
+    // What device A was asked to send, also if it was not needed by the time it came, and what
+    // device B stored.
+    let (asked, came) = (a.store.count().0, b.store.count().1);
     let unique = blobs.values().sum::<usize>() as u64;
-    let came = b.store.count().1;
-    println!("{came} bytes came, {unique} are different");
+    println!(
+        "{asked} blobs were asked for and {came} bytes came, of {} blobs and {unique} bytes",
+        blobs.len()
+    );
     // The newest version waits for a blob that an older one is getting for 1 s at most, and then
     // asks for it as well. On a busy machine, a few of them can come twice.
+    assert!(
+        asked < blobs.len() as u64 + 16,
+        "{asked} of {}",
+        blobs.len()
+    );
     assert!(came < unique + 16 * MAX_CHUNK as u64, "{came} of {unique}");
     assert_eq!(b.read("a.bin").await.unwrap(), data);
 }

@@ -323,26 +323,22 @@ impl<S: OpStore> Engine<S> {
 
     /// Makes an op of a change on this device. The content has to be in the content store already.
     ///
-    /// One op names at most [`Op::MAX_PARENTS`] versions. If the base has more, the same change is
-    /// made in steps: the first op names 16 of them, and each one after it the version before it
-    /// and up to 15 more (docs/PLAN.md, 5.2). Returns the last op.
+    /// A version that the base names more than once, or another version of the same op, adds
+    /// nothing. If the base names more than [`Op::MAX_PARENTS`] ops, the change is made
+    /// [`in_steps`]. Returns the last op.
     pub fn write(
         &mut self,
         wall_ms: i64,
-        write: LocalWrite,
+        mut write: LocalWrite,
     ) -> Result<(OpId, Vec<Effect>), WriteError<S::Error>> {
         self.can_write()?;
-        // Each step looks up its own, so look at all of them first. Then all steps or none are made.
-        for id in &write.base {
-            if self.state.version(id).is_none() {
-                return Err(DraftError::UnknownVersion(*id).into());
-            }
-        }
+        // Each step checks only its own part. So all of it is checked first, and a write is refused
+        // before its first op rather than halfway.
+        let base = self
+            .state
+            .base(&write.kind, &std::mem::take(&mut write.base))?;
         let content = write.kind.content().copied();
-        let (first, rest) = write.base.split_at(write.base.len().min(Op::MAX_PARENTS));
-        let mut steps = rest.chunks(Op::MAX_PARENTS - 1);
-        let mut base = first.to_vec();
-        loop {
+        let id = in_steps(&base, |base| -> Result<_, WriteError<S::Error>> {
             let step = LocalWrite {
                 base,
                 ..write.clone()
@@ -351,11 +347,9 @@ impl<S: OpStore> Engine<S> {
             content.inspect(|content| self.imported(content));
             let stored = self.applied(changes, FilesChange::default(), None);
             stored.map_err(WriteError::Store)?;
-            let Some(more) = steps.next() else {
-                return Ok((id, self.finish()));
-            };
-            base = [&[self.state.made(&id)], more].concat();
-        }
+            Ok((id, self.state.made(&id)))
+        })?;
+        Ok((id, self.finish()))
     }
 
     /// Whether this device can go on with its log now.
@@ -406,13 +400,18 @@ impl<S: OpStore> Engine<S> {
         Ok((id, changes))
     }
 
-    /// Forgets what devices that are gone have said about later ops of ours, and later ops of ours
-    /// that came when there was no room for them. Nobody can tell when they will be back, so call
-    /// this when a [`write`](Self::write) has waited for long enough. If they exist, the write
-    /// forks the log (decision D8).
+    /// Forgets later ops of ours that devices that are gone have said they have, or that they sent
+    /// and that wait in the queue or had no room there. Nobody can tell when they will be back, so
+    /// call this when a [`write`](Self::write) has waited for long enough. If the ops exist, the
+    /// write forks the log (decision D8).
+    ///
+    /// Ops that a device that is still here sent are still waited for, and so is one in a newer
+    /// format, which a newer program can read.
     pub fn stop_waiting(&mut self) {
         self.claims.clear();
-        self.state.forget_dropped(self.key.id());
+        let here: BTreeSet<_> = self.peers.values().map(|peer| peer.device).collect();
+        let is_here = |device: &DeviceId| here.contains(device);
+        self.state.stop_waiting(self.key.id(), is_here);
     }
 
     fn up(&mut self, link: Link, device: DeviceId) {
@@ -803,4 +802,20 @@ pub(crate) fn blobs(content: &Content) -> Content {
         exec: false,
         ..*content
     }
+}
+
+/// Makes one change over all versions in `base`, which an op can only name 16 of. So `step` makes
+/// an op for some of them, and returns what to give back and the version that it made. The first op
+/// names 16, and each one after it the version before it and up to 15 more (docs/PLAN.md, 5.2).
+/// Returns what the last step gave back.
+pub(crate) fn in_steps<T, E>(
+    base: &[VersionId],
+    mut step: impl FnMut(Vec<VersionId>) -> Result<(T, VersionId), E>,
+) -> Result<T, E> {
+    let (first, rest) = base.split_at(base.len().min(Op::MAX_PARENTS));
+    let (mut last, mut made) = step(first.to_vec())?;
+    for more in rest.chunks(Op::MAX_PARENTS - 1) {
+        (last, made) = step([&[made], more].concat())?;
+    }
+    Ok(last)
 }

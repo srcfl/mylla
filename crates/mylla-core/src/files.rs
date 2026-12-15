@@ -30,9 +30,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     chunk::Content,
-    engine::{Effect, Engine, SMALL, blobs},
+    engine::{Effect, Engine, SMALL, blobs, in_steps},
     id::{DeviceId, VersionId},
-    op::{Author, Op, OpKind, OpStore, Precision},
+    op::{Author, OpKind, OpStore, Precision},
     path::RelPath,
     project::fold,
     state::{Changes, DraftError, LocalWrite, Version},
@@ -675,7 +675,7 @@ impl<S: OpStore> Engine<S> {
     }
 
     /// Writes one thing on top of any number of versions, for the file `name` and others that are
-    /// gone. One op can only replace some, so there may have to be more than one.
+    /// gone. One op can only replace some, so there may have to be more than one ([`in_steps`]).
     fn write_over(
         &mut self,
         work: &mut Work,
@@ -684,14 +684,12 @@ impl<S: OpStore> Engine<S> {
         kind: OpKind,
         base: &[VersionId],
     ) -> Option<VersionId> {
-        let (first, rest) = base.split_at(base.len().min(Op::MAX_PARENTS));
-        let mut written = self.write_one(work, kind.clone(), first.to_vec());
-        for more in rest.chunks(Op::MAX_PARENTS - 1) {
-            written = written.and_then(|last| {
-                let base = [&[last], more].concat();
-                self.write_one(work, kind.clone(), base)
-            });
-        }
+        let written = self.state.base(&kind, base).and_then(|base| {
+            in_steps(&base, |base| {
+                let made = self.write_one(work, kind.clone(), base)?;
+                Ok((made, made))
+            })
+        });
         let names = gone.iter().map(|entry| &entry.path);
         match written {
             Ok(id) => {

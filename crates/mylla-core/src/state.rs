@@ -151,13 +151,24 @@ pub struct FolderState {
     held: BTreeMap<OpId, (HeldReason, Pending)>,
     /// The ids in `held`, by reason.
     waiting: BTreeMap<HeldReason, BTreeSet<OpId>>,
-    /// The last op of a writer that was dropped, so that this device knows that its own log is
-    /// longer than what it has. Not part of the state that peers agree on.
-    dropped: BTreeMap<DeviceId, Tip>,
+    /// Ops of a writer that were dropped, so that this device knows that its own log is longer than
+    /// what it has. Not part of the state that peers agree on.
+    dropped: BTreeMap<DeviceId, Dropped>,
     /// The peers that sent ops for which there was no room.
     crowded: BTreeSet<DeviceId>,
     /// Whether more of them can be taken now.
     has_changed: bool,
+}
+
+/// Later ops of a writer that were dropped.
+struct Dropped {
+    /// The last of them.
+    tip: Tip,
+    /// The devices that sent them. Each has what they build on, and sends them again when there is
+    /// room.
+    from: BTreeSet<DeviceId>,
+    /// Whether one of them is in a newer format, which only a newer program can read.
+    is_newer: bool,
 }
 
 struct KnownOp {
@@ -284,13 +295,11 @@ impl FolderState {
                 return Admit::Invalid(OpError::OtherFolder);
             }
             (Err(OpError::Newer(v)), Ok(header)) => {
-                self.remember_dropped(
-                    header.writer,
-                    Tip {
-                        seq: header.seq,
-                        op: id,
-                    },
-                );
+                let tip = Tip {
+                    seq: header.seq,
+                    op: id,
+                };
+                self.remember_dropped(header.writer, tip, from, true);
                 return Admit::Dropped(DropReason::Newer(v));
             }
             (Err(error), _) => return Admit::Invalid(error),
@@ -437,13 +446,41 @@ impl FolderState {
             return Err(DraftError::Forked);
         }
         let mut waiting = self.held.values();
-        let dropped = self.dropped.get(&writer);
-        if waiting.any(|(_, pending)| pending.op.writer == writer)
-            || dropped.is_some_and(|tip| !self.ops.contains_key(&tip.op))
-        {
+        if waiting.any(|(_, pending)| pending.op.writer == writer) || self.lacks(writer).is_some() {
             return Err(DraftError::Behind);
         }
         Ok(last.copied())
+    }
+
+    /// The versions that a write names, one for each op that made them, in the order of `base`.
+    /// An op names those ops, so more versions of one op add nothing. Each is checked as for an op,
+    /// so that a write in steps is refused before the first one is made.
+    pub(crate) fn base(
+        &self,
+        kind: &OpKind,
+        base: &[VersionId],
+    ) -> Result<Vec<VersionId>, DraftError> {
+        let mut makers = BTreeSet::new();
+        let mut distinct = Vec::new();
+        for id in base {
+            let version = self.versions.get(id);
+            let version = version.ok_or(DraftError::UnknownVersion(*id))?;
+            let maker = self.maker(version).0;
+            if makers.insert(maker) {
+                if !self.can_build_on(kind, maker) {
+                    return Err(OpError::BadParents.into());
+                }
+                distinct.push(*id);
+            }
+        }
+        Ok(distinct)
+    }
+
+    /// Whether an op of this kind can name `parent`: that one made a version at a path that it
+    /// changes.
+    fn can_build_on(&self, kind: &OpKind, parent: OpId) -> bool {
+        kind.results()
+            .any(|(path, _)| self.made_at(parent, path).is_some())
     }
 
     /// Checks an op against the ones it builds on.
@@ -465,11 +502,12 @@ impl FolderState {
                 return Err(OpError::BrokenChain.into());
             }
         }
-        for parent in &op.parents {
-            let mut changed = op.kind.results().map(|(path, _)| path);
-            if !changed.any(|path| self.made_at(*parent, path).is_some()) {
-                return Err(OpError::BadParents.into());
-            }
+        if !op
+            .parents
+            .iter()
+            .all(|parent| self.can_build_on(&op.kind, *parent))
+        {
+            return Err(OpError::BadParents.into());
         }
         // Without this, a plain write could pass for a merge, and be lost like one.
         if let OpKind::Merge { path, .. } = &op.kind
@@ -544,20 +582,71 @@ impl FolderState {
             seq: op.seq,
             op: id,
         };
-        self.remember_dropped(op.writer, tip);
+        self.remember_dropped(op.writer, tip, from, false);
     }
 
-    /// Forgets that a later op of a writer was dropped. If this device is the writer, it can go on
-    /// with its log, and that forks the log if the op exists.
-    pub(crate) fn forget_dropped(&mut self, writer: DeviceId) {
-        self.dropped.remove(&writer);
-    }
-
-    fn remember_dropped(&mut self, writer: DeviceId, tip: Tip) {
+    fn remember_dropped(
+        &mut self,
+        writer: DeviceId,
+        tip: Tip,
+        from: Option<DeviceId>,
+        is_newer: bool,
+    ) {
         // Bounded, since anyone can make keys.
-        if self.members.get(writer).is_some() || self.dropped.len() < MAX_HELD {
-            let last = self.dropped.entry(writer).or_insert(tip);
-            *last = tip.max(*last);
+        if self.members.get(writer).is_none() && self.dropped.len() >= MAX_HELD {
+            return;
+        }
+        let has_come = |dropped: &Dropped| self.ops.contains_key(&dropped.tip.op);
+        let new = Dropped {
+            tip,
+            from: from.into_iter().collect(),
+            is_newer,
+        };
+        match self.dropped.entry(writer) {
+            Entry::Occupied(mut dropped) if !has_come(dropped.get()) => {
+                let dropped = dropped.get_mut();
+                dropped.tip = tip.max(dropped.tip);
+                dropped.from.extend(new.from);
+                dropped.is_newer |= is_newer;
+            }
+            // Those have all come since.
+            Entry::Occupied(mut dropped) => {
+                dropped.insert(new);
+            }
+            Entry::Vacant(dropped) => {
+                dropped.insert(new);
+            }
+        }
+    }
+
+    /// The later ops of a writer that were dropped and have not come since.
+    fn lacks(&self, writer: DeviceId) -> Option<&Dropped> {
+        let dropped = self.dropped.get(&writer)?;
+        (!self.ops.contains_key(&dropped.tip.op)).then_some(dropped)
+    }
+
+    /// Forgets the later ops of a writer that are not here yet: those that wait in the queue, and
+    /// those that were dropped. If this device is the writer, it can then go on with its log, and
+    /// that forks the log if they exist (decision D8).
+    ///
+    /// Not while a device that sent one of them `is_here`, since it has what they build on and
+    /// sends them again when there is room. Nor if one is in a newer format: that one exists, and a
+    /// newer program can read it.
+    pub(crate) fn stop_waiting(&mut self, writer: DeviceId, is_here: impl Fn(&DeviceId) -> bool) {
+        let held = self.held.values().map(|(_, pending)| pending);
+        let held: Vec<_> = held.filter(|pending| pending.op.writer == writer).collect();
+        let dropped = self.lacks(writer);
+        let senders = held.iter().filter_map(|pending| pending.from.as_ref());
+        let mut senders = senders.chain(dropped.iter().flat_map(|dropped| &dropped.from));
+        if dropped.is_some_and(|dropped| dropped.is_newer) || senders.any(is_here) {
+            return;
+        }
+        let held: Vec<_> = held.iter().map(|pending| pending.id).collect();
+        self.dropped.remove(&writer);
+        // There is room in the queue now.
+        self.has_changed |= !held.is_empty();
+        for id in held {
+            self.take(&id);
         }
     }
 

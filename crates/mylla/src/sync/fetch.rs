@@ -53,6 +53,9 @@ const MAX_MISSES: u32 = 16;
 /// A device that owes us something and has sent nothing at all for this long may never do so. Then
 /// others are asked for the same.
 const PATIENCE: Duration = Duration::from_secs(1);
+/// A fetch waits this long for a blob that a less urgent one is asking for, and then takes it over.
+/// A device sends what is less urgent after all else, maybe minutes later.
+const TAKE_OVER: Duration = Duration::from_secs(1);
 /// After this, we give up the requests to it.
 const ANSWER: Duration = Duration::from_secs(10);
 /// A device can send other things and still not what was asked of it. If a blob takes longer than
@@ -297,7 +300,7 @@ fn failed(error: impl ToString) -> StoreError {
 /// readers of a file that is on its way get each blob once (spec §7).
 ///
 /// A device sends what is less urgent after all else, maybe much later. So a fetch waits for one
-/// that is less urgent only until the blob has been on its way for [`PATIENCE`]. Then it takes the
+/// that is less urgent only until the blob has been on its way for [`TAKE_OVER`]. Then it takes the
 /// blob over, and the other one stops asking and waits for it instead.
 #[derive(Default)]
 pub(super) struct Coming(Mutex<BTreeMap<Hash, Claimed>>);
@@ -333,7 +336,7 @@ impl Coming {
     fn claim(&self, id: Hash, priority: Priority) -> std::result::Result<Claim<'_>, Wait> {
         let mut coming = self.lock();
         if let Some(claimed) = coming.get(&id) {
-            let late = (claimed.priority < priority).then_some(claimed.since + PATIENCE);
+            let late = (claimed.priority < priority).then_some(claimed.since + TAKE_OVER);
             if late.is_none_or(|late| late > Instant::now()) {
                 return Err((claimed.until.clone(), late));
             }
@@ -965,7 +968,8 @@ mod tests {
     }
 
     /// The device would send what is less urgent after all else, so what someone waits for does not
-    /// wait for that. Here, it never sends it at all.
+    /// wait for that. Here, it never sends it at all. The less urgent fetch stops asking, and gets
+    /// the blobs that the other one brought.
     #[tokio::test(start_paused = true)]
     async fn a_fetch_does_not_wait_for_one_that_is_less_urgent() {
         let blobs = blobs(40);
@@ -974,19 +978,46 @@ mod tests {
         let mut asked = Other::new(10);
         asked.priority = Priority::Asked;
         asked.has(&blobs).await;
+        let [old, asked] = [old, asked].map(Arc::new);
         let (store, coming, ids) = (MemStore::default(), Coming::default(), ids(&blobs));
-        let mut ready = [old, asked].map(|other| fixed(&[Arc::new(other)]));
-        let [old, asked] = ready.each_mut();
-        let old = get_blobs(&store, &coming, &ids, 100, Priority::Old, old, &sources);
-        let asked = async {
-            sleep(PATIENCE / 10).await;
-            let start = Instant::now();
-            let rest = get_blobs(&store, &coming, &ids, 100, Priority::Asked, asked, &sources);
-            assert_eq!(rest.await.unwrap(), []);
+        let mut ready = [&old, &asked].map(|other| fixed(std::slice::from_ref(other)));
+        let [old_ready, asked_ready] = ready.each_mut();
+        let start = Instant::now();
+        let old_fetch = async {
+            let rest = get_blobs(
+                &store,
+                &coming,
+                &ids,
+                100,
+                Priority::Old,
+                old_ready,
+                &sources,
+            );
+            let rest = tokio::time::timeout(ANSWER * 6, rest).await;
+            assert_eq!(rest.expect("it ends").unwrap(), []);
             start.elapsed()
         };
-        let (_, took) = tokio::join!(old, asked);
-        assert!(took < PATIENCE + PATIENCE / 2, "{took:?}");
+        let asked_fetch = async {
+            sleep(TAKE_OVER / 10).await;
+            let start = Instant::now();
+            let rest = get_blobs(
+                &store,
+                &coming,
+                &ids,
+                100,
+                Priority::Asked,
+                asked_ready,
+                &sources,
+            );
+            assert_eq!(rest.await.unwrap(), []);
+            assert_eq!(old.requests.open(), 0, "it no longer asks");
+            start.elapsed()
+        };
+        let (old_took, took) = tokio::join!(old_fetch, asked_fetch);
+        assert!(took < TAKE_OVER + TAKE_OVER / 2, "{took:?}");
+        // It does not wait for its own requests until they fail, which takes `ANSWER`.
+        assert!(old_took < 2 * TAKE_OVER, "{old_took:?}");
+        assert_eq!(old.sent() + asked.sent(), blobs.len());
     }
 
     /// A laptop that was closed does not say so. Once we know, we do not wait for it again.

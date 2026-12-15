@@ -9,9 +9,9 @@ use mylla_core::{
     chunk::Content,
     engine::{Effect, Engine, Event, Fetched, Link, MAX_OPS, WINDOW, WriteError, at_a_time},
     files::{Files, FilesChange},
-    id::{DeviceId, OpId},
+    id::{DeviceId, Hash, OpId, VersionId},
     member::{MemberSet, Role},
-    op::{Author, Op, OpKind, OpStore, SignedOp},
+    op::{Author, Op, OpError, OpKind, OpStore, SignedOp},
     proto::{MAX_MSG, Msg, Priority},
     state::{DraftError, FolderState, MAX_HELD_PER_PEER},
 };
@@ -279,24 +279,89 @@ fn the_largest_ops_fit_in_a_message() {
 /// One op names at most 16 versions. A write that saw more is made of several.
 #[test]
 fn a_write_over_many_versions_is_made_in_steps() {
+    // How many versions, and the parents of each op that the write makes, the last one first. The
+    // first op names 16 versions, and each one after it the version before it and 15 more.
+    let cases: [(usize, &[usize]); 5] = [
+        (16, &[16]),
+        (17, &[2, 16]),
+        (31, &[16, 16]),
+        (32, &[2, 16, 16]),
+        (40, &[10, 16, 16]),
+    ];
+    for (count, steps) in cases {
+        let mut net = Net::new(&writers(1), &[0]);
+        let node = net.nodes.get_mut(&0).unwrap();
+        // Writes that did not see each other, with the same content or not.
+        for i in 0..count {
+            let write = local_write(0, put("a.md", &(i % 2).to_string()), Vec::new());
+            node.engine.write(NOON, write).unwrap();
+        }
+        let seen = heads(node.state(), &put("a.md", ""));
+        assert_eq!(seen.len(), count);
+        // A version that the base names more than once counts once.
+        let write = local_write(0, put("a.md", "x"), seen.repeat(25));
+        let (id, _) = node.engine.write(NOON, write).unwrap();
+        let state = node.engine.state();
+        assert_eq!(heads(state, &put("a.md", "")), [state.made(&id)]);
+        let history = state.history(&path("a.md"));
+        let parents = history.iter().take(steps.len());
+        let parents: Vec<_> = parents.map(|entry| entry.op.parents.len()).collect();
+        assert_eq!(parents, steps, "{count}");
+        assert_eq!(net.disk(0).ops.len(), count + steps.len(), "{count}");
+    }
+}
+
+/// An op names the ops that made the versions that it replaces. Versions that one op made are one
+/// parent, so they do not need more steps.
+#[test]
+fn versions_that_one_op_made_are_one_parent() {
     let mut net = Net::new(&writers(1), &[0]);
+    net.write(0, put("a.md", "1"));
+    let moved = net.write(0, rename("a.md", "b.md", "1"));
+    let state = net.state(0);
+    let [gone, there] = [path("a.md"), path("b.md")].map(|at| state.heads(&at)[0].id);
+    assert_eq!(state.maker(state.version(&gone).unwrap()).0, moved);
     let node = net.nodes.get_mut(&0).unwrap();
-    // Writes that did not see each other, with the same content or not.
-    for i in 0..40 {
-        let write = local_write(0, put("a.md", &(i % 2).to_string()), Vec::new());
+    let write = local_write(0, put("b.md", "2"), [gone, there].repeat(10));
+    let (id, _) = node.engine.write(NOON, write).unwrap();
+    assert_eq!(node.state().op(&id).unwrap().parents, [moved]);
+    assert_eq!(net.disk(0).ops.len(), 3);
+}
+
+/// The whole base is looked at before the first op is made, so a write in steps is made whole or
+/// not at all.
+#[test]
+fn a_write_in_steps_is_made_whole_or_not_at_all() {
+    let mut net = Net::new(&writers(1), &[0]);
+    let elsewhere = net.write(0, put("b.md", "b"));
+    let elsewhere = net.state(0).made(&elsewhere);
+    let node = net.nodes.get_mut(&0).unwrap();
+    for _ in 0..20 {
+        let write = local_write(0, put("a.md", "a"), Vec::new());
         node.engine.write(NOON, write).unwrap();
     }
     let seen = heads(node.state(), &put("a.md", ""));
-    assert_eq!(seen.len(), 40);
-    let write = local_write(0, put("a.md", "x"), seen);
-    let (id, _) = node.engine.write(NOON, write).unwrap();
-    let state = node.engine.state();
-    assert_eq!(heads(state, &put("a.md", "")), [state.made(&id)]);
-    // The first op names 16 versions, and each one after it the version before it and 15 more.
-    let history = state.history(&path("a.md"));
-    let parents = history.iter().take(3).map(|entry| entry.op.parents.len());
-    assert_eq!(parents.collect::<Vec<_>>(), [10, 16, 16]);
-    assert_eq!(net.disk(0).ops.len(), 43);
+    let before = net.disk(0).ops.len();
+    let unknown = VersionId(Hash([7; 32]));
+    let wrong = [
+        (unknown, DraftError::UnknownVersion(unknown)),
+        // It made nothing at the path that the write changes.
+        (elsewhere, DraftError::Op(OpError::BadParents)),
+    ];
+    for (version, error) in wrong {
+        let mut base = seen.clone();
+        base.insert(18, version);
+        let node = net.nodes.get_mut(&0).unwrap();
+        let refused = node
+            .engine
+            .write(NOON, local_write(0, put("a.md", "x"), base));
+        assert!(
+            matches!(refused, Err(WriteError::Draft(refused)) if refused == error),
+            "{error:?}"
+        );
+        assert_eq!(net.disk(0).ops.len(), before, "{error:?}");
+        assert_eq!(heads(net.state(0), &put("a.md", "")).len(), 20);
+    }
 }
 
 #[test]
@@ -595,11 +660,82 @@ mod a_restored_backup {
         assert!(behind(write(&mut net)));
     }
 
-    /// A later op of ours came, but there was no room for it or no program to read it. The peer
-    /// that had it may never send it again, so a write that has waited long enough forks the log
-    /// (decision D8), as it would for a peer that has gone.
+    fn write_b(net: &mut Net) -> Result<(), WriteError<<Disk as OpStore>::Error>> {
+        let node = net.nodes.get_mut(&0).unwrap();
+        let write = local_write(0, put("b.md", "3"), vec![]);
+        node.engine.write(NOON, write).map(drop)
+    }
+
+    fn is_behind(net: &mut Net) -> bool {
+        matches!(write_b(net), Err(WriteError::Draft(DraftError::Behind)))
+    }
+
+    fn stop_waiting(net: &mut Net) {
+        net.nodes.get_mut(&0).unwrap().engine.stop_waiting();
+    }
+
+    /// A later op of ours that builds on one by device 2, which device 1 has not sent.
+    fn ours_on_a_missing_op() -> (Device, SignedOp, SignedOp) {
+        let mut other = Device::new(2, &writers(3));
+        let missing = other.write(put("c.md", "1"));
+        let mut backup = Device::new(0, &writers(3));
+        backup.take([&missing]);
+        let ours = backup.write(put("c.md", "2"));
+        (other, missing, ours)
+    }
+
+    /// A later op of ours came, but it waits for an op that it builds on. The device that sent it
+    /// has that one as well. If that device has gone, it may never send it, so a write that has
+    /// waited long enough forks the log (decision D8), as it would for a peer that has gone.
     #[test]
-    fn a_dropped_op_of_ours_is_waited_for_until_nobody_wants_to() {
+    fn a_held_op_of_ours_is_waited_for_while_its_sender_is_here() {
+        for comes in [true, false] {
+            let mut net = Net::new(&writers(3), &[0]);
+            net.up(0, 0, 1, 1);
+            let (_, missing, ours) = ours_on_a_missing_op();
+            net.step(0, 0, Event::Msg(Link(1), Msg::Ops(vec![ours])));
+            assert_eq!(net.state(0).held(), 1);
+            assert!(is_behind(&mut net));
+            stop_waiting(&mut net);
+            assert!(is_behind(&mut net));
+            if comes {
+                net.step(0, 0, Event::Msg(Link(1), Msg::Ops(vec![missing])));
+                write_b(&mut net).unwrap();
+                assert_eq!(net.state(0).frontier()[&key(0).id()].len(), 1);
+            } else {
+                net.step(0, 0, Event::Down(Link(1)));
+                assert!(is_behind(&mut net));
+                stop_waiting(&mut net);
+                write_b(&mut net).unwrap();
+            }
+        }
+    }
+
+    /// The same for one that there was no room for. The device that sent it is asked again when
+    /// there is.
+    #[test]
+    fn a_dropped_op_of_ours_is_waited_for_while_its_sender_is_here() {
+        let mut net = Net::new(&writers(3), &[0]);
+        net.up(0, 0, 1, 1);
+        let (mut other, _, ours) = ours_on_a_missing_op();
+        let fill = (0..MAX_HELD_PER_PEER).map(|i| other.write(put("c.md", &i.to_string())));
+        net.step(0, 0, Event::Msg(Link(1), Msg::Ops(fill.collect())));
+        assert_eq!(net.state(0).held(), MAX_HELD_PER_PEER);
+        net.step(0, 0, Event::Msg(Link(1), Msg::Ops(vec![ours])));
+        assert_eq!(net.state(0).held(), MAX_HELD_PER_PEER, "dropped");
+        assert!(is_behind(&mut net));
+        stop_waiting(&mut net);
+        assert!(is_behind(&mut net));
+        net.step(0, 0, Event::Down(Link(1)));
+        assert!(is_behind(&mut net));
+        stop_waiting(&mut net);
+        write_b(&mut net).unwrap();
+    }
+
+    /// One that this program cannot read exists, and a newer program can read it. A write would
+    /// fork the log for good, so it waits for the program to be updated.
+    #[test]
+    fn an_op_of_ours_in_a_newer_format_is_waited_for() {
         let mut net = Net::new(&writers(2), &[0]);
         net.up(0, 0, 1, 1);
         let mut backup = Device::new(0, &writers(2));
@@ -608,17 +744,10 @@ mod a_restored_backup {
         newer.v = Op::VERSION + 1;
         let newer = backup.key.sign(&newer);
         net.step(0, 0, Event::Msg(Link(1), Msg::Ops(vec![first, newer])));
-        let write = |net: &mut Net| {
-            let node = net.nodes.get_mut(&0).unwrap();
-            let write = local_write(0, put("b.md", "3"), vec![]);
-            node.engine.write(NOON, write).map(drop)
-        };
-        assert!(matches!(
-            write(&mut net),
-            Err(WriteError::Draft(DraftError::Behind))
-        ));
-        net.nodes.get_mut(&0).unwrap().engine.stop_waiting();
-        write(&mut net).unwrap();
+        assert!(is_behind(&mut net));
+        net.step(0, 0, Event::Down(Link(1)));
+        stop_waiting(&mut net);
+        assert!(is_behind(&mut net));
     }
 
     #[test]

@@ -1180,6 +1180,16 @@ async fn a_write_over_many_versions_of_a_file_is_made() {
     assert_eq!(reply.outcome, Outcome::Written, "{reply:?}");
     let log = a.client.log(&target("n.md")).await.unwrap();
     assert_eq!(log.base.len(), 1);
+
+    // A version that the base names many times is one, and the write is one op.
+    let again = WriteRequest {
+        base: Some(vec![log.base[0].clone(); 1000]),
+        ..write("n.md", "again\n", "s")
+    };
+    let reply = a.client.write(&again).await.unwrap();
+    assert_eq!(reply.outcome, Outcome::Written, "{reply:?}");
+    let after = a.client.log(&target("n.md")).await.unwrap();
+    assert_eq!(after.entries.len(), log.entries.len() + 1);
     a.stop().await;
 }
 
