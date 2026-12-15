@@ -22,7 +22,7 @@ use std::{
 };
 
 use mylla_core::{
-    chunk::{Content, MAX_FILE},
+    chunk::Content,
     engine::{Engine, SMALL},
     files::{Found, Outcome, Room, Skip, Stamp, Step, Swap},
     id::VersionId,
@@ -1332,9 +1332,7 @@ async fn look(
         if left_alone.contains(&path) {
             continue;
         }
-        if stamp.size > MAX_FILE {
-            looked.skipped.insert(spelling, Problem::TooLarge(MAX_FILE));
-        } else if stamp.size <= SMALL {
+        if stamp.size <= SMALL {
             small.push((path, spelling));
         } else if now_ns().abs_diff(stamp.mtime_ns) < LARGE_SETTLE.as_nanos() as u64 {
             looked.again.push((spelling, LARGE_SETTLE));

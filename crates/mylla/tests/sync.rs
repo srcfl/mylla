@@ -1,7 +1,7 @@
 //! Devices that share a folder, each with its own endpoint, on this machine only.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead},
     net::Ipv4Addr,
@@ -19,8 +19,9 @@ use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey,
     endpoint::{
-        Connection, PortmapperConfig, QuicTransportConfig, QuicTransportConfigBuilder, ReadError,
-        ReadExactError, RecvStream, SendStream, VarInt, presets,
+        Connection, ConnectionError, PortmapperConfig, QuicTransportConfig,
+        QuicTransportConfigBuilder, ReadError, ReadExactError, RecvStream, SendStream, VarInt,
+        presets,
     },
 };
 use mylla::{
@@ -30,13 +31,13 @@ use mylla::{
     sync::{Folder, Node, SyncError},
 };
 use mylla_core::{
-    chunk::{Content, MAX_CHUNK},
+    chunk::{Content, MAX_CHUNK, Part, Walk},
     engine::Engine,
     id::{DeviceId, FolderId, Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
     op::{Author, DeviceKey, Genesis, OpKind, Precision, SignedOp, Tip},
     path::RelPath,
-    proto::{ALPN, MAX_MSG, Msg, Open, Priority},
+    proto::{ALPN, MAX_MSG, Msg, OLD_ALPNS, Open, Priority},
     state::{DraftError, FolderState, LocalWrite},
 };
 use serde::Serialize;
@@ -316,12 +317,25 @@ impl Device {
         contents
     }
 
-    /// How many blobs these files are: their chunks, and a list for each.
+    /// The blobs of a file, the nodes of its tree and its chunks, in the order of a walk, with
+    /// their sizes.
+    async fn parts(&self, content: &Content) -> Vec<(Part, usize)> {
+        let (mut walk, mut parts) = (Walk::new(content).unwrap(), Vec::new());
+        while let Some(part) = walk.next_part() {
+            let blob = self.store.get(part.id(), u64::MAX).await.unwrap().unwrap();
+            parts.push((part, blob.len()));
+            if let Part::Node(_) = part {
+                walk.enter(blob).unwrap();
+            }
+        }
+        parts
+    }
+
+    /// How many blobs these files are.
     async fn blobs(&self, contents: &[Content]) -> u64 {
         let mut count = 0;
         for content in contents {
-            let list = self.store.get(content.chunks, u64::MAX).await.unwrap();
-            count += 1 + list.unwrap().len() as u64 / 32;
+            count += self.parts(content).await.len() as u64;
         }
         count
     }
@@ -396,9 +410,17 @@ async fn connect_with(
     to: &Device,
     transport: QuicTransportConfigBuilder,
 ) -> (Endpoint, Connection) {
+    let endpoint = endpoint(n, &[], transport).await;
+    let connection = endpoint.connect(to.node.address(), ALPN).await.unwrap();
+    (endpoint, connection)
+}
+
+/// An endpoint that takes connections for these protocols.
+async fn endpoint(n: u8, alpns: &[&[u8]], transport: QuicTransportConfigBuilder) -> Endpoint {
     // Like `Config::local()`, it stays on this machine: it does not even look for a router.
-    let endpoint = Endpoint::builder(presets::Minimal)
+    Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(&key(n).to_bytes()))
+        .alpns(alpns.iter().map(|alpn| alpn.to_vec()).collect())
         .transport_config(transport.build())
         .relay_mode(RelayMode::Disabled)
         .portmapper_config(PortmapperConfig::Disabled)
@@ -407,9 +429,7 @@ async fn connect_with(
         .unwrap()
         .bind()
         .await
-        .unwrap();
-    let connection = endpoint.connect(to.node.address(), ALPN).await.unwrap();
-    (endpoint, connection)
+        .unwrap()
 }
 
 async fn send(to: &mut SendStream, message: &impl Serialize) {
@@ -461,7 +481,7 @@ fn phantoms(n: u8, sizes: &[u64]) -> Vec<(Content, SignedOp)> {
         let content = Content {
             size: *size,
             exec: false,
-            chunks: Hash::of(format!("the chunks of {i} by {n}").as_bytes()),
+            tree: Hash::of(format!("the chunks of {i} by {n}").as_bytes()),
             root: Hash::of(format!("file {i} by {n}").as_bytes()),
         };
         let path = path(&format!("phantom{i}"));
@@ -734,9 +754,36 @@ async fn a_small_file_arrives_within_a_second() {
     assert!(p50 < Duration::from_secs(1), "{p50:?}");
 }
 
+/// A device with a Mylla from before the protocol changed is told why they cannot sync, when it
+/// connects and when we do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_speaks_an_older_protocol_is_told_why() {
+    let a = Device::new(0, &[0, 7]).await;
+    let old = endpoint(7, &OLD_ALPNS, QuicTransportConfig::builder()).await;
+    let refused = |error| match error {
+        ConnectionError::ApplicationClosed(close) => (close.error_code, close.reason),
+        error => panic!("{error:?}"),
+    };
+    let expected = (
+        VarInt::from_u32(2),
+        Bytes::from_static(b"update Mylla: this device speaks mylla/1"),
+    );
+
+    let connection = old.connect(a.node.address(), OLD_ALPNS[0]).await.unwrap();
+    assert_eq!(refused(connection.closed().await), expected);
+
+    // It is a member, and we know where it is.
+    a.node.add_address(old.addr());
+    let incoming = timeout(Duration::from_secs(10), old.accept()).await;
+    let connection = incoming.unwrap().unwrap().await.unwrap();
+    assert_eq!(connection.alpn(), OLD_ALPNS[0]);
+    assert_eq!(refused(connection.closed().await), expected);
+    assert!(a.node.connected().is_empty());
+}
+
 /// T2. Counts what one device asks for and what the other one sends.
 #[tokio::test(flavor = "multi_thread")]
-async fn after_a_small_edit_only_the_changed_chunks_come() {
+async fn after_a_small_edit_only_the_changed_chunks_and_nodes_come() {
     let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
     a.knows(&b);
     let mut data = noise("edit", 30_000_000);
@@ -744,15 +791,35 @@ async fn after_a_small_edit_only_the_changed_chunks_come() {
     synced(&[&a, &b], 1).await;
     let (asked, came) = (a.store.count().0, b.store.count().1);
     assert!(asked > 100 && came > 30_000_000, "{asked}, {came}");
+    let before = a.parts(&a.heads("a.bin").await[0]).await;
 
     data.insert(15_000_000, b'x');
     a.write("a.bin", &data).await.unwrap();
     synced(&[&a, &b], 2).await;
     let (asked, came) = (a.store.count().0, b.store.count().1);
-    println!("{asked} blobs, {came} bytes");
-    // Two chunks and the chunk list.
-    assert!(asked <= 3, "{asked}");
-    assert!(came < 2 * MAX_CHUNK as u64 + 64 * 1024, "{came}");
+    // What B did not have: the nodes on the way from the new chunks to the root.
+    let before: BTreeSet<_> = before.into_iter().map(|(part, _)| part).collect();
+    let mut new = a.parts(&a.heads("a.bin").await[0]).await;
+    new.retain(|(part, _)| !before.contains(part));
+    let (nodes, chunks): (Vec<_>, Vec<_>) =
+        new.iter().partition(|(p, _)| matches!(p, Part::Node(_)));
+    let bytes = |parts: &[&(Part, usize)]| parts.iter().map(|(_, len)| *len as u64).sum::<u64>();
+    let (node_bytes, chunk_bytes) = (bytes(&nodes), bytes(&chunks));
+    let op = a.all_ops().await.pop().unwrap();
+    let op_bytes = (op.body.len() + op.sig.len()) as u64;
+    println!(
+        "{asked} blobs, {came} bytes: {} nodes of {node_bytes} bytes, {} chunks of {chunk_bytes}, \
+         and an op of {op_bytes} bytes",
+        nodes.len(),
+        chunks.len()
+    );
+    assert!((1..=2).contains(&chunks.len()), "{} chunks", chunks.len());
+    // Spec §7: under 2 KiB of metadata.
+    assert!(
+        node_bytes + op_bytes < 2048,
+        "{node_bytes} + {op_bytes} bytes"
+    );
+    assert_eq!((asked, came), (new.len() as u64, node_bytes + chunk_bytes));
     assert_eq!(b.read("a.bin").await.unwrap(), data);
 }
 
@@ -768,16 +835,7 @@ async fn what_the_versions_of_a_file_have_in_common_comes_once() {
         data.insert(i * 2_000_000, b'x');
         a.write("a.bin", &data).await.unwrap();
         let content = a.heads("a.bin").await[0];
-        let list = a
-            .store
-            .get(content.chunks, u64::MAX)
-            .await
-            .unwrap()
-            .unwrap();
-        for id in list.chunks(32).map(|id| Hash(id.try_into().unwrap())) {
-            blobs.insert(id, a.store.get(id, u64::MAX).await.unwrap().unwrap().len());
-        }
-        blobs.insert(content.chunks, list.len());
+        blobs.extend(a.parts(&content).await);
     }
     a.store.count();
     a.knows(&b);
@@ -1302,7 +1360,7 @@ mod membership {
         let blob = get(folder.id(), shared).await.unwrap();
         assert_eq!(blob.unwrap(), b"for both".as_slice());
         // A hash from one folder opens nothing in another.
-        for id in [secret.chunks, Hash::of(b"secret")] {
+        for id in [secret.tree, Hash::of(b"secret")] {
             assert_eq!(get(folder.id(), id).await.unwrap(), None);
             assert!(get(a.folder.id(), id).await.is_err());
         }

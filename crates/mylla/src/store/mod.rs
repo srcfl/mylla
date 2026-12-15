@@ -1,4 +1,4 @@
-//! The content store: the chunks and chunk lists of one folder, each under its hash.
+//! The content store: the chunks and the nodes of the chunk trees of one folder, each under its hash.
 //!
 //! Every folder has its own store, so a hash seen in one folder opens nothing in another
 //! (decision D10). No `iroh_blobs` type leaves this module, so the store can be replaced (D19).
@@ -16,7 +16,7 @@ use ::iroh::endpoint::{RecvStream, SendStream};
 use async_trait::async_trait;
 use bytes::Bytes;
 use mylla_core::{
-    chunk::{ChunkList, Content, ContentError, MAX_CHUNK, Verifier, split},
+    chunk::{Content, ContentError, Part, Verifier, Walk, split},
     id::Hash,
 };
 use tokio::{
@@ -74,61 +74,32 @@ pub trait ContentStore: Send + Sync + 'static {
     /// Reads `source` to its end and stores it. The result survives a crash of this process, so an
     /// op may refer to it.
     ///
-    /// What was stored before an error stays in the store. Check the size of a file against
-    /// [`MAX_FILE`](mylla_core::chunk::MAX_FILE) before importing it.
+    /// What was stored before an error stays in the store.
     async fn import(&self, source: Source, exec: bool) -> Result<Content> {
-        let (tx, mut chunks) = mpsc::channel(4);
+        let (tx, mut blobs) = mpsc::channel(4);
         let splitter = spawn_blocking(move || {
-            // Sending fails only when storing a chunk has failed, which is the error we return.
+            // Sending fails only when storing a blob has failed, which is the error we return.
             let closed = |_| io::Error::from(io::ErrorKind::BrokenPipe).into();
-            split::<StoreError>(source, exec, |chunk| {
-                tx.blocking_send(chunk).map_err(closed)
-            })
+            split::<StoreError>(source, exec, |blob| tx.blocking_send(blob).map_err(closed))
         });
-        while let Some(chunk) = chunks.recv().await {
-            self.put(chunk).await?;
+        while let Some(blob) = blobs.recv().await {
+            self.put(blob).await?;
         }
-        let (content, list) = splitter.await.map_err(io::Error::from)??;
-        self.put(list.encode()).await?;
+        let content = splitter.await.map_err(io::Error::from)??;
         self.flush().await?;
         Ok(content)
     }
 
-    /// The blobs to fetch before `content` can be read. While the chunk list is missing or damaged,
-    /// that is the only one we know of.
+    /// At most `limit` of the blobs to fetch before `content` can be read, in the order of the
+    /// file. While a node is missing or damaged, what is below it is not known, so it is not among
+    /// them.
     ///
-    /// A chunk that was damaged on disk is not among them, since finding it means reading the whole
-    /// file. That is what [`damaged`](Self::damaged) does.
-    async fn missing(&self, content: &Content) -> Result<Vec<Hash>> {
-        let list = match chunk_list(self, content).await {
-            Err(StoreError::Missing(id) | StoreError::Content(ContentError::BadBlob(id))) => {
-                return Ok(vec![id]);
-            }
-            list => list?,
-        };
-        let (mut seen, mut missing) = (BTreeSet::new(), Vec::new());
-        for &id in list.ids() {
-            if seen.insert(id) && !self.has(id).await? {
-                missing.push(id);
-            }
-        }
-        Ok(missing)
-    }
-
-    /// The same as [`missing`](Self::missing), and also the chunks that cannot be read as they were
-    /// stored. To [`put`](Self::put) such a chunk repairs it.
-    async fn damaged(&self, content: &Content) -> Result<Vec<Hash>> {
-        let mut damaged = self.missing(content).await?;
-        if damaged != [content.chunks] {
-            let (list, mut seen) = (chunk_list(self, content).await?, BTreeSet::new());
-            for &id in list.ids().iter().filter(|id| seen.insert(**id)) {
-                match self.get(id, MAX_CHUNK as u64).await {
-                    Err(StoreError::Content(ContentError::BadBlob(_))) => damaged.push(id),
-                    chunk => drop(chunk?),
-                }
-            }
-        }
-        Ok(damaged)
+    /// A chunk that was damaged on disk is not among them either, since finding it means reading the
+    /// whole file. [`next_missing`] with `repair` does that.
+    async fn missing(&self, content: &Content, limit: usize) -> Result<Vec<Hash>> {
+        let mut walk = Walk::new(content)?;
+        let missing = next_missing(self, &mut walk, limit, false).await?;
+        Ok(missing.into_iter().map(Part::id).collect())
     }
 
     /// Writes the file to `to` and checks all of it. After an error, throw away what was written.
@@ -137,16 +108,11 @@ pub trait ContentStore: Send + Sync + 'static {
         content: &Content,
         to: &mut (dyn AsyncWrite + Send + Unpin),
     ) -> Result<()> {
-        let mut verifier = Verifier::new(content);
-        for &id in chunk_list(self, content).await?.ids() {
-            let chunk = self
-                .get(id, MAX_CHUNK as u64)
-                .await?
-                .ok_or(StoreError::Missing(id))?;
-            verifier.chunk(id, &chunk)?;
+        let mut chunks = Chunks::new(self, content)?;
+        while let Some(chunk) = chunks.next().await? {
             to.write_all(&chunk).await?;
         }
-        verifier.finish()?;
+        chunks.finish()?;
         Ok(to.flush().await?)
     }
 
@@ -166,34 +132,95 @@ pub trait ContentStore: Send + Sync + 'static {
         if content.size <= max {
             return self.read(content, max).await;
         }
-        let (mut verifier, mut start) = (Verifier::new(content), Vec::new());
-        for &id in chunk_list(self, content).await?.ids() {
-            if start.len() as u64 >= max {
-                break;
-            }
-            let chunk = self
-                .get(id, MAX_CHUNK as u64)
-                .await?
-                .ok_or(StoreError::Missing(id))?;
-            verifier.chunk(id, &chunk)?;
+        let (mut chunks, mut start) = (Chunks::new(self, content)?, Vec::new());
+        while (start.len() as u64) < max {
+            let chunk = chunks.next().await?.ok_or(ContentError::BadFile)?;
             start.extend_from_slice(&chunk);
-        }
-        if (start.len() as u64) < max {
-            return Err(ContentError::BadFile.into());
         }
         start.truncate(usize::try_from(max).unwrap_or(usize::MAX));
         Ok(start.into())
     }
 }
 
-async fn chunk_list<S: ContentStore + ?Sized>(store: &S, content: &Content) -> Result<ChunkList> {
-    let max = ChunkList::max_len(content)? as u64;
-    let list = match max {
-        0 => Bytes::new(),
-        _ => store
-            .get(content.chunks, max)
-            .await?
-            .ok_or(StoreError::Missing(content.chunks))?,
-    };
-    Ok(ChunkList::decode(content, &list)?)
+/// The chunks of a file, in order, each checked before it is returned. Holds a node per level of
+/// its tree.
+struct Chunks<'a, S: ?Sized> {
+    store: &'a S,
+    walk: Walk,
+    verifier: Verifier,
+}
+
+impl<'a, S: ContentStore + ?Sized> Chunks<'a, S> {
+    fn new(store: &'a S, content: &Content) -> Result<Self> {
+        Ok(Self {
+            store,
+            walk: Walk::new(content)?,
+            verifier: Verifier::new(content),
+        })
+    }
+
+    async fn next(&mut self) -> Result<Option<Bytes>> {
+        while let Some(part) = self.walk.next_part() {
+            let blob = self.store.get(part.id(), part.max_len()).await?;
+            let blob = blob.ok_or(StoreError::Missing(part.id()))?;
+            match part {
+                Part::Node(_) => self.walk.enter(blob)?,
+                Part::Chunk(id) => {
+                    self.verifier.chunk(id, &blob)?;
+                    return Ok(Some(blob));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Until this returns `Ok`, what came is not the file.
+    fn finish(self) -> Result<()> {
+        Ok(self.verifier.finish()?)
+    }
+}
+
+/// Goes on with `walk`, and returns the next blobs of the file that are not here: at most `limit`,
+/// in the order of the file, each once. The walk skips a node that is not here, and goes through
+/// what is below it after [`Walk::resume`].
+///
+/// With `repair`, every chunk is read, so one that was damaged on disk counts as not here. A damaged
+/// node always does.
+pub async fn next_missing<S: ContentStore + ?Sized>(
+    store: &S,
+    walk: &mut Walk,
+    limit: usize,
+    repair: bool,
+) -> Result<Vec<Part>> {
+    let (mut missing, mut seen) = (Vec::new(), BTreeSet::new());
+    while missing.len() < limit
+        && let Some(part) = walk.next_part()
+    {
+        let is_here = match part {
+            Part::Node(_) => match is_good(store, part).await? {
+                Some(node) => {
+                    walk.enter(node)?;
+                    true
+                }
+                None => {
+                    walk.skip();
+                    false
+                }
+            },
+            Part::Chunk(_) if repair => is_good(store, part).await?.is_some(),
+            Part::Chunk(id) => store.has(id).await?,
+        };
+        if !is_here && seen.insert(part.id()) {
+            missing.push(part);
+        }
+    }
+    Ok(missing)
+}
+
+/// A blob that is here and can be read as it was stored.
+async fn is_good<S: ContentStore + ?Sized>(store: &S, part: Part) -> Result<Option<Bytes>> {
+    match store.get(part.id(), part.max_len()).await {
+        Err(StoreError::Content(ContentError::BadBlob(_))) => Ok(None),
+        blob => blob,
+    }
 }

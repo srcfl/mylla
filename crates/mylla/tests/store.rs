@@ -1,19 +1,21 @@
 //! Every content store must pass these.
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
     pin::Pin,
+    sync::Mutex,
     task::{Context, Poll},
 };
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
-use mylla::store::{ContentStore, IrohStore, MemStore, Result, StoreError};
+use mylla::store::{ContentStore, IrohStore, MemStore, Result, StoreError, next_missing};
 use mylla_core::{
-    chunk::{Content, ContentError, MAX_CHUNK, MIN_CHUNK},
+    chunk::{Content, ContentError, MAX_CHUNK, MAX_NODE, MIN_CHUNK, Part, Walk},
     id::Hash,
 };
 use redb::{Database, TableDefinition};
@@ -36,19 +38,27 @@ async fn import(store: &dyn ContentStore, data: &[u8]) -> Result<Content> {
         .await
 }
 
-/// A file with so many chunks that its list is over 16 KiB. iroh-blobs keeps such a list, like a
-/// chunk of that size, in a file of its own.
-async fn long_list(store: &dyn ContentStore) -> (Content, Vec<u8>) {
-    let chunk = noise("chunk", 20_000);
-    let data = chunk.repeat(600);
-    let id = store.put(chunk.into()).await.unwrap();
-    let content = Content {
-        size: data.len() as u64,
-        exec: false,
-        chunks: store.put(id.0.repeat(600).into()).await.unwrap(),
-        root: Hash::of(&data),
-    };
-    (content, data)
+/// The nodes of a file's tree, from the root down.
+async fn nodes(store: &dyn ContentStore, content: &Content) -> Vec<Bytes> {
+    let (mut walk, mut nodes) = (Walk::new(content).unwrap(), Vec::new());
+    while let Some(part) = walk.next_part() {
+        if let Part::Node(id) = part {
+            let node = store.get(id, u64::MAX).await.unwrap().unwrap();
+            walk.enter(node.clone()).unwrap();
+            nodes.push(node);
+        }
+    }
+    nodes
+}
+
+/// A node with these chunks.
+fn node(ids: &[Hash]) -> Bytes {
+    [
+        &[0][..],
+        &ids.iter().flat_map(|id| id.0).collect::<Vec<_>>(),
+    ]
+    .concat()
+    .into()
 }
 
 /// The files in which iroh-blobs keeps the blobs over 16 KiB.
@@ -74,7 +84,7 @@ async fn roundtrip() {
             let data = noise("roundtrip", len);
             let content = import(&**store, &data).await.unwrap();
             assert_eq!(content.size, len as u64);
-            assert_eq!(store.missing(&content).await.unwrap(), []);
+            assert_eq!(store.missing(&content, usize::MAX).await.unwrap(), []);
             assert_eq!(store.read(&content, len as u64).await.unwrap(), data);
         }
     }
@@ -158,9 +168,10 @@ async fn same_content_is_stored_once() {
     }
 }
 
-/// What sync will do: get the chunk list, then only the chunks that are new.
+/// What sync will do: get the nodes of the tree that are new, a level at a time, and then only the
+/// chunks that are new.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_edit_needs_the_chunk_list_and_at_most_two_chunks() {
+async fn an_edit_needs_a_few_nodes_and_at_most_two_chunks() {
     let (_dir, stores) = stores().await;
     for store in &stores {
         let mut data = noise("edit", 10_000_000);
@@ -169,32 +180,72 @@ async fn an_edit_needs_the_chunk_list_and_at_most_two_chunks() {
         let writer = MemStore::default();
         data.insert(5_000_000, b'x');
         let edited = import(&writer, &data).await.unwrap();
-
-        let copy = async |id| {
-            let blob = writer.get(id, u64::MAX).await.unwrap().unwrap();
-            assert_eq!(store.put(blob).await.unwrap(), id);
-        };
-        assert_eq!(store.missing(&edited).await.unwrap(), [edited.chunks]);
-        copy(edited.chunks).await;
-
-        let missing = store.missing(&edited).await.unwrap();
-        assert!(
-            (1..=2).contains(&missing.len()),
-            "{} new chunks",
-            missing.len()
-        );
         let error = store.read(&edited, u64::MAX).await.unwrap_err();
         assert!(
-            matches!(error, StoreError::Missing(id) if id == missing[0]),
+            matches!(error, StoreError::Missing(id) if id == edited.tree),
             "{error:?}"
         );
 
-        for id in missing {
-            copy(id).await;
+        let (mut walk, mut nodes, mut chunks) = (Walk::new(&edited).unwrap(), 0, 0);
+        // Each round goes a level further down.
+        let mut rounds = 0;
+        loop {
+            let missing = next_missing(&**store, &mut walk, usize::MAX, false).await;
+            let missing = missing.unwrap();
+            if missing.is_empty() {
+                break;
+            }
+            for part in missing {
+                let blob = writer.get(part.id(), u64::MAX).await.unwrap().unwrap();
+                match part {
+                    Part::Node(_) => nodes += blob.len(),
+                    Part::Chunk(_) => chunks += 1,
+                }
+                assert_eq!(store.put(blob).await.unwrap(), part.id());
+            }
+            walk.resume();
+            rounds += 1;
         }
-        assert_eq!(store.missing(&edited).await.unwrap(), []);
+        assert_eq!(rounds, 4);
+        assert!(nodes < 2048, "{nodes} bytes of new nodes");
+        assert!((1..=2).contains(&chunks), "{chunks} new chunks");
+        assert_eq!(store.missing(&edited, usize::MAX).await.unwrap(), []);
         assert_eq!(store.read(&edited, u64::MAX).await.unwrap(), data);
     }
+}
+
+/// A fetch looks for a few blobs at a time, so a file of any size takes a bounded part of memory.
+/// The walk gets back to the nodes that it went past, once they are here, and nothing is asked for
+/// twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_comes_a_few_blobs_at_a_time() {
+    let (writer, store) = (MemStore::default(), MemStore::default());
+    let data = noise("windows", 3_000_000);
+    let content = import(&writer, &data).await.unwrap();
+    let (mut walk, mut asked) = (Walk::new(&content).unwrap(), Vec::new());
+    loop {
+        let window = next_missing(&store, &mut walk, 3, false).await.unwrap();
+        if window.is_empty() {
+            break;
+        }
+        assert!(window.len() <= 3, "{window:?}");
+        for part in &window {
+            let blob = writer
+                .get(part.id(), part.max_len())
+                .await
+                .unwrap()
+                .unwrap();
+            store.put(blob).await.unwrap();
+        }
+        asked.extend(window);
+        walk.resume();
+    }
+    let tree = nodes(&writer, &content).await;
+    let asked_nodes = asked.iter().filter(|part| matches!(part, Part::Node(_)));
+    assert_eq!(asked_nodes.count(), tree.len());
+    assert!(tree.len() > 3, "{} nodes", tree.len());
+    assert_eq!(asked.iter().collect::<BTreeSet<_>>().len(), asked.len());
+    assert_eq!(store.read(&content, u64::MAX).await.unwrap(), data);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -202,12 +253,11 @@ async fn repeated_chunks_are_missing_once() {
     let writer = MemStore::default();
     let content = import(&writer, &vec![0; 10 * MAX_CHUNK]).await.unwrap();
     let store = MemStore::default();
-    store
-        .put(writer.get(content.chunks, u64::MAX).await.unwrap().unwrap())
-        .await
-        .unwrap();
+    for node in nodes(&writer, &content).await {
+        store.put(node).await.unwrap();
+    }
     assert_eq!(
-        store.missing(&content).await.unwrap(),
+        store.missing(&content, usize::MAX).await.unwrap(),
         [Hash::of(&[0; MAX_CHUNK])]
     );
 }
@@ -229,11 +279,10 @@ async fn the_start_of_a_file() {
         let [first, second] = ["first", "second"].map(|seed| noise(seed, MIN_CHUNK * 2));
         let id = store.put(first.clone().into()).await.unwrap();
         let missing = Hash::of(&second);
-        let list = [id.0, missing.0].concat();
         let content = Content {
             size: (first.len() + second.len()) as u64,
             exec: false,
-            chunks: store.put(list.into()).await.unwrap(),
+            tree: store.put(node(&[id, missing])).await.unwrap(),
             root: Hash::of(&[first.clone(), second].concat()),
         };
         let start = store.read_start(&content, 1000).await.unwrap();
@@ -254,41 +303,46 @@ async fn limits_are_kept() {
             "{refused:?}"
         );
 
-        // A peer can name any blob as a chunk, also one that is too large to hold in memory.
+        // A peer can name any blob as a chunk or a node, also one that is too large to hold in
+        // memory.
         let large = store
             .put(noise("large", MAX_CHUNK + 1).into())
             .await
             .unwrap();
-        let list = store.put(large.0.to_vec().into()).await.unwrap();
-        let content = Content {
+        let named = Content {
             size: MAX_CHUNK as u64 + 1,
-            chunks: list,
+            tree: store.put(node(&[large])).await.unwrap(),
             ..content
         };
-        let refused = store.read(&content, u64::MAX).await;
+        let as_root = Content {
+            tree: store.put(noise("node", MAX_NODE + 1).into()).await.unwrap(),
+            ..named
+        };
+        for content in [named, as_root] {
+            let refused = store.read(&content, u64::MAX).await;
+            assert!(
+                matches!(refused, Err(StoreError::TooLarge(_))),
+                "{refused:?}"
+            );
+        }
+
+        // More chunks than a file of this size can have.
+        let content = Content {
+            size: 1,
+            tree: store.put(node(&[large, large])).await.unwrap(),
+            ..content
+        };
+        let refused = store.missing(&content, usize::MAX).await;
         assert!(
-            matches!(refused, Err(StoreError::TooLarge(_))),
+            matches!(refused, Err(StoreError::Content(ContentError::BadTree))),
             "{refused:?}"
         );
 
-        let content = Content {
-            size: u64::MAX,
-            ..content
-        };
-        let refused = store.missing(&content).await;
-        assert!(matches!(
-            refused,
-            Err(StoreError::Content(ContentError::FileTooLarge))
-        ));
-
-        // An empty file has an empty list. Asking for this one would never end.
+        // An empty file has no tree. Asking for this one would never end.
         let content = Content { size: 0, ..content };
-        let refused = store.missing(&content).await;
+        let refused = store.missing(&content, usize::MAX).await;
         assert!(
-            matches!(
-                refused,
-                Err(StoreError::Content(ContentError::BadChunkList))
-            ),
+            matches!(refused, Err(StoreError::Content(ContentError::BadTree))),
             "{refused:?}"
         );
     }
@@ -304,7 +358,8 @@ impl ContentStore for Bitrot {
     }
     async fn get(&self, id: Hash, max: u64) -> Result<Option<Bytes>> {
         let mut blob = self.0.get(id, max).await?.unwrap().to_vec();
-        if blob.len() % 32 != 0 {
+        // Chunks only.
+        if blob.len() > MAX_NODE {
             blob[0] ^= 1;
         }
         Ok(Some(blob.into()))
@@ -356,7 +411,7 @@ async fn a_damaged_chunk_is_named_and_repaired() {
     fs::write(path, damaged).unwrap();
 
     let store = IrohStore::open(dir.path()).await.unwrap();
-    assert_eq!(store.missing(&content).await.unwrap(), []);
+    assert_eq!(store.missing(&content, usize::MAX).await.unwrap(), []);
     let error = store.read(&content, u64::MAX).await.unwrap_err();
     let expected = ContentError::BadBlob(Hash::of(&chunk));
     assert!(
@@ -397,32 +452,55 @@ async fn a_repaired_blob_can_be_read_at_once() {
     }
 }
 
+/// Reads the blobs that it is told as damaged, as `IrohStore` does, until they are stored again.
+#[derive(Default)]
+struct Damaged {
+    store: MemStore,
+    damaged: Mutex<BTreeSet<Hash>>,
+}
+
+#[async_trait]
+impl ContentStore for Damaged {
+    async fn put(&self, blob: Bytes) -> Result<Hash> {
+        let id = self.store.put(blob).await?;
+        self.damaged.lock().unwrap().remove(&id);
+        Ok(id)
+    }
+    async fn get(&self, id: Hash, max: u64) -> Result<Option<Bytes>> {
+        let is_damaged = self.damaged.lock().unwrap().contains(&id);
+        match is_damaged {
+            true => Err(ContentError::BadBlob(id).into()),
+            false => self.store.get(id, max).await,
+        }
+    }
+    async fn has(&self, id: Hash) -> Result<bool> {
+        self.store.has(id).await
+    }
+    async fn flush(&self) -> Result<()> {
+        self.store.flush().await
+    }
+    async fn size(&self) -> Result<u64> {
+        self.store.size().await
+    }
+    async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()> {
+        self.store.serve(to, from).await
+    }
+}
+
+/// Unlike a chunk, a damaged node is missing: nothing below it can be known without it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_damaged_chunk_list_is_missing() {
-    let flip = |path: &Path| {
-        let mut list = fs::read(path).unwrap();
-        list[10_000] ^= 1;
-        fs::write(path, list).unwrap();
-    };
-    let truncate = |path: &Path| {
-        let list = fs::read(path).unwrap();
-        fs::write(path, &list[..10_000]).unwrap();
-    };
-    let remove = |path: &Path| fs::remove_file(path).unwrap();
-
-    for damage in [&flip as &dyn Fn(&Path), &truncate, &remove] {
-        let dir = tempfile::tempdir().unwrap();
-        let store = IrohStore::open(dir.path()).await.unwrap();
-        let (content, data) = long_list(&store).await;
-        let list = store.get(content.chunks, u64::MAX).await.unwrap().unwrap();
-        store.close().await.unwrap();
-
-        damage(&dir.path().join(format!("data/{}.data", content.chunks)));
-
-        let store = IrohStore::open(dir.path()).await.unwrap();
-        assert_eq!(store.missing(&content).await.unwrap(), [content.chunks]);
-        store.put(list).await.unwrap();
-        assert_eq!(store.missing(&content).await.unwrap(), []);
+async fn a_damaged_node_is_missing() {
+    let store = Damaged::default();
+    let data = noise("nodes", 3_000_000);
+    let content = import(&store, &data).await.unwrap();
+    let nodes = nodes(&store, &content).await;
+    assert!(nodes.len() > 2, "{} nodes", nodes.len());
+    for node in nodes {
+        let id = Hash::of(&node);
+        store.damaged.lock().unwrap().insert(id);
+        assert_eq!(store.missing(&content, usize::MAX).await.unwrap(), [id]);
+        store.put(node).await.unwrap();
+        assert_eq!(store.missing(&content, usize::MAX).await.unwrap(), []);
         assert_eq!(store.read(&content, u64::MAX).await.unwrap(), data);
     }
 }
@@ -478,19 +556,18 @@ async fn an_import_survives_a_crash() {
 async fn an_import_survives_a_crash_and_a_reboot() {
     let dir = tempfile::tempdir().unwrap();
     let store = IrohStore::open(dir.path()).await.unwrap();
-    let data = noise("large", 1_000_000);
-    let large = import(&store, &data).await.unwrap();
-    let (long, long_data) = long_list(&store).await;
-    store.flush().await.unwrap();
+    let data = [noise("large", 1_000_000), noise("other", 1_000_000)];
+    let large = import(&store, &data[0]).await.unwrap();
+    let other = import(&store, &data[1]).await.unwrap();
 
     let crashed = crash(dir.path());
     reboot(crashed.path());
     let store = IrohStore::open(crashed.path()).await.unwrap();
     // `read` first for one file and `missing` first for the other: each must check by itself.
-    assert_eq!(store.read(&large, u64::MAX).await.unwrap(), data);
-    assert_eq!(store.missing(&long).await.unwrap(), []);
-    assert_eq!(store.missing(&large).await.unwrap(), []);
-    assert_eq!(store.read(&long, u64::MAX).await.unwrap(), long_data);
+    assert_eq!(store.read(&large, u64::MAX).await.unwrap(), data[0]);
+    assert_eq!(store.missing(&other, usize::MAX).await.unwrap(), []);
+    assert_eq!(store.missing(&large, usize::MAX).await.unwrap(), []);
+    assert_eq!(store.read(&other, u64::MAX).await.unwrap(), data[1]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -508,7 +585,7 @@ async fn a_chunk_lost_in_a_power_cut_is_missing() {
 
     let store = IrohStore::open(crashed.path()).await.unwrap();
     let lost = Hash::of(&chunk);
-    assert_eq!(store.missing(&content).await.unwrap(), [lost]);
+    assert_eq!(store.missing(&content, usize::MAX).await.unwrap(), [lost]);
     let error = store.read(&content, u64::MAX).await.unwrap_err();
     assert!(
         matches!(error, StoreError::Missing(id) if id == lost),

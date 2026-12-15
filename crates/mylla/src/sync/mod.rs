@@ -22,13 +22,13 @@ use std::{
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
     address_lookup::memory::MemoryLookup,
-    endpoint::{Connection, RecvStream, SendStream},
+    endpoint::{ConnectOptions, Connection, RecvStream, SendStream},
 };
 use mylla_core::{
     engine::Link,
     id::{DeviceId, FolderId},
     op::DeviceKey,
-    proto::{ALPN, Open},
+    proto::{ALPN, OLD_ALPNS, Open},
     state::DraftError,
 };
 use tokio::{
@@ -37,13 +37,13 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub use self::folder::Folder;
 pub(crate) use self::folder::{CATCH_UP, Now};
 use self::{
     folder::Context,
-    peers::{DONE, Peers, REFUSED, device},
+    peers::{DONE, OLD, OLD_REASON, Peers, REFUSED, device},
 };
 use crate::{
     config::Config,
@@ -226,6 +226,11 @@ impl Shared {
     /// Looks after one connection until it ends.
     async fn serve(self: Arc<Self>, connection: Connection, is_dialed: bool) {
         let device = device(&connection);
+        if connection.alpn() != ALPN {
+            let alpn = String::from_utf8_lossy(connection.alpn());
+            warn!(%device, %alpn, "the device runs an older Mylla, which cannot sync with this one");
+            return connection.close(OLD, OLD_REASON);
+        }
         let mut changed = self.context.changed.subscribe();
         // The folders that have a stream on this connection.
         let sessions = Arc::new(Mutex::new(BTreeSet::new()));
@@ -347,7 +352,7 @@ impl Shared {
             let connection = match self.context.peers.get(device) {
                 // It has connected to us.
                 Some(connection) => Some(connection),
-                None => match timeout(PATIENCE, self.endpoint.connect(id, ALPN)).await {
+                None => match timeout(PATIENCE, dial(&self.endpoint, id)).await {
                     Ok(Ok(connection)) => {
                         self.spawn(self.clone().serve(connection.clone(), true));
                         Some(connection)
@@ -374,6 +379,16 @@ impl Shared {
             }
         }
     }
+}
+
+/// Connects to a device. It may speak only an older version of the protocol, and then
+/// [`Shared::serve`] tells it why it is refused.
+async fn dial(endpoint: &Endpoint, id: EndpointId) -> Result<Connection, String> {
+    let old = OLD_ALPNS.iter().map(|alpn| alpn.to_vec()).collect();
+    let options = ConnectOptions::new().with_additional_alpns(old);
+    let connecting = endpoint.connect_with_opts(id, ALPN, options).await;
+    let connection = connecting.map_err(|error| error.to_string())?.await;
+    connection.map_err(|error| error.to_string())
 }
 
 /// A folder that has a stream on a connection. There is one at a time.

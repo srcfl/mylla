@@ -15,9 +15,13 @@ use crate::{
 };
 
 /// The name of the protocol, with its version. A new version is needed when peers could no longer
-/// understand each other or agree: if these messages, the ops, the way to cut files or the way to
-/// merge them change.
-pub const ALPN: &[u8] = b"mylla/0";
+/// understand each other or agree: if these messages, the ops, the way to cut files, their trees or
+/// the way to merge them change.
+pub const ALPN: &[u8] = b"mylla/1";
+/// Earlier versions, which this program no longer speaks. A device that offers only one of them is
+/// told why it is refused, instead of failing the handshake. `mylla/0`, before the first release,
+/// named a flat list of chunks in the record of a file.
+pub const OLD_ALPNS: [&[u8]; 1] = [b"mylla/0"];
 
 /// The longest encoded message. Refuse a longer one before reading it (decision D13).
 pub const MAX_MSG: usize = 1024 * 1024;

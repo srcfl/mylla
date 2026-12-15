@@ -14,8 +14,9 @@ use mylla_core::{
 use rusqlite::{Connection, ErrorCode, OpenFlags, Row, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 
-/// The version of the tables, in SQLite's `user_version`.
-const FORMAT: i64 = 2;
+/// The version of the tables and of what they hold, in SQLite's `user_version`. Since 3, the record
+/// of a file names a chunk tree. Nothing from before the first release is moved over.
+const FORMAT: i64 = 3;
 
 const TABLES: &str = "
     CREATE TABLE folder (
@@ -56,7 +57,10 @@ pub enum IndexError {
     InUse,
     #[error("there already is an index")]
     Exists,
-    #[error("the index has format {0}, and this program knows format {FORMAT}")]
+    #[error(
+        "the index has format {0}, and this version of Mylla knows only format {FORMAT}: share or \
+         join the folder again"
+    )]
     OtherFormat(i64),
     /// We do not go on without the op. If it is our own, we would write another one with the same
     /// number, and our log would fork (decision D8).

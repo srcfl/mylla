@@ -53,7 +53,7 @@ fn write(state: &mut FolderState, key: &DeviceKey, at: &str, text: &str) -> Sign
             content: Content {
                 size: text.len() as u64,
                 exec: false,
-                chunks: Hash::of(Hash::of(text.as_bytes()).as_ref()),
+                tree: Hash::of(Hash::of(text.as_bytes()).as_ref()),
                 root: Hash::of(text.as_bytes()),
             },
         },
@@ -281,6 +281,20 @@ fn an_index_is_made_once_and_not_by_mistake() {
         Err(IndexError::OtherFormat(0))
     ));
     assert!(Index::create(&empty, &genesis()).is_ok());
+}
+
+/// Before the first release, the record of a file named a flat list of chunks. Nothing of that is
+/// moved over, and the error says what to do.
+#[test]
+fn an_index_from_before_the_chunk_tree_is_refused() {
+    let (_dir, path, index) = create();
+    drop(index);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.pragma_update(None, "user_version", 2).unwrap();
+    drop(db);
+    let refused = Index::open(&path).err().unwrap();
+    assert!(matches!(refused, IndexError::OtherFormat(2)), "{refused:?}");
+    assert!(refused.to_string().contains("join the folder again"));
 }
 
 fn entry(at: &str) -> DiskEntry {

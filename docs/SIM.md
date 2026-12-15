@@ -92,6 +92,6 @@ In the 50 rounds, a daemon answered again 0.1 to 0.7 s after its start, more as 
 - **Durability.** The disk in memory is either stored or not. fsync, power loss and the page cache are covered by `crates/mylla/tests/store.rs` (a copy of an open store, as a `kill -9` leaves it), the index tests, and the kill -9 test above. A power cut is not tested.
 - **Real timing.** Time in the simulation is a counter. Timeouts, backoff and the QUIC idle timeout are only in the integration tests.
 - **Records and the channel.** Members come as a set that only grows. Channel bindings, invitations, pairing and passkeys are tested in `crates/mylla/tests`, not here.
-- **Blobs.** Content arrives whole, in part, or not at all, but chunk by chunk transfer, damaged chunks and repair are tested in `crates/mylla/tests/sync.rs`.
+- **Blobs.** Content arrives whole, in part, or not at all, and the simulation's content has no chunk tree. Chunk by chunk transfer, the walk of a file's tree in windows, damaged chunks and nodes, and repair are tested in `crates/mylla-core/src/chunk.rs`, `crates/mylla/tests/store.rs`, `crates/mylla/src/sync/fetch.rs` and `crates/mylla/tests/sync.rs`.
 - **The watcher.** The simulation looks at random places, or at all of them. Missed and coalesced events are covered only by the full look every 10 minutes and the tests in `crates/mylla/tests/fs.rs`.
 - **Ignored files and links** in the directory are tested in `crates/mylla/src/fs` and `crates/mylla/tests/fs.rs`, not in the simulation.

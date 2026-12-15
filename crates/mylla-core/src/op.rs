@@ -10,7 +10,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    chunk::{ChunkList, Content},
+    chunk::Content,
     files::FilesChange,
     id::{DeviceId, FolderId, Hash, OpId, VersionId},
     member::MemberSet,
@@ -218,7 +218,7 @@ impl Op {
             return Err(OpError::MoveToItself);
         }
         if let Some(content) = self.kind.content() {
-            ChunkList::max_len(content).map_err(|_| OpError::BadContent)?;
+            content.check().map_err(|_| OpError::BadContent)?;
         }
         Ok(())
     }
@@ -462,7 +462,7 @@ mod tests {
         Content {
             size: 5,
             exec: false,
-            chunks: Hash([0xc1; 32]),
+            tree: Hash([0xc1; 32]),
             root: Hash([0xc2; 32]),
         }
     }
@@ -670,7 +670,7 @@ mod tests {
                 from: path("x"),
                 to: path("y"),
                 content: Content {
-                    size: crate::chunk::MAX_FILE,
+                    size: u64::MAX,
                     ..content()
                 },
             },
@@ -808,8 +808,9 @@ mod tests {
             |op| {
                 op.kind = OpKind::Put {
                     path: RelPath::parse("a").unwrap(),
+                    // An empty file has no tree.
                     content: Content {
-                        size: u64::MAX,
+                        size: 0,
                         ..content()
                     },
                 }

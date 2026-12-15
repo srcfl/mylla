@@ -50,8 +50,6 @@ pub enum Problem {
     /// Only the one in the usual form (NFC) counts.
     #[error("has the name of another file, in another Unicode form")]
     OtherForm,
-    #[error("is larger than the limit of {0} bytes")]
-    TooLarge(u64),
     #[error("something else has its name")]
     InTheWay,
     #[error("may be all that is left of a change that someone made")]

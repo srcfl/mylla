@@ -14,11 +14,10 @@ use mylla::{
     config::Config,
     fs::{MAX_RULES, Mount, MountError, Options, Problem, Status},
     index::{Index, IndexError},
-    store::{ContentStore, IrohStore},
+    store::IrohStore,
     sync::{Folder, Node},
 };
 use mylla_core::{
-    chunk::MAX_FILE,
     id::Hash,
     member::{Member, MemberSet, Role},
     op::{DeviceKey, Genesis, Op, OpKind, Precision},
@@ -759,24 +758,6 @@ async fn temporary_files_go_if_nothing_is_lost() {
     let left_over = a.status().left_over;
     assert_eq!(left_over.get("sub/.mylla~2"), Some(&Problem::LeftOver));
     assert_eq!(a.ops().await.len(), 1);
-    a.close().await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_file_that_is_too_large_stays_here() {
-    let mut a = Device::new(0, &[0]).await;
-    // It takes no room on most file systems.
-    File::create(a.at("huge.bin"))
-        .unwrap()
-        .set_len(MAX_FILE + 1)
-        .unwrap();
-    a.write("small.md", "small");
-    a.mount().await;
-    until("written", async || a.ops().await.len() == 1).await;
-    let skipped = a.status().skipped;
-    assert_eq!(skipped.get("huge.bin"), Some(&Problem::TooLarge(MAX_FILE)));
-    // Before anything of it was stored.
-    assert!(a.store.size().await.unwrap() < 1024 * 1024);
     a.close().await;
 }
 

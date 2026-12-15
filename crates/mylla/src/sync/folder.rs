@@ -331,7 +331,7 @@ impl Folder {
     /// an older version, it is fetched, and without it there is no op.
     pub async fn write(&self, write: LocalWrite) -> Result<OpId, SyncError> {
         if let Some(content) = write.kind.content()
-            && !self.0.store.missing(content).await?.is_empty()
+            && !self.0.store.missing(content, 1).await?.is_empty()
         {
             self.repair(content).await?;
         }

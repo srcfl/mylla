@@ -9,7 +9,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use mylla_core::{
-    chunk::{ChunkList, Content, MAX_CHUNK},
+    chunk::{Content, Part, Walk},
     engine::Fetched,
     id::{DeviceId, FolderId, Hash},
     proto::{Open, Priority},
@@ -24,11 +24,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::{peers::Peers, wire};
-use crate::store::{ContentStore, Result, StoreError, request_and_listen};
+use crate::store::{ContentStore, Result, StoreError, next_missing, request_and_listen};
 
 /// How many blobs to ask one device for at a time, for one file. Most are 64 KiB, so this is enough
 /// for a fast line with a long way to go.
 const PARALLEL: usize = 16;
+/// How many blobs of a file to look for and fetch at a time: 64 MiB of chunks, give or take. So a
+/// file of any size takes a bounded part of memory.
+const WINDOW: usize = 1024;
 /// The same over all files and folders, for each priority: at first, at least and at most.
 ///
 /// A device can only send the most important blobs first while all that we asked for fits in the send
@@ -383,8 +386,9 @@ async fn is_here(store: &dyn ContentStore, id: Hash, max: u64) -> Result<bool> {
 /// Gets what is missing of a file. With `repair`, also looks for damaged chunks, which means reading
 /// the whole file.
 ///
-/// Asks the devices that `sources` finds, the first ones first. Looks again whenever `ready`
-/// changes, so a device that connects later helps as well.
+/// Goes through the file's tree, and fetches [`WINDOW`] blobs at a time, nodes and chunks alike: a
+/// node that has come shows what is below it. Asks the devices that `sources` finds, the first ones
+/// first. Looks again whenever `ready` changes, so a device that connects later helps as well.
 ///
 /// Goes on for as long as anything comes, and ends soon after that.
 pub(super) async fn fetch<T>(
@@ -396,35 +400,25 @@ pub(super) async fn fetch<T>(
     mut ready: watch::Receiver<T>,
     sources: impl Fn(&T) -> Vec<Arc<dyn Source>>,
 ) -> Result<Fetched> {
-    let mut result = Fetched::Nothing;
-    let mut ids = look(store, content, repair).await?;
-    while !ids.is_empty() {
-        let is_list = ids == [content.chunks];
-        let max = match is_list {
-            true => ChunkList::max_len(content)? as u64,
-            false => MAX_CHUNK as u64,
-        };
-        let get = get_blobs(store, coming, &ids, max, priority, &mut ready, &sources);
-        let rest = get.await?;
-        if rest.len() == ids.len() {
-            return Ok(result);
+    let (mut walk, mut result) = (Walk::new(content)?, Fetched::Nothing);
+    loop {
+        let mut parts = next_missing(store, &mut walk, WINDOW, repair).await?;
+        if parts.is_empty() {
+            return Ok(Fetched::All);
         }
-        store.flush().await?;
-        result = Fetched::Some;
-        ids = match is_list {
-            // Now we know which chunks there are.
-            true => look(store, content, repair).await?,
+        while !parts.is_empty() {
+            let rest = get_blobs(store, coming, &parts, priority, &mut ready, &sources);
+            let rest = rest.await?;
+            if rest.len() == parts.len() {
+                return Ok(result);
+            }
+            store.flush().await?;
+            result = Fetched::Some;
             // A device that was left out for what it does not have may have these.
-            false => rest,
-        };
-    }
-    Ok(Fetched::All)
-}
-
-async fn look(store: &dyn ContentStore, content: &Content, repair: bool) -> Result<Vec<Hash>> {
-    match repair {
-        true => store.damaged(content).await,
-        false => store.missing(content).await,
+            parts = rest;
+        }
+        // All nodes of the window have come.
+        walk.resume();
     }
 }
 
@@ -511,13 +505,12 @@ impl Worker {
 async fn get_blobs<T>(
     store: &dyn ContentStore,
     coming: &Coming,
-    ids: &[Hash],
-    max: u64,
+    parts: &[Part],
     priority: Priority,
     ready: &mut watch::Receiver<T>,
     sources: &impl Fn(&T) -> Vec<Arc<dyn Source>>,
-) -> Result<Vec<Hash>> {
-    let mut jobs = vec![Job::default(); ids.len()];
+) -> Result<Vec<Part>> {
+    let mut jobs = vec![Job::default(); parts.len()];
     let (mut workers, mut running) = (Vec::<Worker>::new(), BTreeMap::<usize, Running>::new());
     let (mut tasks, mut count, mut waiting) = (JoinSet::new(), 0, 0);
     let mut has_changed = true;
@@ -546,7 +539,10 @@ async fn get_blobs<T>(
                     } = jobs[job];
                     !is_here && !is_waiting && asked & bit == 0
                 };
-                let free = worker.pick(|job| is_new(job) && !running.contains_key(&job), ids.len());
+                let free = worker.pick(
+                    |job| is_new(job) && !running.contains_key(&job),
+                    parts.len(),
+                );
                 // Whoever is silent may never answer, so others do its work as well.
                 let stuck = || {
                     let is_stuck = |(job, running): &(&usize, &Running)| {
@@ -578,7 +574,7 @@ async fn get_blobs<T>(
                     }
                     break;
                 };
-                let id = ids[job];
+                let (id, max) = (parts[job].id(), parts[job].max_len());
                 let requests = match running.entry(job) {
                     Entry::Occupied(requests) => requests.into_mut(),
                     Entry::Vacant(requests) => {
@@ -603,7 +599,7 @@ async fn get_blobs<T>(
                         if is_here(store, id, max).await? {
                             jobs[job].is_here = true;
                             count += 1;
-                            if count == ids.len() {
+                            if count == parts.len() {
                                 return Ok(Vec::new());
                             }
                             worker.turn = Some(turn);
@@ -630,8 +626,8 @@ async fn get_blobs<T>(
             worker.turn = None;
         }
         if running.is_empty() && waiting == 0 && !has_to_wait {
-            let rest = ids.iter().zip(&jobs).filter(|(_, job)| !job.is_here);
-            return Ok(rest.map(|(id, _)| *id).collect());
+            let rest = parts.iter().zip(&jobs).filter(|(_, job)| !job.is_here);
+            return Ok(rest.map(|(part, _)| *part).collect());
         }
 
         let done = select! {
@@ -691,7 +687,7 @@ async fn get_blobs<T>(
                     workers[n].running -= 1;
                 }
                 count += 1;
-                if count == ids.len() {
+                if count == parts.len() {
                     return Ok(Vec::new());
                 }
             }
@@ -817,26 +813,21 @@ mod tests {
             .collect()
     }
 
-    fn ids(blobs: &[Bytes]) -> Vec<Hash> {
-        blobs.iter().map(|blob| Hash::of(blob)).collect()
+    fn ids(blobs: &[Bytes]) -> Vec<Part> {
+        blobs
+            .iter()
+            .map(|blob| Part::Chunk(Hash::of(blob)))
+            .collect()
     }
 
     /// Returns how many of the blobs came.
-    async fn get(ids: &[Hash], others: &[Arc<Other>]) -> (MemStore, usize) {
+    async fn get(ids: &[Part], others: &[Arc<Other>]) -> (MemStore, usize) {
         let (store, coming) = (MemStore::default(), Coming::default());
         let mut ready = fixed(others);
-        let rest = get_blobs(
-            &store,
-            &coming,
-            ids,
-            100,
-            Priority::Small,
-            &mut ready,
-            &sources,
-        );
+        let rest = get_blobs(&store, &coming, ids, Priority::Small, &mut ready, &sources);
         let rest = rest.await.unwrap();
-        for id in ids {
-            assert_eq!(store.has(*id).await.unwrap(), !rest.contains(id));
+        for part in ids {
+            assert_eq!(store.has(part.id()).await.unwrap(), !rest.contains(part));
         }
         (store, ids.len() - rest.len())
     }
@@ -851,7 +842,7 @@ mod tests {
         let ids = ids(&blobs);
         let (store, count) = get(&ids, &others).await;
         assert_eq!(count, 1000);
-        assert!(store.has(ids[999]).await.unwrap());
+        assert!(store.has(ids[999].id()).await.unwrap());
         let sent = others.each_ref().map(|other| other.sent());
         assert_eq!(sent.iter().sum::<usize>(), 1000);
         assert!(sent[0] > 300 && sent[1] > 300 && sent[2] > 100, "{sent:?}");
@@ -883,18 +874,26 @@ mod tests {
         let whole = MemStore::default();
         let content = whole.import(Box::new(std::io::Cursor::new(file.clone())), false);
         let content = content.await.unwrap();
-        let ids = MemStore::default().missing(&content).await.unwrap();
-        assert_eq!(ids, [content.chunks]);
-        let list = whole.get(content.chunks, u64::MAX).await.unwrap().unwrap();
-        for other in &others {
-            other.store.put(list.clone()).await.unwrap();
+        let ids = MemStore::default().missing(&content, usize::MAX).await;
+        assert_eq!(ids.unwrap(), [content.tree]);
+        // Both have the tree, and each has one half of the chunks.
+        let (mut walk, mut chunks) = (Walk::new(&content).unwrap(), Vec::new());
+        while let Some(part) = walk.next_part() {
+            let blob = whole.get(part.id(), u64::MAX).await.unwrap().unwrap();
+            match part {
+                Part::Node(_) => {
+                    for other in &others {
+                        other.has(std::slice::from_ref(&blob)).await;
+                    }
+                    walk.enter(blob).unwrap();
+                }
+                Part::Chunk(_) => chunks.push(blob),
+            }
         }
-        let ids = others[0].store.missing(&content).await.unwrap();
-        assert!(ids.len() > 4 * MAX_MISSES as usize);
-        for (n, id) in ids.iter().enumerate() {
-            let chunk = whole.get(*id, u64::MAX).await.unwrap().unwrap();
-            let other = &others[n * 2 / ids.len()];
-            other.store.put(chunk).await.unwrap();
+        assert!(chunks.len() > 4 * MAX_MISSES as usize);
+        for (n, chunk) in chunks.iter().enumerate() {
+            let other = &others[n * 2 / chunks.len()];
+            other.has(std::slice::from_ref(chunk)).await;
         }
         for repair in [false, true] {
             let (store, coming) = (MemStore::default(), Coming::default());
@@ -984,15 +983,7 @@ mod tests {
         let [old_ready, asked_ready] = ready.each_mut();
         let start = Instant::now();
         let old_fetch = async {
-            let rest = get_blobs(
-                &store,
-                &coming,
-                &ids,
-                100,
-                Priority::Old,
-                old_ready,
-                &sources,
-            );
+            let rest = get_blobs(&store, &coming, &ids, Priority::Old, old_ready, &sources);
             let rest = tokio::time::timeout(ANSWER * 6, rest).await;
             assert_eq!(rest.expect("it ends").unwrap(), []);
             start.elapsed()
@@ -1004,7 +995,6 @@ mod tests {
                 &store,
                 &coming,
                 &ids,
-                100,
                 Priority::Asked,
                 asked_ready,
                 &sources,
@@ -1097,15 +1087,7 @@ mod tests {
             let (connect, mut ready) = watch::channel(vec![first.clone()]);
             let (store, coming) = (MemStore::default(), Coming::default());
             let ids = ids(&blobs);
-            let get = get_blobs(
-                &store,
-                &coming,
-                &ids,
-                100,
-                Priority::Small,
-                &mut ready,
-                &sources,
-            );
+            let get = get_blobs(&store, &coming, &ids, Priority::Small, &mut ready, &sources);
             let start = Instant::now();
             let meet = async {
                 sleep(Duration::from_secs(2)).await;
@@ -1252,7 +1234,7 @@ mod tests {
         let others = [10, 10].map(Other::new).map(Arc::new);
         let blob = blobs(1).remove(0);
         others[0].store.put(blob.clone()).await.unwrap();
-        assert_eq!(get(&[Hash::of(&blob)], &others).await.1, 1);
+        assert_eq!(get(&[Part::Chunk(Hash::of(&blob))], &others).await.1, 1);
         assert_eq!(others[1].asked.load(Ordering::Relaxed), 0);
     }
 }

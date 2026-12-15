@@ -6,10 +6,10 @@ A live, attributed shared folder for agents and people. Working name; an extensi
 
 ## How it works (from the spec)
 
-- **Content:** files are split with FastCDC (min 16 KiB, avg 64 KiB, max 256 KiB). Each chunk is addressed by its BLAKE3 hash and stored as an iroh-blobs blob. Only changed chunks are sent, and they can be fetched from any peer that has them (BitTorrent-style multi-source, verified streaming).
+- **Content:** files are split with FastCDC (min 16 KiB, avg 64 KiB, max 256 KiB). Each chunk is addressed by its BLAKE3 hash and stored as an iroh-blobs blob. The ids of a file's chunks form a small content-defined tree, so a file has no size limit. Only changed chunks and the few tree nodes above them are sent, and they can be fetched from any peer that has them (BitTorrent-style multi-source, verified streaming).
 - **Metadata:** every change is a signed op in the writer's own append-only, hash-chained log (Ed25519 device key). `parents` link versions into a per-path DAG, so concurrent writes stay visible.
 - **Conflicts:** concurrent text edits get a deterministic line-based 3-way merge. Anything that cannot merge becomes a `name.conflict-<agent>-<ts>.ext` copy. Nothing is silently dropped.
-- **Transport:** Rust with iroh 1.0 (QUIC, hole punching, relay fallback), protocol ALPN `mylla/0`.
+- **Transport:** Rust with iroh 1.0 (QUIC, hole punching, relay fallback), protocol ALPN `mylla/1` (a device that speaks the older `mylla/0` is told to update).
 - **Identity and membership:** Myllra provides identity (people, agents, keys), and the bound Myllra channel decides who is a member. A person can also vouch for a device with a passkey on this machine (WebAuthn, native in Mylla), or sign in to Myllra in the browser. Agents never use passkeys: they use device keys that a person, signed in just now, let in.
 - **Git:** not replaced. `mylla git export` turns history into commits when something should become reviewed code.
 

@@ -16,6 +16,7 @@ Updated 2026-12-15. The defaults that can be changed are in `crates/mylla/src/co
 | Question | Decision |
 |---|---|
 | Q5: which domain do passkeys belong to (RP ID)? | `localhost`, at port 47913, is accepted for v0 |
+| Q11: how large may a file be? | No limit but `u64` and the disk. The flat chunk list became a tree (PLAN 5.5), so `MAX_FILE` (64 GiB) is gone. Every node that a peer sends is still bounded and checked before use (D13). The protocol went to `mylla/1` for it (PLAN 5.6) |
 
 ## Open, with the default we build on
 
@@ -36,7 +37,6 @@ Updated 2026-12-15. The defaults that can be changed are in `crates/mylla/src/co
 | Q8 | Where do two devices meet to pair? | In a Myllra channel: the person's own `own-<person>`, or `pair_channel`. LAN pairing is not built, so without a Myllra, they don't: the CLI says to use a ticket | The seed could host a small mailbox, which depends on Q1 |
 | Q9 | Does a Myllra sign-in count as human presence? | Only a browser sign-in that was just completed through `mylla login`, for 10 minutes, and only if Myllra names this device's person. It asks for a sign-in now (`prompt=login`, `max_age=0`). A stored agent key never counts | Otherwise, an agent could approve new agents. If the broker ignored those two and the browser had a session already, an agent that can open the browser would be present. Not tried against a real Myllra |
 | Q10 | How long do we keep old content? | Every device keeps the content of all versions, also of those that were replaced while it was away: it fetches them at the lowest priority. Nothing deletes content yet, and no phase in the plan builds it (PLAN section 9). Ops are kept forever in any case | The store only grows. Once deletion is built, the default is the spec's 90 days, with `retention_days` in the config and 0 for forever |
-| Q11 | How large may a file be? | 64 GiB | Not config: `MAX_FILE` in `crates/mylla-core/src/chunk.rs`. All members need the same value. A larger limit lets a peer make us hold a larger chunk list in memory |
 | Q12 | How long does the first write after a start wait for members that are not connected? | Up to 10 s, or 2 s without a relay and lookup (`Config::first_write_wait`) | A member that is switched off delays the first write of every start by this much. With a shorter wait, a device that went back to a backup forks its log more often, and then needs a new key |
 | Q13 | Can a folder's `.myllaignore` let `.env*`, `*.pem` or `.git` in? | No. Any member can write the rules, and one careless line would publish everyone's secrets. A file that has to sync needs another name | `ALWAYS` in `crates/mylla/src/fs/ignore.rs` |
 | Q14 | Do the folder's ignore rules apply to every device? | Yes. `.myllaignore` syncs like any other file, and the defaults `node_modules/`, `.DS_Store` and `target/` can be undone there. No rule ignores `.myllaignore` itself, also not `*` or `.*`: then it would stop syncing, and the other devices would publish what it keeps out. A list for one device alone does not exist yet | A local list would go in the config |
@@ -81,8 +81,9 @@ Updated 2026-12-15. The defaults that can be changed are in `crates/mylla/src/co
 | PLAN 6.1: rendezvous `lan` (mDNS) and `auto` | Only the Myllra channel, and memory for tests | Time. Without a Myllra, a ticket does the same |
 | PLAN 6.1: the member sends a signed `Bind` | It sends a signed `Invitation`, a ticket and the members that it knows | A record of its own, passed between devices, so that the new device needs no channel |
 | §4.1: a file version is `{path, size, mode, chunk_list_hash, file_root}` | No `path`, and only the executable bit of `mode` | The op already has the path. Other permissions mean little on another machine |
-| §4.1: files under 16 KiB are one chunk | An empty file has no chunks | There is nothing to store or fetch |
-| §4.1: no limit on file size | At most 64 GiB (Q11) | It bounds the chunk list, which is held in memory, to 128 MiB |
+| §4.1: files under 16 KiB are one chunk | An empty file has no chunks, and no tree | There is nothing to store or fetch |
+| §4.1: `chunk_list_hash` is an iroh-blobs HashSeq, a flat list of chunk ids | The record names the root of a tree of chunk ids (`tree`). A node is a level byte and 1 to 32 ids, and nodes end where the ids say (PLAN 5.5) | A flat list made a 1-byte edit in 100 MB cost 39 KB, and had to be held in memory, which capped files at 64 GiB |
+| §4.2: ALPN `mylla/0` | `mylla/1`. A device that speaks only `mylla/0` is told to update (PLAN 5.6) | The record of a file names a tree now. Nothing from before the first release is moved over |
 | §4.8: old versions lose their content after 90 days, and chunks are garbage collected | Nothing is deleted yet (Q10) | iroh-blobs cannot delete on demand, only on a timer. Not in the phase list |
 | §4.4: three-way merge of UTF-8 text under 2 MiB | Also at most 100,000 lines | It bounds the time of a merge without a clock, which every peer would stop at another point |
 | §4.4: the peer that first observes the fork merges | Each device that can write waits a random 0 to 500 ms, and merges if nobody has by then | No device can know that it saw the fork first. Two that merge anyway make the same version |
@@ -115,7 +116,7 @@ Updated 2026-12-15. The defaults that can be changed are in `crates/mylla/src/co
 | §4.6: peers learn members from the channel | From the channel, which each device reads, and from invitations, which devices pass to each other (`Msg::Records`). Channel bindings themselves are not passed between devices | A device that was paired needs no channel. One that joined with a ticket still does |
 | §4.6: the owner may be removed like any device | The owner in `Genesis` cannot be removed | Its log is the root of the folder. A folder without it would need a new genesis |
 | §5.3: the summary counts lines as `(+12/−3)` | `(+12/-3)`, with a plain hyphen | Plain ASCII is safer in every client |
-| §7: a 1-byte edit in 100 MB costs under 2 KiB of metadata | About 40 to 50 KB, the chunk list at 32 bytes per chunk | The list is one blob. A two-level list would fix it later |
+| §7: a 1-byte edit in 100 MB costs under 2 KiB of metadata | Met where measured, but not bounded: 0.5 to 1.6 KB of new nodes and an op of about 300 bytes, 1.3 KB on average and 1.9 KB at most over 60 random places (PLAN section 2, T2) | A node holds up to 1 KB, and the change and its neighbours can fall in large ones. The op grows with its path and reason. Smaller nodes would cost a level, and a round trip, more |
 
 ## Answered during planning
 

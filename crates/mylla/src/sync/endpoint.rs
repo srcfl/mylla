@@ -5,7 +5,10 @@ use iroh::{
     address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver, memory::MemoryLookup},
     endpoint::{PortmapperConfig, QuicTransportConfig, VarInt, presets},
 };
-use mylla_core::{op::DeviceKey, proto::ALPN};
+use mylla_core::{
+    op::DeviceKey,
+    proto::{ALPN, OLD_ALPNS},
+};
 
 use super::{SyncError, fetch};
 use crate::config::{Config, Lookup, Relay};
@@ -32,7 +35,15 @@ pub(super) async fn bind(
         .receive_window(VarInt::from_u32(RECEIVE_WINDOW));
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::from_bytes(&key.to_bytes()))
-        .alpns(vec![ALPN.to_vec()])
+        // Of these, the first that the other device knows as well is the one. So one that knows
+        // only an older one is told why it is refused.
+        .alpns(
+            [ALPN]
+                .iter()
+                .chain(&OLD_ALPNS)
+                .map(|alpn| alpn.to_vec())
+                .collect(),
+        )
         .relay_mode(relay)
         .transport_config(transport.build())
         .address_lookup(known);

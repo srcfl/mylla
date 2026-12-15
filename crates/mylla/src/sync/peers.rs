@@ -14,6 +14,9 @@ use super::fetch::Requests;
 /// were no such folder (decision D10).
 pub(super) const DONE: VarInt = VarInt::from_u32(0);
 pub(super) const REFUSED: VarInt = VarInt::from_u32(1);
+/// The device speaks an older version of the protocol. The reason says which one it needs.
+pub(super) const OLD: VarInt = VarInt::from_u32(2);
+pub(super) const OLD_REASON: &[u8] = b"update Mylla: this device speaks mylla/1";
 
 /// The most connections to one device. There is more than one if it has lost the old one before we
 /// noticed, or if both devices connect at once.

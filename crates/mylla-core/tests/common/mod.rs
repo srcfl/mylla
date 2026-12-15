@@ -6,7 +6,7 @@ pub mod dir;
 use std::convert::Infallible;
 
 use mylla_core::{
-    chunk::{Content, ContentError, split},
+    chunk::{Content, split},
     engine::SMALL,
     files::{Files, FilesChange},
     id::{Hash, OpId, VersionId},
@@ -38,14 +38,7 @@ pub fn content(text: &str) -> Content {
             Self
         }
     }
-    impl From<ContentError> for Error {
-        fn from(_: ContentError) -> Self {
-            Self
-        }
-    }
-    let content = split(text.as_bytes(), false, |_| Ok::<_, Error>(()))
-        .unwrap()
-        .0;
+    let content = split(text.as_bytes(), false, |_| Ok::<_, Error>(())).unwrap();
     match text.starts_with(LARGE) {
         true => Content {
             size: content.size + SMALL,
