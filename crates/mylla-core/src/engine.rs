@@ -283,8 +283,10 @@ impl<S: OpStore> Engine<S> {
     }
 
     /// The op of `writer` that a removal names as its last one that counts: its newest op here
-    /// whose content is here too, or no longer kept, so that the others can fetch what counts from
-    /// this device. `None` if no op of it is here, or none whose content is.
+    /// whose content is here too, or no longer kept, so that the others can fetch the newest change
+    /// that counts from this device. An older op whose content is not here still counts, and if
+    /// only the removed device had that content, it is lost. `None` if no op of it is here, or none
+    /// whose content is.
     pub fn last_here(&self, writer: DeviceId) -> Option<Tip> {
         let kept = self.kept();
         let tips = self.state.frontier().remove(&writer)?;

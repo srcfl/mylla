@@ -38,6 +38,11 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      # The local network half of T8 over real mDNS: here it has to run, not skip.
+      - name: Pairing over mDNS
+        run: cargo test --locked -p mylla --lib -- --exact pair::lan::tests::two_endpoints_find_each_other_over_mdns
+        env:
+          MYLLA_REQUIRE_MDNS: "1"
       # T3 in docs/PLAN.md: 1,000 more seeds of the simulation, in a release build (docs/SIM.md).
       - name: Simulation, 1,000 seeds
         run: cargo test --locked --release -p mylla-core --test sim -- --nocapture

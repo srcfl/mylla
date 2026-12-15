@@ -308,9 +308,10 @@ pub struct Removed {
     pub device: String,
     pub agent: String,
     pub person: String,
-    /// How many of its ops still count. The rest, and any that it wrote and nobody here has seen
-    /// yet, do not.
-    pub ops_that_count: u64,
+    /// The number of its last op that still counts, on the branch of its log that the removal
+    /// names: that op and those that it follows count. Its later ops, and any that it wrote and
+    /// nobody here has seen yet, do not. `None` if none of them counts.
+    pub last_op: Option<u64>,
     /// `members`, if every member takes the removal from the others, or `channel`, if it was posted
     /// in the folder's channel: then it counts once the members read it there.
     pub via: String,

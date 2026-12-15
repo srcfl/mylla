@@ -23,7 +23,7 @@ use crate::{
         types::{
             BlameRequest, Caller, CeremonyReply, DiffRequest, FolderStatus, JoinRequest, LogEntry,
             MemberRemoveRequest, Outcome, PairAcceptRequest, PairOfferRequest, PurgeRequest,
-            RemoveRequest, RestoreRequest, ShareRequest, Target,
+            RemoveRequest, Removed, RestoreRequest, ShareRequest, Target,
         },
     },
     config,
@@ -304,18 +304,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             print.out(&reply, || {
                 let mut text = String::new();
                 for removed in &reply.removed {
-                    let how = match removed.via.as_str() {
-                        "channel" => "posted in the channel; it counts once the members read it",
-                        _ => "the other members hear of it from this device and each other",
-                    };
-                    text.push_str(&format!(
-                        "Removed {} ({}) {} from {}: {} of its ops count, and no later one does;                          {how}.\n",
-                        name(&removed.agent),
-                        name(&removed.person),
-                        short(&removed.device),
-                        shown(&reply.folder),
-                        removed.ops_that_count,
-                    ));
+                    text.push_str(&removed_line(&reply.folder, removed));
                 }
                 text
             })
@@ -819,6 +808,25 @@ fn target(folder: Option<String>, path: &str) -> anyhow::Result<Target> {
     Ok(Target { folder, path })
 }
 
+/// What `mylla member remove` says of one device.
+fn removed_line(folder: &str, removed: &Removed) -> String {
+    let counts = match removed.last_op {
+        Some(seq) => format!("its changes up to its op {seq} count, and no later one does"),
+        None => "none of its changes count".into(),
+    };
+    let how = match removed.via.as_str() {
+        "channel" => "posted in the channel; it counts once the members read it",
+        _ => "the other members hear of it from this device and each other",
+    };
+    format!(
+        "Removed {} ({}) {} from {}: {counts}; {how}.\n",
+        name(&removed.agent),
+        name(&removed.person),
+        short(&removed.device),
+        shown(folder),
+    )
+}
+
 fn short(id: &str) -> &str {
     &id[..id.len().min(12)]
 }
@@ -1080,6 +1088,29 @@ mod tests {
         assert_eq!(bytes(0), "0 B");
         assert_eq!(bytes(1536), "1.5 KiB");
         assert_eq!(bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
+    }
+
+    #[test]
+    fn a_removal_is_one_sentence() {
+        let mut removed = Removed {
+            device: "0123456789abcdef".into(),
+            agent: "alice-codex".into(),
+            person: "alice".into(),
+            last_op: Some(7),
+            via: "members".into(),
+        };
+        assert_eq!(
+            removed_line("notes", &removed),
+            "Removed alice-codex (alice) 0123456789ab from notes: its changes up to its op 7 \
+             count, and no later one does; the other members hear of it from this device and each \
+             other.\n"
+        );
+        (removed.last_op, removed.via) = (None, "channel".into());
+        assert_eq!(
+            removed_line("notes", &removed),
+            "Removed alice-codex (alice) 0123456789ab from notes: none of its changes count; posted \
+             in the channel; it counts once the members read it.\n"
+        );
     }
 
     #[test]

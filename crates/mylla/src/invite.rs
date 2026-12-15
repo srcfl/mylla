@@ -78,17 +78,27 @@ pub enum Refused {
     OtherPerson,
 }
 
-/// What a device signs to ask to join a folder under these names, in this role. The member that
-/// invites it puts this in the invitation.
-pub fn claim(key: &DeviceKey, folder: FolderId, agent: &str, person: &str, role: Role) -> Vec<u8> {
-    key.sign_record(CLAIM, &claimed(folder, key.id(), agent, person, role))
-        .to_vec()
+/// What a device signs to ask the member `by` to let it join a folder under these names, in this
+/// role. The member puts this in the invitation. Since it names the member, nobody else can use it
+/// for an invitation of their own: a removed device cannot sign one for a device that never asked it
+/// (OPEN-QUESTIONS Q47).
+pub fn claim(
+    key: &DeviceKey,
+    folder: FolderId,
+    by: DeviceId,
+    agent: &str,
+    person: &str,
+    role: Role,
+) -> Vec<u8> {
+    let claimed = claimed(folder, key.id(), by, agent, person, role);
+    key.sign_record(CLAIM, &claimed).to_vec()
 }
 
-/// Whether `device` signed [`claim`] for this folder, these names and this role.
+/// Whether `device` signed [`claim`] for this folder, this member, these names and this role.
 pub fn claim_holds(
     device: DeviceId,
     folder: FolderId,
+    by: DeviceId,
     agent: &str,
     person: &str,
     role: Role,
@@ -97,11 +107,19 @@ pub fn claim_holds(
     let Ok(sig) = <[u8; SIG]>::try_from(sig) else {
         return false;
     };
-    device.has_signed(CLAIM, &claimed(folder, device, agent, person, role), &sig)
+    let claimed = claimed(folder, device, by, agent, person, role);
+    device.has_signed(CLAIM, &claimed, &sig)
 }
 
-fn claimed(folder: FolderId, device: DeviceId, agent: &str, person: &str, role: Role) -> Vec<u8> {
-    let claimed = (VERSION, folder, device, agent, person, role);
+fn claimed(
+    folder: FolderId,
+    device: DeviceId,
+    by: DeviceId,
+    agent: &str,
+    person: &str,
+    role: Role,
+) -> Vec<u8> {
+    let claimed = (VERSION, folder, device, by, agent, person, role);
     postcard::to_stdvec(&claimed).expect("writing to memory")
 }
 
@@ -127,7 +145,9 @@ impl Invitation {
             && is_handle(&i.agent)
             && is_handle(&i.person)
             && i.by.has_signed(CONTEXT, body, &sig)
-            && claim_holds(i.device, i.folder, &i.agent, &i.person, i.role, &i.claim);
+            && claim_holds(
+                i.device, i.folder, i.by, &i.agent, &i.person, i.role, &i.claim,
+            );
         if !fits {
             return None;
         }
@@ -164,7 +184,8 @@ impl Invitation {
     /// Whether the invitation counts in a folder with these members, and if so, what the device is
     /// bound as.
     ///
-    /// - The inviter has to be a writer now: a device that was removed cannot let others in.
+    /// - The inviter has to be a writer now: a device that was removed cannot let others in. For
+    ///   one whose removal names which of its invitations count, see [`fits`](Self::fits).
     /// - Only the owner makes readers (spec §4.6), and invites devices of other persons. A writer
     ///   invites devices of its own person, so that it cannot bind a device as someone else's.
     ///
@@ -174,6 +195,16 @@ impl Invitation {
     /// pairing that it left before it joined, as with an old claim. Whether a passkey vouched for
     /// the device does not matter here.
     pub fn admit(&self, genesis: &Genesis, members: &MemberSet) -> Result<Member, Refused> {
+        self.check(genesis, members, true)
+    }
+
+    /// The same, but for whether the inviter is a writer now: it is known, with its names. For an
+    /// invitation from a device whose removal says which of its invitations count.
+    pub fn fits(&self, genesis: &Genesis, members: &MemberSet) -> Result<Member, Refused> {
+        self.check(genesis, members, false)
+    }
+
+    fn check(&self, genesis: &Genesis, members: &MemberSet, now: bool) -> Result<Member, Refused> {
         if self.folder != genesis.id() {
             return Err(Refused::OtherFolder);
         }
@@ -191,7 +222,7 @@ impl Invitation {
             Role::Reader(None) if by_owner && !is_writer => {}
             Role::Reader(_) => return Err(Refused::Role),
         }
-        if !members.is_writer(self.by) {
+        if now && !members.is_writer(self.by) || !members.knows(self.by) {
             return match members.knows(self.by) {
                 true => Err(Refused::NotAWriter),
                 false => Err(Refused::NotYet),
@@ -262,7 +293,7 @@ mod tests {
             role,
             by: key(by).id(),
             issued_ms: 1,
-            claim: claim(&key(device), folder, agent, person, role),
+            claim: claim(&key(device), folder, key(by).id(), agent, person, role),
             cert: None,
         }
     }
@@ -318,8 +349,13 @@ mod tests {
         assert_eq!(Invitation::open(&renamed.sign(&key(1))), None);
         let mut by_inviter = invitation(1, 2);
         let (folder, writer) = (by_inviter.folder, Role::Writer);
-        by_inviter.claim = claim(&key(1), folder, "alice-codex", "alice", writer);
+        by_inviter.claim = claim(&key(1), folder, key(1).id(), "alice-codex", "alice", writer);
         assert_eq!(Invitation::open(&by_inviter.sign(&key(1))), None);
+        // A claim that the device made for another member, as a removed device could find in a
+        // folder's invitations.
+        let mut for_another = invitation(1, 2);
+        for_another.by = key(3).id();
+        assert_eq!(Invitation::open(&for_another.sign(&key(3))), None);
         // The role is claimed too.
         let mut reader = invitation(1, 2);
         reader.role = Role::Reader(None);

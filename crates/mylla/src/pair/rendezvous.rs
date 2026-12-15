@@ -11,6 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use rand::random;
 use tokio::{
     sync::mpsc,
@@ -63,6 +64,19 @@ pub trait Pipe: Send {
 pub trait Rendezvous: Send + Sync + 'static {
     /// Meets the other side of the code with this number. The member comes first.
     async fn meet(&self, nameplate: u16, side: Side) -> Result<Box<dyn Pipe>, MeetError>;
+
+    /// The new device's way to the place with index `at`, of those that this stands for, in the
+    /// order in which they are tried. `None` past the last. Most are one place.
+    async fn meet_new(
+        &self,
+        at: usize,
+        nameplate: u16,
+    ) -> Option<Result<Box<dyn Pipe>, MeetError>> {
+        match at {
+            0 => Some(self.meet(nameplate, Side::New).await),
+            _ => None,
+        }
+    }
 }
 
 /// In memory, for tests: both sides in one process.
@@ -359,8 +373,9 @@ impl Pipe for ChannelPipe {
 
 /// Several places to meet, in the order in which they are tried (PLAN 6.1). The member waits at
 /// all of them, and the first try that comes, at any of them, is the one: a code still has one
-/// try. The new device goes to them in order, and to the next one only if nobody waits with its
-/// number at one. So where two devices could meet at either, they always meet at the first.
+/// try. The new device goes to them in order, and to the next one if nobody waits with its number
+/// at one, or if its try there fails, as when someone else on the network has the same number
+/// ([`as_new`](super::as_new)). So where two devices could meet at either, they meet at the first.
 pub struct Either(pub Vec<Arc<dyn Rendezvous>>);
 
 #[async_trait]
@@ -384,19 +399,42 @@ impl Rendezvous for Either {
         match pipes.len() {
             0 => Err(error.unwrap_or(MeetError::Nobody)),
             1 => Ok(pipes.remove(0)),
-            _ => Ok(Box::new(FirstOf {
-                pipes,
-                chosen: None,
-            })),
+            _ => Ok(Box::new(FirstOf::new(pipes))),
         }
+    }
+
+    async fn meet_new(
+        &self,
+        at: usize,
+        nameplate: u16,
+    ) -> Option<Result<Box<dyn Pipe>, MeetError>> {
+        Some(self.0.get(at)?.meet(nameplate, Side::New).await)
     }
 }
 
+type First = BoxFuture<'static, (Box<dyn Pipe>, Result<Vec<u8>, MeetError>)>;
+
 /// The member's side at several places, until the first try comes at one of them. The others are
-/// dropped then, and stop waiting.
+/// dropped then, and stop waiting. One that fails before leaves the others waiting as they were,
+/// also in the middle of a message.
 struct FirstOf {
-    pipes: Vec<Box<dyn Pipe>>,
+    waiting: FuturesUnordered<First>,
     chosen: Option<Box<dyn Pipe>>,
+}
+
+impl FirstOf {
+    fn new(pipes: Vec<Box<dyn Pipe>>) -> Self {
+        let first = |mut pipe: Box<dyn Pipe>| -> First {
+            Box::pin(async move {
+                let first = pipe.recv().await;
+                (pipe, first)
+            })
+        };
+        Self {
+            waiting: pipes.into_iter().map(first).collect(),
+            chosen: None,
+        }
+    }
 }
 
 #[async_trait]
@@ -411,25 +449,18 @@ impl Pipe for FirstOf {
         if let Some(chosen) = &mut self.chosen {
             return chosen.recv().await;
         }
-        loop {
-            let waiting = self.pipes.iter_mut().map(|pipe| pipe.recv());
-            let (result, at, _) = futures_util::future::select_all(waiting).await;
-            match result {
+        while let Some((pipe, first)) = self.waiting.next().await {
+            match first {
                 Ok(message) => {
-                    let chosen = self.pipes.swap_remove(at);
-                    self.pipes.clear();
-                    self.chosen = Some(chosen);
+                    self.waiting = FuturesUnordered::new();
+                    self.chosen = Some(pipe);
                     return Ok(message);
                 }
-                Err(error) => {
-                    debug!(%error, "one place to meet failed");
-                    drop(self.pipes.swap_remove(at));
-                    if self.pipes.is_empty() {
-                        return Err(error);
-                    }
-                }
+                Err(error) if self.waiting.is_empty() => return Err(error),
+                Err(error) => debug!(%error, "one place to meet failed"),
             }
         }
+        Err(MeetError::Gone)
     }
 
     fn via(&self) -> String {
@@ -478,6 +509,87 @@ mod tests {
         // Each side notices when the other has gone.
         drop(new);
         assert!(matches!(member.recv().await, Err(MeetError::Gone)));
+    }
+
+    /// A place whose first message is lost if the wait for it is cut short, as with a connection
+    /// in the middle of its first message.
+    struct Fragile(Option<tokio::sync::oneshot::Receiver<Vec<u8>>>);
+
+    #[async_trait]
+    impl Pipe for Fragile {
+        async fn send(&mut self, _: Vec<u8>) -> Result<(), MeetError> {
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> Result<Vec<u8>, MeetError> {
+            let coming = self.0.take().ok_or(MeetError::Gone)?;
+            coming.await.map_err(|_| MeetError::Gone)
+        }
+
+        fn via(&self) -> String {
+            "fragile".into()
+        }
+    }
+
+    /// A place that fails soon, as a channel whose server is down.
+    struct Failing;
+
+    #[async_trait]
+    impl Pipe for Failing {
+        async fn send(&mut self, _: Vec<u8>) -> Result<(), MeetError> {
+            Ok(())
+        }
+
+        async fn recv(&mut self) -> Result<Vec<u8>, MeetError> {
+            sleep(Duration::from_millis(10)).await;
+            Err(MeetError::Lan("down".into()))
+        }
+
+        fn via(&self) -> String {
+            "failing".into()
+        }
+    }
+
+    /// The member waits at two places, and one fails while a try is on its way at the other: the
+    /// try still comes.
+    #[tokio::test]
+    async fn a_place_that_fails_leaves_the_others_waiting() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut both = FirstOf::new(vec![Box::new(Fragile(Some(rx))), Box::new(Failing)]);
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(50)).await;
+            tx.send(b"try".to_vec())
+        });
+        assert_eq!(both.recv().await.unwrap(), b"try");
+        assert_eq!(both.via(), "fragile");
+        let mut none = FirstOf::new(vec![Box::new(Failing), Box::new(Failing)]);
+        assert!(matches!(none.recv().await, Err(MeetError::Lan(_))));
+    }
+
+    /// Someone at the first place has a code with the same number. The new device's try fails
+    /// there, and it goes on to the next place, where the member waits.
+    #[tokio::test]
+    async fn after_a_failed_try_the_new_device_goes_on() {
+        use crate::pair::{Code, PairError, as_member, as_new};
+        let (first, next) = (Mem::default(), Mem::default());
+        let code = Code::new(|_| false).unwrap();
+        let mut other = code;
+        other.words[0] = other.words[0].wrapping_add(1);
+        let stranger = {
+            let first = first.clone();
+            tokio::spawn(async move { as_member(&first, &other, || {}).await })
+        };
+        let member = {
+            let next = next.clone();
+            tokio::spawn(async move { as_member(&next, &code, || {}).await })
+        };
+        sleep(Duration::from_millis(20)).await;
+        let both = Either(vec![Arc::new(first), Arc::new(next)]);
+        let new = as_new(&both, &code).await.unwrap();
+        assert_eq!(member.await.unwrap().unwrap().id, new.id);
+        assert!(matches!(stranger.await.unwrap(), Err(PairError::WrongCode)));
+        // Both codes are used up.
+        assert!(as_new(&both, &code).await.is_err());
     }
 
     #[tokio::test]

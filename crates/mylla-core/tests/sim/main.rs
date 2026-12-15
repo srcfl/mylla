@@ -1463,14 +1463,35 @@ impl World {
             .filter(here)
             .chain(&held)
             .collect::<BTreeSet<_>>();
-        // A file that was moved to a name that a held file keeps out stays where it was until
-        // then (decision D7).
+        // A file that was moved to the name of a held file, or to one that a held file keeps out,
+        // stays where it was until then (decision D7). No other file waits. A conflict copy was
+        // moved if the file it shows was, at the name the folder had for it.
+        let state = engine.state();
+        let moved_to = |name: &RelPath| {
+            let shows = engine.files().entries[name].versions.first();
+            let path = shows
+                .and_then(|id| state.version(id))
+                .map_or(name, |v| &v.path);
+            let gone = state
+                .heads(path)
+                .into_iter()
+                .filter(|h| h.content.is_none());
+            let to = gone.filter_map(|head| match &state.maker(head).1.kind {
+                OpKind::Move { to, .. } => Some(to.clone()),
+                _ => None,
+            });
+            to.collect::<Vec<_>>()
+        };
         let waiting = on_disk.keys().filter(|name| !shown.contains(name));
         let waiting: Vec<_> = waiting.collect();
-        assert!(
-            waiting.is_empty() || !held.is_empty(),
-            "{waiting:?} on device {i}"
-        );
+        for name in &waiting {
+            let to = moved_to(name);
+            assert!(
+                to.iter().any(|to| held.contains(to) || out.contains(to)),
+                "{name:?} on device {i} waits, but was moved to {to:?}, and {held:?} are held, \
+                 {out:?} kept out"
+            );
+        }
         assert_eq!(
             dir.files.len(),
             shown.len() + waiting.len() + temps.len(),

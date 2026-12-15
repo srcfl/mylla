@@ -1185,12 +1185,20 @@ async fn a_removed_device_stops_and_what_it_wrote_late_stays_on_disk() {
         .await;
     }
 
-    // Only the owner removes another device without a channel, and nobody removes the owner.
+    // Only the owner removes a device without a channel, also the device itself, and nobody
+    // removes the owner.
     other.sign_in("").await;
     let refused = other.client.remove_member(&remove(&laptop)).await;
     assert_eq!(refused.unwrap_err().code(), "forbidden");
     let refused = laptop.client.remove_member(&remove(&owner)).await;
     assert_eq!(refused.unwrap_err().code(), "sign_in");
+    laptop.sign_in("").await;
+    let refused = laptop.client.remove_member(&remove(&laptop)).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), "forbidden");
+    assert!(refused.to_string().contains("ask the owner"), "{refused}");
+    assert_eq!(folder_of(&laptop).await.role, "writer");
+    assert_eq!(owner.role_of(&laptop).await.as_deref(), Some("writer"));
 
     // The laptop writes while the owner is away; the other device has it, the owner does not.
     let owner_dir = owner.stop().await;
@@ -1211,7 +1219,7 @@ async fn a_removed_device_stops_and_what_it_wrote_late_stays_on_disk() {
     let removed = owner.client.remove_member(&remove(&laptop)).await.unwrap();
     assert_eq!(removed.removed.len(), 1);
     assert_eq!(removed.removed[0].device, laptop_id);
-    assert_eq!(removed.removed[0].ops_that_count, 0);
+    assert_eq!(removed.removed[0].last_op, None);
     assert_eq!(removed.removed[0].via, "members");
     let ids: Vec<_> = folder_of(&owner)
         .await
@@ -1253,6 +1261,79 @@ async fn a_removed_device_stops_and_what_it_wrote_late_stays_on_disk() {
     assert!(!other.files.join("after.md").exists());
     assert!(!owner.files.join("after.md").exists());
     for device in [owner, laptop, other] {
+        device.close().await;
+    }
+}
+
+/// The laptop pairs a tablet while the owner is away, and the tablet writes a file that the other
+/// device then changes. The owner, which never heard of the tablet, removes the laptop. The other
+/// device took the tablet's invitation while the laptop was a member, and the owner takes it after
+/// the removal, which does not name the tablet: both end with the tablet out, and the other
+/// device's change, which builds on the tablet's, reaches the owner (OPEN-QUESTIONS Q47).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_a_removed_one_invited_is_out_everywhere() {
+    let mem = Mem::default();
+    let owner = Device::start("alice-claude", &mem, "").await;
+    let laptop = Device::start("alice-codex", &mem, "").await;
+    let other = Device::start("alice-cursor", &mem, "").await;
+    let tablet = Device::start("alice-tablet", &mem, "").await;
+    let plan = |device: &Device| fs::read_to_string(device.files.join("plan.md")).ok();
+    owner.share().await;
+    let mut soft = owner.sign_in("").await;
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    pair(&owner, &laptop, &plain).await;
+    pair(&owner, &other, &plain).await;
+    introduce(&laptop, &other);
+    let owner_dir = owner.stop().await;
+
+    laptop.sign_in("").await;
+    pair(&laptop, &tablet, &plain).await;
+    introduce(&tablet, &other);
+    until("the other device knows the tablet", || async {
+        other.role_of(&tablet).await.as_deref() == Some("writer")
+    })
+    .await;
+    fs::write(tablet.files.join("plan.md"), "tablet\n").unwrap();
+    until("the other device has the tablet's plan", || async {
+        plan(&other).as_deref() == Some("tablet\n")
+    })
+    .await;
+    fs::write(other.files.join("plan.md"), "other\n").unwrap();
+    until("the laptop has the other device's plan", || async {
+        plan(&laptop).as_deref() == Some("other\n")
+    })
+    .await;
+    let (laptop_id, tablet_id) = (laptop.daemon.device(), tablet.daemon.device().to_string());
+    let (_laptop, _tablet) = (laptop.stop().await, tablet.stop().await);
+
+    let owner = Device::open(owner_dir, &mem).await;
+    owner.login(&mut soft).await;
+    let known = folder_of(&owner).await.members;
+    assert!(known.iter().all(|m| m.device != tablet_id));
+    let request = MemberRemoveRequest {
+        who: laptop_id.to_string(),
+        folder: None,
+    };
+    let removed = owner.client.remove_member(&request).await.unwrap();
+    assert_eq!(removed.removed.len(), 1);
+    introduce(&owner, &other);
+    until("the owner has the other device's plan", || async {
+        plan(&owner).as_deref() == Some("other\n")
+    })
+    .await;
+    for device in [&owner, &other] {
+        until("the tablet is out", || async {
+            let folder = folder_of(device).await;
+            folder.members.iter().all(|m| m.device != tablet_id)
+        })
+        .await;
+        assert_eq!(plan(device).as_deref(), Some("other\n"));
+        assert!(folder_of(device).await.held_files.is_empty());
+    }
+    for device in [owner, other] {
         device.close().await;
     }
 }

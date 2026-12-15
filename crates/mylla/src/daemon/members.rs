@@ -1,7 +1,8 @@
 //! Removing devices from a folder (OPEN-QUESTIONS Q21).
 //!
-//! The owner removes any device but itself, and a device removes itself, with a signed removal that
-//! goes from member to member ([`Removal`]). A device of the same person, or of the same agent,
+//! The owner removes any device but itself with a signed removal that goes from member to member
+//! ([`Removal`]). It names the devices that the removed one invited, as the owner knows them: only
+//! their invitations still count. The device itself, or a device of the same person or agent,
 //! removes one in the folder's channel with `mylla:unbind`, as spec §4.6 says. Either names the
 //! device's last op that counts: its newest op here whose content is here too.
 
@@ -12,7 +13,7 @@ use mylla_core::{
 };
 use tracing::info;
 
-use super::{ApiError, Daemon, Open, keys::now_ms, records::Source};
+use super::{ApiError, Daemon, Open, keys::now_ms, lock, records::Source};
 use crate::{
     api::types::{MemberRemoveReply, MemberRemoveRequest, Removed},
     myllra::record::Record,
@@ -51,7 +52,7 @@ impl Daemon {
                 device: device.to_string(),
                 agent,
                 person,
-                ops_that_count: last.map_or(0, |tip| tip.seq),
+                last_op: last.map(|tip| tip.seq),
                 via: via.into(),
             });
         }
@@ -61,7 +62,8 @@ impl Daemon {
         })
     }
 
-    /// Removes one device: from member to member if this device may, or else in the channel.
+    /// Removes one device: from member to member if this device is the owner, or else in the
+    /// channel.
     async fn remove(
         &self,
         open: &Open,
@@ -70,11 +72,13 @@ impl Daemon {
         last: Option<Tip>,
     ) -> Result<&'static str, ApiError> {
         let me = self.device();
-        if me == open.genesis.owner || device == me {
+        if me == open.genesis.owner {
+            let invited = lock(&open.records).invited_by(device);
             let removal = Removal {
                 folder: open.id(),
                 device,
                 last,
+                invited,
                 by: me,
                 issued_ms: now_ms(),
             };
@@ -84,17 +88,20 @@ impl Daemon {
             return Ok("members");
         }
         let who = self.me();
-        let theirs = members.get(device).is_some_and(|member| {
-            let same = |ours: &str, theirs: &str| !ours.is_empty() && ours == theirs;
-            same(&who.agent, &member.agent) || same(&who.person, &member.person)
-        });
+        let theirs = device == me
+            || members.get(device).is_some_and(|member| {
+                let same = |ours: &str, theirs: &str| !ours.is_empty() && ours == theirs;
+                same(&who.agent, &member.agent) || same(&who.person, &member.person)
+            });
         let (Some(channel), Some(myllra), true) = (open.meta().channel, &self.0.myllra, theirs)
         else {
             return Err(ApiError::new(
                 "forbidden",
-                "without the folder's channel, only the folder's owner can remove another device: \
-                 ask the owner, or remove it from a device of the same person in a folder that has \
-                 a channel",
+                format!(
+                    "without the folder's channel, only the folder's owner removes a device, this \
+                     one too: ask the owner to run `mylla member remove {device}`, or remove it \
+                     from a device of the same person in a folder that has a channel"
+                ),
             ));
         };
         if !self.is_known() {

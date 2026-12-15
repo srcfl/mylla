@@ -33,7 +33,7 @@ use std::{
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream::BoxStream};
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr,
+    Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr, Watcher,
     address_lookup::{AddressLookup, EndpointData, UserData},
     endpoint::{Connection, Incoming, RecvStream, SendStream, presets},
 };
@@ -85,16 +85,31 @@ pub struct Mdns;
 
 #[async_trait]
 impl Network for Mdns {
+    /// Again whenever the endpoint's addresses change, as when the machine joins another network.
     fn announce(&self, endpoint: &Endpoint, tag: &str) -> Result<Announcement, MeetError> {
         let mdns = MdnsAddressLookup::builder()
             .service_name(SERVICE)
             .build(endpoint.id())
             .map_err(failed)?;
         let tag: UserData = tag.parse().map_err(failed)?;
-        let addrs = endpoint.addr().addrs.into_iter();
-        let data = EndpointData::from_iter(addrs.filter(TransportAddr::is_ip));
-        mdns.publish(&data.with_user_data(tag));
-        Ok(Box::new(mdns))
+        let publish = move |mdns: &MdnsAddressLookup, addr: EndpointAddr| {
+            let addrs = addr.addrs.into_iter().filter(TransportAddr::is_ip);
+            mdns.publish(&EndpointData::from_iter(addrs).with_user_data(tag.clone()));
+        };
+        publish(&mdns, endpoint.addr());
+        let mut addrs = endpoint.watch_addr().stream_updates_only();
+        let again = {
+            let mdns = mdns.clone();
+            tokio::spawn(async move {
+                while let Some(addr) = addrs.next().await {
+                    publish(&mdns, addr);
+                }
+            })
+        };
+        Ok(Box::new(Announced {
+            _mdns: mdns,
+            again: again.abort_handle(),
+        }))
     }
 
     async fn look(&self, tag: &str) -> Result<BoxStream<'static, EndpointAddr>, MeetError> {
@@ -122,6 +137,18 @@ impl Network for Mdns {
             std::future::ready(found)
         });
         Ok(found.boxed())
+    }
+}
+
+/// An announcement over mDNS, until it is dropped.
+struct Announced {
+    _mdns: MdnsAddressLookup,
+    again: AbortHandle,
+}
+
+impl Drop for Announced {
+    fn drop(&mut self) {
+        self.again.abort();
     }
 }
 
@@ -563,11 +590,21 @@ mod tests {
     }
 
     /// The same over mDNS, where the network lets multicast come back to this machine. Some
-    /// sandboxes and firewalls do not, and then there is nothing to find.
+    /// sandboxes and firewalls do not, and then there is nothing to find: the test says so, and
+    /// fails instead where `MYLLA_REQUIRE_MDNS` is set, as in CI.
     #[tokio::test(flavor = "multi_thread")]
     async fn two_endpoints_find_each_other_over_mdns() {
         if !multicast_comes_back() {
-            return eprintln!("multicast does not come back here, so mDNS cannot be tried");
+            let required = std::env::var_os("MYLLA_REQUIRE_MDNS").is_some();
+            assert!(
+                !required,
+                "multicast does not come back here, so mDNS cannot be tried"
+            );
+            // Past the capture of the test harness, so that the run shows it.
+            use std::io::Write;
+            let said = "SKIPPED two_endpoints_find_each_other_over_mdns: no multicast here\n";
+            let _ = std::io::stderr().lock().write_all(said.as_bytes());
+            return;
         }
         pair_through(Lan::new(Duration::from_secs(4))).await;
     }

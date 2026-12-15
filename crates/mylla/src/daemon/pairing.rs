@@ -375,6 +375,7 @@ impl Daemon {
         let joining = Joining {
             genesis: open.genesis.clone(),
             role,
+            by: self.device(),
         };
         session.send(&joining).await?;
         let join = timeout_at(deadline, session.recv()).await;
@@ -387,7 +388,7 @@ impl Daemon {
                 )));
             }
         };
-        if !hello.holds(&session, folder, role) || hello.device == self.device() {
+        if !hello.holds(&session, &joining) || hello.device == self.device() {
             return Err(PairError::Damaged);
         }
         let members = open.folder.view(|e| e.state().members().clone()).await;
@@ -683,6 +684,7 @@ impl Daemon {
                     && opened.folder == folder
                     && ticket.genesis == joining.genesis
                     && opened.role == joining.role
+                    && opened.by == joining.by
                     && opened.agent == me.agent
                     && opened.person == me.person =>
             {

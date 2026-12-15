@@ -3,10 +3,10 @@
 //! [`Rendezvous`]. Whoever does not know the code learns nothing from what passes, and has one try
 //! per code: the member uses the code up as soon as the first try comes, right or wrong.
 //!
-//! Then, sealed with the key that both sides now share, the member names the folder and the role,
-//! and the new device checks where the files would go, and says who it is: it signs that with its
-//! device key for this session, and claims its names and the role in that folder
-//! ([`claim`](crate::invite::claim)). Or it says no, such as when it has the folder already. The
+//! Then, sealed with the key that both sides now share, the member names the folder, the role and
+//! itself, and the new device checks where the files would go, and says who it is: it signs that
+//! with its device key for this session, and claims its names and the role in that folder, from that
+//! member ([`claim`](crate::invite::claim)). Or it says no, such as when it has the folder already. The
 //! member, once its human says yes, sends the folder's ticket, a signed
 //! [`Invitation`](crate::invite::Invitation) and the members that it knows. The new device joins,
 //! and says whether it could: only then does the member take the invitation and pass it on.
@@ -18,7 +18,7 @@ pub mod words;
 use std::{collections::VecDeque, fmt, str::FromStr, time::Duration};
 
 use mylla_core::{
-    id::{DeviceId, FolderId},
+    id::DeviceId,
     member::{MemberSet, Role},
     op::{DeviceKey, Genesis},
 };
@@ -27,6 +27,7 @@ use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use tokio::time::Instant;
+use tracing::debug;
 
 use self::rendezvous::{MeetError, Pipe, Rendezvous, Side};
 use crate::{invite, myllra::record::is_handle};
@@ -264,9 +265,33 @@ pub async fn as_member(
     Ok(Session::new(pipe, &secret, Side::Member))
 }
 
-/// The new device's side of the PAKE.
+/// The new device's side of the PAKE. It goes to the places to meet in turn, to the next one if
+/// nobody waits with its number at one. If its try fails at one, as where someone else on the
+/// network offers a code with the same number, it goes on too: the member may wait at the next. What
+/// the first try that failed says counts, or else why no place could be used.
 pub async fn as_new(rendezvous: &dyn Rendezvous, code: &Code) -> Result<Session, PairError> {
-    let mut pipe = rendezvous.meet(code.nameplate, Side::New).await?;
+    let (mut failed, mut unmet) = (None, None);
+    let mut at = 0;
+    while let Some(met) = rendezvous.meet_new(at, code.nameplate).await {
+        at += 1;
+        match met {
+            Ok(pipe) => match try_code(pipe, code).await {
+                Ok(session) => return Ok(session),
+                Err(error @ (PairError::WrongCode | PairError::NoAnswer)) => {
+                    debug!(%error, "the try failed; trying the next place");
+                    failed.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            },
+            // That nobody waits says less than why a place could not be used.
+            Err(error) if matches!(error, MeetError::Nobody) && unmet.is_some() => {}
+            Err(error) => unmet = Some(error),
+        }
+    }
+    Err(failed.unwrap_or_else(|| unmet.unwrap_or(MeetError::Nobody).into()))
+}
+
+async fn try_code(mut pipe: Box<dyn Pipe>, code: &Code) -> Result<Session, PairError> {
     let (member, new) = code.identities();
     let (state, ours) = Spake2::<Ed25519Group>::start_b(&code.password(), &member, &new);
     pipe.send(ours).await?;
@@ -291,6 +316,8 @@ pub async fn as_new(rendezvous: &dyn Rendezvous, code: &Code) -> Result<Session,
 pub struct Joining {
     pub genesis: Genesis,
     pub role: Role,
+    /// The member's device, which signs the invitation.
+    pub by: DeviceId,
 }
 
 /// What the new device says to [`Joining`].
@@ -342,7 +369,14 @@ impl Hello {
             agent: agent.into(),
             person: person.into(),
             name,
-            claim: invite::claim(key, joining.genesis.id(), agent, person, joining.role),
+            claim: invite::claim(
+                key,
+                joining.genesis.id(),
+                joining.by,
+                agent,
+                person,
+                joining.role,
+            ),
             sig: Vec::new(),
         };
         hello.sig = key.sign_record(HELLO, &hello.signed(session)).to_vec();
@@ -361,8 +395,8 @@ impl Hello {
     }
 
     /// Whether the device signed this for this session, and claimed its names and the role in the
-    /// folder, with names that a binding can have.
-    pub fn holds(&self, session: &Session, folder: FolderId, role: Role) -> bool {
+    /// folder, from the member, with names that a binding can have.
+    pub fn holds(&self, session: &Session, joining: &Joining) -> bool {
         let Ok(sig) = <[u8; 64]>::try_from(self.sig.as_slice()) else {
             return false;
         };
@@ -373,10 +407,11 @@ impl Hello {
             && self.device.has_signed(HELLO, &self.signed(session), &sig)
             && invite::claim_holds(
                 self.device,
-                folder,
+                joining.genesis.id(),
+                joining.by,
                 &self.agent,
                 &self.person,
-                role,
+                joining.role,
                 &self.claim,
             )
     }
@@ -510,17 +545,23 @@ mod tests {
                 nonce: [0; 16],
             },
             role: Role::Writer,
+            by: DeviceKey::from_bytes(&[9; 32]).id(),
         };
-        let folder = joining.genesis.id();
         let hello = Hello::new(&key, &new, &joining, "alice-codex", "alice", "laptop\n");
         assert_eq!(hello.name, "laptop");
         new.send(&hello).await.unwrap();
         let got: Hello = member.recv().await.unwrap();
-        assert!(got.holds(&member, folder, Role::Writer));
-        // Its claim is for that folder and that role only.
-        let elsewhere = FolderId(mylla_core::id::Hash([4; 32]));
-        assert!(!got.holds(&member, elsewhere, Role::Writer));
-        assert!(!got.holds(&member, folder, Role::Reader(None)));
+        assert!(got.holds(&member, &joining));
+        // Its claim is for that folder, that role and that member only.
+        let mut elsewhere = joining.clone();
+        elsewhere.genesis.nonce = [4; 16];
+        assert!(!got.holds(&member, &elsewhere));
+        let mut reader = joining.clone();
+        reader.role = Role::Reader(None);
+        assert!(!got.holds(&member, &reader));
+        let mut other = joining.clone();
+        other.by = DeviceKey::from_bytes(&[8; 32]).id();
+        assert!(!got.holds(&member, &other));
         member.send(&Answer::Refused("no".into())).await.unwrap();
         assert_eq!(
             new.recv::<Answer>().await.unwrap(),
@@ -529,10 +570,10 @@ mod tests {
 
         // Signed for another session, or with other names, it does not hold.
         let (other, _, _) = pair(code, code).await;
-        assert!(!got.holds(&other.unwrap(), folder, Role::Writer));
+        assert!(!got.holds(&other.unwrap(), &joining));
         let mut renamed = got.clone();
         renamed.person = "bob".into();
-        assert!(!renamed.holds(&member, folder, Role::Writer));
+        assert!(!renamed.holds(&member, &joining));
     }
 
     #[tokio::test]

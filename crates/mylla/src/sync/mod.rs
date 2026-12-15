@@ -36,7 +36,7 @@ use mylla_core::{
 use tokio::{
     select,
     sync::watch,
-    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, warn};
@@ -64,6 +64,12 @@ const LAST_RETRY: Duration = Duration::from_secs(30);
 const ASK_AGAIN: Duration = Duration::from_secs(5);
 /// How often to try to tell a device that it was removed, on one connection.
 const TELL_TRIES: usize = 5;
+/// How long a connection from a device that was removed from every folder that it shares with us
+/// stays open: long enough to tell it, and no longer, whatever it does.
+const TELLING: Duration = match cfg!(test) {
+    true => Duration::from_secs(1),
+    false => Duration::from_secs(60),
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -287,11 +293,18 @@ impl Shared {
         debug!(%device, is_dialed, "connected");
         // The folders that the device has been told that it was removed from.
         let mut told = BTreeSet::new();
+        // When to let it go, once it shares nothing more with us.
+        let mut let_go = None;
         let reason = loop {
             let removed = self.removed_from(device);
-            if self.shared_with(device).is_empty() && removed.is_empty() {
+            let shares = !self.shared_with(device).is_empty();
+            if !shares && removed.is_empty() {
                 break REFUSED;
             }
+            let_go = match shares {
+                true => None,
+                false => let_go.or_else(|| Some(Instant::now() + TELLING)),
+            };
             for (folder, removals) in removed {
                 if told.insert(folder) {
                     self.spawn(Self::tell(connection.clone(), folder, removals));
@@ -309,6 +322,10 @@ impl Shared {
                     }
                 },
                 _ = changed.changed() => ask_again.reset_immediately(),
+                () = sleep_until(let_go.unwrap_or_else(Instant::now)), if let_go.is_some() => {
+                    debug!(%device, "letting a device that was removed go");
+                    break REFUSED;
+                }
                 // One side is enough, and this is the one that surely knows the other.
                 _ = ask_again.tick(), if is_dialed => {
                     for folder in self.shared_with(device) {
@@ -589,6 +606,52 @@ mod tests {
             reference: None,
         };
         folder.write(write).await.unwrap()
+    }
+
+    /// A device that was removed, and does not take it, cannot keep its connection open: it is let
+    /// go once it has had time to hear.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_device_is_let_go() {
+        let mut members = MemberSet::new(&genesis());
+        let member = Member {
+            role: Role::Writer,
+            person: String::new(),
+            agent: String::new(),
+        };
+        members.bind(key(2).id(), member);
+        let mut devices = Vec::new();
+        for n in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("index.db");
+            drop(Index::create(&path, &genesis()).unwrap());
+            let node = Node::start(key(n), &Config::local()).await.unwrap();
+            let folder = open(&node, &path).await.unwrap();
+            folder.add_members(members.clone()).await.unwrap();
+            devices.push((node, folder, dir));
+        }
+        let [(a, folder, _), (b, _, _)] = &devices[..] else {
+            unreachable!()
+        };
+        // Only the owner knows that the other was removed, and nobody here takes records.
+        let mut removed = members.clone();
+        removed.remove(key(2).id(), None);
+        folder.set_removals(BTreeMap::from([(
+            key(2).id(),
+            vec![Bytes::from_static(b"r")],
+        )]));
+        folder.add_members(removed).await.unwrap();
+        b.add_address(a.address());
+        let connected = async {
+            loop {
+                if let Some(connection) = b.0.context.peers.get(a.id()) {
+                    return connection;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let connection = timeout(Duration::from_secs(20), connected).await.unwrap();
+        let closed = timeout(TELLING * 10, connection.closed()).await;
+        assert!(closed.is_ok(), "the removed device was never let go");
     }
 
     /// Spec §4.2, step 4. Both devices go on running, and only one knows where the other one is.
