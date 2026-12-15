@@ -127,12 +127,13 @@ crates/mylla-core/         pure: no tokio, iroh, rusqlite, std::fs, std::net, cl
   src/engine.rs            Event -> Effect
   tests/common/            devices, writes, contents and an op store for the tests
   tests/files.rs           files on a directory in memory (tests/common/dir.rs)
-  tests/sim/               simulation: engines, links, disks, faults, checks
+  tests/sim/               simulation: engines, links, disks, faults, checks; seeds.txt
 crates/mylla/              library + the `mylla` binary
   src/store/               ContentStore trait; iroh.rs, mem.rs; transfer.rs, one blob over a stream
   src/index.rs             SQLite: op log, members, disk table, warm start
   src/sync/                Node and Folder; endpoint, connections, streams, fetching
-  src/fs/                  Mount and its worker; dir.rs (no links, swaps), ignore.rs, watch.rs
+  src/fs/                  Mount and its worker; dir.rs (no links, swaps), ignore.rs, watch.rs;
+                           in_memory.rs: the simulation's directory against this one (tests)
   src/merge.rs             runs the merges of a folder, also of one without a directory
   src/identity/            device key (mod.rs), presence, passkey relying party (passkey.rs),
                            certificates (cert.rs), the passkey page (page.rs), Myllra sign-in
@@ -151,7 +152,7 @@ crates/mylla/              library + the `mylla` binary
   src/ticket.rs            `mylla:` tickets (D16)
   src/git.rs               `mylla git export` (not built yet)
   src/config.rs            the defaults that can be set; OPEN-QUESTIONS.md says where the others are
-  tests/                   two-daemon, crash, API, CLI and pairing tests
+  tests/                   two-daemon, API, CLI and pairing tests; crash.rs, kill -9 (T4)
 ~~~
 
 The bans are in `crates/mylla-core/clippy.toml`: `HashMap` and `HashSet` (random order), clocks, files, sockets, processes and threads. They go by name, so a new way to do I/O in `std` has to be added there.
@@ -621,6 +622,8 @@ Found by the simulation in Sync, each with a test of its own now: ops that build
 | Integration | Two or three daemons in one process on localhost, then as real processes |
 | Crash | `kill -9` in a loop during writes (T4) |
 | Passkeys and pairing | Software passkey; wrong origin, RP ID, challenge or user verification; wrong, reused and expired codes |
+
+**As built in Sim.** [SIM.md](SIM.md) has the details, the seeds and the results. The simulation now has 2 to 5 devices, as the seed decides, files of more than 1 MiB with their own turns, people who make directories, and a check after every step that no file on any disk has content that nobody wrote. Its directory in memory keeps empty directories, as a real one does, and the daemon in it removes the empty ones that it leaves and those in the way of a new file, as `mylla::fs` does. A failing seed no longer stops the others; `MYLLA_SIM_FROM` picks where to start, and `seeds.txt` lists the seeds that found bugs, which run every time. `fs::in_memory` puts the directory in memory and a real one through the same random changes and compares them after each, so the mock stays honest. `tests/crash.rs` kills a real daemon with `kill -9` while files are saved and written on both devices (T4). Found: an empty directory that a person left blocked a file for good (seed 7), and a refused change that was taken back kept its file from the folder's changes until a restart (seed 2598). CI runs 1,000 more seeds in a release build. Before the PR, 30,000 seeds passed (T3), and so did 50 rounds of `kill -9`, 25 for each daemon (T4).
 
 **Gate for every phase:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. CI runs on Ubuntu. Locally, use at most 2 parallel build jobs.
 

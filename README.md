@@ -30,6 +30,8 @@ cargo test
 
 The tests use no network outside the machine and no Myllra server. A few that take longer or need the internet only run when asked for, with `cargo test -- --ignored`. On a machine with little memory, `cargo test -j 2` keeps the build small.
 
+Sync is tested above all by a seeded simulation: up to five devices write, save, move and delete, while links break, devices crash, go back to old backups and are removed, and in the end all must show the same files with no write lost. `MYLLA_SIM_SEED=<n> cargo test -p mylla-core --test sim` runs one seed again. [docs/SIM.md](docs/SIM.md) says what it checks, which bugs it found, and how the `kill -9` test of real daemons went.
+
 ## Try it: two daemons on one machine
 
 One binary is both the daemon and the command that talks to it. Each daemon has a home directory with its key, its folders and the socket of its API (`~/.local/share/mylla` unless `--home` or `MYLLA_HOME` says otherwise). A home is for one agent: its key is bound as that agent, and a daemon that Myllra names as another agent does not start there. Here, two daemons, `alice` and `bob`, stand for two laptops. Instead of a Myllra server, their channels are files in a shared directory (`myllra = "file://..."`). That is for trying Mylla only: anyone who can write in that directory can post as anyone. `file://` or `off` in the config wins over `MYLLRA_URL`, so the demo never posts to a real server, whatever your shell has set.

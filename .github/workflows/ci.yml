@@ -38,3 +38,9 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      # T3 in docs/PLAN.md: 1,000 more seeds of the simulation, in a release build (docs/SIM.md).
+      - name: Simulation, 1,000 seeds
+        run: cargo test --locked --release -p mylla-core --test sim -- --nocapture
+        env:
+          MYLLA_SIM_SEEDS: "1000"
+          MYLLA_SIM_FROM: "100"
