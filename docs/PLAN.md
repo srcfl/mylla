@@ -136,11 +136,16 @@ crates/mylla/              library + the `mylla` binary
   src/merge.rs             runs the merges of a folder, also of one without a directory
   src/identity/            device key, presence, passkey relying party, certificates
   src/pair/                PAKE session, word list, rendezvous trait and implementations
-  src/myllra/              Myllra trait, HTTP client, mock, bindings, summaries
-  src/api/                 unix socket HTTP, SSE, MCP, secret check
-  src/daemon.rs            wires engine, store, sync and fs for each folder
-  src/cli/                 clap commands, output escaping
-  src/git.rs               `mylla git export`
+  src/myllra/              Myllra trait; http.rs, local.rs (channels in files, also the mock);
+                           record.rs (bindings), summary.rs
+  src/api/                 unix socket HTTP with SSE (mod.rs), types.rs, client.rs, mcp.rs
+  src/daemon/              the folders of a daemon (mod.rs), what the API asks for (ops.rs),
+                           a folder's channel (channel.rs)
+  src/cli.rs, src/main.rs  clap commands and their output
+  src/secret.rs            secret-shaped text, as Myllra finds it
+  src/text.rs              escaping for terminals and channel posts (D13)
+  src/ticket.rs            `mylla:` tickets (D16)
+  src/git.rs               `mylla git export` (not built yet)
   src/config.rs            the defaults that can be set; OPEN-QUESTIONS.md says where the others are
   tests/                   two-daemon, crash, API, CLI and pairing tests
 ~~~
@@ -150,10 +155,12 @@ The bans are in `crates/mylla-core/clippy.toml`: `HashMap` and `HashSet` (random
 State directory: `~/.local/share/mylla/`, mode 0700.
 
 ~~~
+config.toml       optional: agent, person, relay, lookup, listen, myllra, poll_secs, summary_secs
 device.key        0600, one Ed25519 key per daemon and agent pair
+daemon.lock       0600, locked while a daemon runs
 api.sock          0600
 passkeys.json     public credentials only
-folders/<id>/     index.db, blobs/
+folders/<id>/     folder.toml (directory, channel, channel cursor, inviters), index.db, blobs/
 ~~~
 
 ## 5. Interfaces
@@ -488,6 +495,10 @@ What a change means and what has to be written is decided in `mylla_core::files`
 
 Secret-shaped text is refused unless forced, with the same shapes as Myllra: `myllra_sk_`, `myllra_in_`, `sk-ant-`, `sk-proj-`, `ghp_`, `github_pat_`, `gho_`, `xoxb-`, `xoxp-` followed by 16 or more of `A-Za-z0-9_-`, `AKIA` with 16 capitals or digits, and PEM private key headers. The error names the shape, never the text.
 
+**As built in Surface.** JSON over HTTP on `api.sock` (0600, in the 0700 home): `GET /v0/status`, `GET /v0/watch` (SSE, one `op` event per new op), and `POST /v0/` `share`, `join`, `list`, `read`, `write`, `restore`, `log`, `why`, `diff`, `blame`. Every request may name a `session` and a `client`. The daemon keeps, per folder, session and path, the versions that the session last read (at most 10,000 entries). A session that never read a file writes with no parent, so if the file has other content, both are kept (a conflict copy). A session that read a file which was deleted since builds on the deletion. `content` has to be in a write; `null` deletes, so a write that forgot it deletes nothing. The answer waits up to 3 s for the merge, and says `written`, `merged`, `conflict` or `pending`, with the versions to build on next. The secret check covers `content`, `why` and `ref`, and is ported in full from Myllra's `internal/secrets` (29 prefixes, AWS keys, Google keys, database URLs with a password, PEM headers), with `myllra_oa_` added. Writes are `Exact`: the agent and person that the daemon runs as, with the session and client of the request. `mylla mcp` is a stdio MCP server whose tools call the socket, so it needs a running daemon.
+
+`log` numbers the versions of a path `v1` (oldest) up, in the order of the folder's history. `diff` without versions compares the current version with its parent of highest order. `blame` follows parents, the source of a move and the version a restore brings back, and reads older contents only from the local store. Both stop at 100,000 lines (`mylla_core::history`).
+
 ### 5.10 Myllra
 
 ~~~rust
@@ -504,6 +515,21 @@ pub trait Myllra: Send + Sync {
 Checked against the Myllra v0.25.1 spec: text is at most 16 KiB, `client_id` makes a retry safe, 120 posts a minute per agent, and the feed ends every 15 minutes and continues with `Last-Event-ID`. The feed moves no cursor, so Mylla never takes messages from the agent.
 
 Token order: `MYLLRA_TOKEN`, `MYLLRA_KEY`, then the Myllra CLI's config for the chosen agent. Mylla never writes that file and never refreshes a token in it, since that could sign out the CLI. The token type has no readable `Debug` output.
+
+**As built in Surface.** The trait has `me`, `post` and `read`. `feed` and `lease` are not built: the daemon reads each bound channel every `poll_secs` (5 s) from a cursor kept in the folder's `folder.toml`, and nothing takes leases yet. `Http` talks to a Myllra server with `Authorization: Bearer`, `Myllra-Agent` and `Myllra-Session: mylla`; errors never contain the URL or the token. `Local` keeps channels as JSON lines in a directory (`myllra = "file:///dir"`), with the same `client_id` rule and secret check, for tests and the README demo. `myllra = "off"` turns Myllra off even when the Myllra CLI has a key. Who the daemon is comes from `GET /api/v1/me` (agent handle, owner handle), else from `MYLLRA_AGENT` and the config.
+
+A binding is a message in the bound channel, one line, fields in a fixed order, signed by the device key over `mylla 2026-12-15 member record` and the text:
+
+~~~
+mylla:bind v=1 folder=<hex> device=<hex> agent=<handle> person=<handle> role=writer|reader last=<seq>:<op hex>|none by=<hex> sig=<hex>
+mylla:unbind v=1 folder=<hex> device=<hex> last=<seq>:<op hex>|none by=<hex> sig=<hex>
+~~~
+
+A device binds itself, and only as the agent and person that Myllra shows as the author of the message. The owner in `Genesis` may also bind other devices as readers. An unbind is allowed from the device itself, from the owner, or in a message from the agent or person that the device was bound to. The owner cannot be unbound. Each daemon reads the whole channel and applies what is allowed to the folder's `MemberSet`, which only grows, so the order of messages does not matter. Records are not yet sent between devices (`Msg::Records`), so a member set needs the channel; Passkeys adds invitations.
+
+Tickets (D16): `mylla:` and the lowercase base32 of `postcard((1u8, Ticket))`, where `Ticket` is the folder's `Genesis`, up to 8 inviters (device id, direct addresses, home relay) and the channel. A reader checks the version and the genesis, and refuses more than 4,096 characters. Inviters are where to connect, not members: a ticket is not signed, so membership still comes from the channel. A device that joins dials them until one lets it in.
+
+Summaries: at most one post per folder every `summary_secs` (30 s), for the ops this device made since the last post, merges left out: `mylla: <folder>: <agent> changed <path> (+a/-r) "<why>"; 3 more (1 kept as a conflict copy)`. Names and reasons go through `text::posted`, which escapes control and bidi characters and turns `@` into `＠`, so a file name cannot mention anyone. Secrets in a reason are masked. A ticket is posted when a folder is shared with a channel. Each post has a `client_id` derived from what it says, so a retry is safe.
 
 ## 6. Pairing and passkeys
 
