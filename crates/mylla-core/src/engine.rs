@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
     chunk::Content,
-    id::{DeviceId, OpId},
+    files::{FileSystem, Files, FilesChange},
+    id::{DeviceId, OpId, VersionId},
     member::MemberSet,
     op::{DeviceKey, Op, OpStore, SignedOp, Tip},
     path::RelPath,
@@ -27,7 +28,7 @@ pub const WINDOW: u32 = 4;
 /// ops are sent again.
 const MAX_TIPS: usize = 16;
 /// A file up to this size goes before larger ones.
-const SMALL: u64 = 1024 * 1024;
+pub const SMALL: u64 = 1024 * 1024;
 /// The wait before content is asked for again, in milliseconds. It doubles up to the longest.
 const FIRST_RETRY: u64 = 100;
 const LAST_RETRY: u64 = 30_000;
@@ -103,9 +104,15 @@ pub enum WriteError<E> {
 }
 
 pub struct Engine<S> {
-    state: FolderState,
-    store: S,
-    key: DeviceKey,
+    pub(crate) state: FolderState,
+    pub(crate) store: S,
+    pub(crate) key: DeviceKey,
+    /// What is on disk.
+    pub(crate) files: Files,
+    pub(crate) file_system: FileSystem,
+    pub(crate) refused: BTreeMap<RelPath, DraftError>,
+    /// The versions that a program could not put together. We find out again after a restart.
+    pub(crate) conflicts: BTreeSet<Vec<VersionId>>,
     peers: BTreeMap<Link, Peer>,
     /// The devices that have told us what they have, since the start.
     heard: BTreeSet<DeviceId>,
@@ -163,12 +170,16 @@ struct Turns {
 }
 
 impl<S: OpStore> Engine<S> {
-    /// Goes on with a folder as it was stored. `state` is what `store` has.
-    pub fn new(state: FolderState, store: S, key: DeviceKey) -> Self {
+    /// Goes on with a folder as it was stored. `state` and `files` are what `store` has.
+    pub fn new(state: FolderState, files: Files, store: S, key: DeviceKey) -> Self {
         let mut engine = Self {
             state,
             store,
             key,
+            files,
+            file_system: FileSystem::default(),
+            refused: BTreeMap::new(),
+            conflicts: BTreeSet::new(),
             peers: BTreeMap::new(),
             heard: BTreeSet::new(),
             claims: BTreeMap::new(),
@@ -203,6 +214,12 @@ impl<S: OpStore> Engine<S> {
         members.all(|device| device == me || self.heard.contains(&device))
     }
 
+    /// Whether we have all ops that the others have told us of. A device that joins with files
+    /// should wait for this before it looks at them, or old ones can look like new ones.
+    pub fn is_caught_up(&self) -> bool {
+        self.has_heard_from_all() && self.peers.values().all(|peer| peer.ahead.is_empty())
+    }
+
     /// How many streams to peers there are.
     pub fn links(&self) -> usize {
         self.peers.len()
@@ -218,6 +235,12 @@ impl<S: OpStore> Engine<S> {
     /// Whether all of some content is here. Only known for what an op has brought.
     pub fn has(&self, content: &Content) -> bool {
         matches!(self.contents.get(&blobs(content)), Some(Arrival::Here))
+    }
+
+    /// Whether an op has brought this content, be it here or not. A temporary file that has it is one
+    /// that we wrote, or someone's change that is in the history. So it can be removed.
+    pub fn knows(&self, content: &Content) -> bool {
+        self.contents.contains_key(&blobs(content))
     }
 
     /// How many contents should be in the folder and are not here yet.
@@ -279,26 +302,55 @@ impl<S: OpStore> Engine<S> {
         wall_ms: i64,
         write: LocalWrite,
     ) -> Result<(OpId, Vec<Effect>), WriteError<S::Error>> {
+        self.can_write()?;
+        let content = write.kind.content().copied();
+        let (id, changes) = self.sign(wall_ms, write)?;
+        content.inspect(|content| self.imported(content));
+        let stored = self.applied(changes, FilesChange::default(), None);
+        stored.map_err(WriteError::Store)?;
+        Ok((id, self.finish()))
+    }
+
+    /// Whether this device can go on with its log now.
+    pub fn can_write(&self) -> Result<(), DraftError> {
         let me = self.key.id();
+        self.state.last_op(me)?;
         // A peer has later ops of ours, and is about to send them. Or it will be back.
         let mut claims = self.claims.values();
         if self.peers.values().any(|peer| peer.ahead.contains_key(&me))
             || claims.any(|tips| self.state.lacking(me, tips).is_none())
         {
-            return Err(DraftError::Behind.into());
+            return Err(DraftError::Behind);
         }
+        Ok(())
+    }
+
+    /// Notes that some content is in the content store now, if an op has brought it.
+    pub(crate) fn imported(&mut self, content: &Content) {
+        if let Some(arrival) = self.contents.get_mut(&blobs(content)) {
+            *arrival = Arrival::Here;
+        }
+    }
+
+    /// Makes an op, if [`can_write`](Self::can_write) allows it. It still has to be stored.
+    pub(crate) fn sign(
+        &mut self,
+        wall_ms: i64,
+        write: LocalWrite,
+    ) -> Result<(OpId, Changes), DraftError> {
         let content = write.kind.content().copied();
-        let op = self.state.draft(me, wall_ms, write)?;
+        let op = self.state.draft(self.key.id(), wall_ms, write)?;
         let op = self.key.sign(&op);
         let id = op.id();
         let Admit::Applied(changes) = self.state.admit(op) else {
             unreachable!("a draft fits the state that it was made from");
         };
         if let Some(content) = content {
-            self.contents.insert(blobs(&content), Arrival::Here);
+            // It is only here if someone has imported it, see `imported`.
+            let arrival = self.contents.entry(blobs(&content));
+            arrival.or_insert(Arrival::Wanted(Wanted::default()));
         }
-        self.applied(changes, None).map_err(WriteError::Store)?;
-        Ok((id, self.finish()))
+        Ok((id, changes))
     }
 
     /// Forgets what devices that are gone have said about later ops of ours. Nobody can tell when
@@ -389,7 +441,7 @@ impl<S: OpStore> Engine<S> {
         if is_bad {
             self.close(link);
         }
-        self.applied(changes, Some((link, sent)))?;
+        self.applied(changes, FilesChange::default(), Some((link, sent)))?;
         if !is_bad {
             self.effects.push(Effect::Send(link, Msg::Ack));
         }
@@ -408,7 +460,7 @@ impl<S: OpStore> Engine<S> {
             self.peers.remove(&link);
             self.effects.push(Effect::Close(link));
         }
-        self.applied(changes, None)?;
+        self.applied(changes, FilesChange::default(), None)?;
         // Older ops that did not count before may count now.
         for content in self.want(BTreeSet::new(), self.state.ops().collect()) {
             self.ask_for(content);
@@ -421,15 +473,16 @@ impl<S: OpStore> Engine<S> {
         self.effects.push(Effect::Close(link));
     }
 
-    /// Stores ops that were applied, and then plans what follows. `from` is the peer that has just
-    /// sent some of them.
-    fn applied(
+    /// Stores ops that were applied, and what is new about the files on disk. Then plans what
+    /// follows. `from` is the peer that has just sent some of the ops.
+    pub(crate) fn applied(
         &mut self,
         changes: Changes,
+        files: FilesChange,
         from: Option<(Link, BTreeSet<OpId>)>,
     ) -> Result<(), S::Error> {
-        if !changes.ops.is_empty() {
-            self.store.append(&changes.ops)?;
+        if !changes.ops.is_empty() || !files.is_empty() {
+            self.store.save(&changes.ops, &files)?;
         }
         // Pass on all of them, also those that had been waiting here. If their writer went back to a
         // backup, nobody else may have them.
@@ -637,7 +690,7 @@ impl<S: OpStore> Engine<S> {
     }
 
     /// Does what there is room for, with the peers and for content.
-    fn finish(&mut self) -> Vec<Effect> {
+    pub(crate) fn finish(&mut self) -> Vec<Effect> {
         self.fetch();
         for (link, peer) in &mut self.peers {
             while peer.unacked < WINDOW && !peer.todo.is_empty() {
@@ -674,7 +727,7 @@ impl Peer {
 }
 
 /// The content as the content store sees it. There, the executable bit makes no difference.
-fn blobs(content: &Content) -> Content {
+pub(crate) fn blobs(content: &Content) -> Content {
     Content {
         exec: false,
         ..*content

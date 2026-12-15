@@ -40,6 +40,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::debug;
 
 pub use self::folder::Folder;
+pub(crate) use self::folder::{CATCH_UP, Now};
 use self::{
     folder::Context,
     peers::{DONE, Peers, REFUSED, device},

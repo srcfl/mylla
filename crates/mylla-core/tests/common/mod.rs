@@ -1,10 +1,13 @@
 //! What the tests of the folder state share.
 #![allow(dead_code, reason = "no test uses all of it")]
 
+pub mod dir;
+
 use std::convert::Infallible;
 
 use mylla_core::{
     chunk::{Content, ContentError, split},
+    files::{Files, FilesChange},
     id::{Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
     op::{Author, DeviceKey, Genesis, Op, OpKind, OpStore, Precision, SignedOp, Tip},
@@ -134,6 +137,7 @@ pub fn heads(state: &FolderState, kind: &OpKind) -> Vec<VersionId> {
 pub struct Disk {
     pub members: MemberSet,
     pub ops: Vec<SignedOp>,
+    pub files: Files,
 }
 
 impl Disk {
@@ -141,6 +145,7 @@ impl Disk {
         Self {
             members: members.clone(),
             ops: Vec::new(),
+            files: Files::default(),
         }
     }
 
@@ -165,8 +170,9 @@ impl OpStore for Disk {
         Ok(())
     }
 
-    fn append(&mut self, ops: &[SignedOp]) -> Result<(), Infallible> {
+    fn save(&mut self, ops: &[SignedOp], files: &FilesChange) -> Result<(), Infallible> {
         self.ops.extend_from_slice(ops);
+        self.files.apply(files.clone());
         Ok(())
     }
 }

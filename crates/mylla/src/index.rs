@@ -1,30 +1,28 @@
 //! What a device remembers about a folder: its members, its ops, and which version each file on
 //! disk holds. One SQLite database per folder.
 
-use std::{
-    fs::{Metadata, symlink_metadata},
-    os::unix::fs::MetadataExt,
-    path::Path,
-    time::Duration,
-};
+use std::{path::Path, time::Duration};
 
 use mylla_core::{
-    id::{OpId, VersionId},
+    files::{DiskEntry, Files, FilesChange, Stamp},
+    id::OpId,
     member::MemberSet,
     op::{Genesis, GenesisError, OpError, OpStore, SignedOp},
     path::RelPath,
     state::{Admit, FolderState},
 };
-use rusqlite::{Connection, ErrorCode, OpenFlags, Row, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Row, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 /// The version of the tables, in SQLite's `user_version`.
-const FORMAT: i64 = 1;
+const FORMAT: i64 = 2;
 
 const TABLES: &str = "
     CREATE TABLE folder (
         genesis BLOB NOT NULL,
-        members BLOB NOT NULL
+        members BLOB NOT NULL,
+        -- The inode of the directory with the files.
+        root INTEGER
     ) STRICT;
     -- `n` is the order of admission: an op comes after the ones that it builds on.
     CREATE TABLE ops (
@@ -42,6 +40,11 @@ const TABLES: &str = "
         inode INTEGER NOT NULL,
         exec INTEGER NOT NULL,
         read_ns INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    -- Files that swap names with a temporary file.
+    CREATE TABLE swaps (
+        temp TEXT PRIMARY KEY,
+        swap BLOB NOT NULL
     ) STRICT, WITHOUT ROWID;
 ";
 
@@ -83,62 +86,6 @@ impl From<rusqlite::Error> for IndexError {
 /// Only one process at a time can have it open. Two would both continue this device's log.
 pub struct Index(Connection);
 
-/// What Mylla last saw in a file, or wrote to it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiskEntry {
-    /// The name in the folder. For a conflict copy, the name of the copy.
-    pub path: RelPath,
-    /// The name as it is on disk. A Mac may have it in another Unicode form or letter case.
-    pub spelling: String,
-    /// The versions that the file shows, as [`FolderState::tree`] gives them. Together, they are the
-    /// base of the next write to it.
-    pub versions: Vec<VersionId>,
-    pub stamp: Stamp,
-    /// When we started to read or write the file, in nanoseconds since 1970.
-    pub read_ns: i64,
-}
-
-/// What tells us, without reading a file, that it has not changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Stamp {
-    pub size: u64,
-    pub mtime_ns: i64,
-    pub inode: u64,
-    /// Changing the mode of a file does not change its `mtime`.
-    pub exec: bool,
-}
-
-impl Stamp {
-    pub fn of(metadata: &Metadata) -> Self {
-        let seconds = metadata.mtime().saturating_mul(1_000_000_000);
-        Self {
-            size: metadata.len(),
-            mtime_ns: seconds.saturating_add(metadata.mtime_nsec()),
-            inode: metadata.ino(),
-            exec: metadata.mode() & 0o100 != 0,
-        }
-    }
-}
-
-impl DiskEntry {
-    /// Whether the file may differ from what we remember, so that it has to be read again. Also if
-    /// it is gone, or is no longer a regular file.
-    fn may_have_changed(&self, root: &Path) -> bool {
-        let metadata = symlink_metadata(root.join(&self.spelling));
-        let stamp = metadata.ok().filter(Metadata::is_file);
-        if stamp.map(|metadata| Stamp::of(&metadata)) != Some(self.stamp) {
-            return true;
-        }
-        // File systems keep time in steps. If the file was written just before we read it, it can
-        // have been written again after that and still have the same time.
-        let step = match self.stamp.mtime_ns % 1_000_000_000 {
-            0 => 2_000_000_000,
-            _ => 50_000_000,
-        };
-        self.read_ns.saturating_sub(self.stamp.mtime_ns) < step
-    }
-}
-
 impl Index {
     /// Makes the index of a new folder.
     pub fn create(path: &Path, genesis: &Genesis) -> Result<Self> {
@@ -152,7 +99,7 @@ impl Index {
         tx.execute_batch(TABLES)?;
         tx.pragma_update(None, "user_version", FORMAT)?;
         tx.execute(
-            "INSERT INTO folder VALUES (?, ?)",
+            "INSERT INTO folder VALUES (?, ?, NULL)",
             params![encode(genesis), encode(&MemberSet::new(genesis))],
         )?;
         tx.commit()?;
@@ -194,15 +141,17 @@ impl Index {
         query.query_and_then([], signed_op)?.collect()
     }
 
-    /// The files that Mylla knows on disk.
-    pub fn disk(&self) -> Result<Vec<DiskEntry>> {
-        let sql = "SELECT path, spelling, versions, size, mtime_ns, inode, exec, read_ns
-                   FROM disk ORDER BY path";
+    /// What is known of the files on disk.
+    pub fn files(&self) -> Result<Files> {
+        let root = |row: &Row| row.get::<_, Option<i64>>(0);
+        let root = self.0.query_row("SELECT root FROM folder", [], root)?;
+        let sql = "SELECT path, spelling, versions, size, mtime_ns, inode, exec, read_ns FROM disk";
         let mut query = self.0.prepare_cached(sql)?;
         let entries = query.query_and_then([], |row| {
             let path: String = row.get(0)?;
-            Ok(DiskEntry {
-                path: RelPath::parse(&path).map_err(|_| IndexError::Damaged("path"))?,
+            let path = RelPath::parse(&path).map_err(|_| IndexError::Damaged("path"))?;
+            let entry = DiskEntry {
+                path: path.clone(),
                 spelling: row.get(1)?,
                 versions: decode(&row.get::<_, Vec<u8>>(2)?, "versions")?,
                 stamp: Stamp {
@@ -212,19 +161,48 @@ impl Index {
                     exec: row.get(6)?,
                 },
                 read_ns: row.get(7)?,
-            })
+            };
+            Ok((path, entry))
         })?;
-        entries.collect()
+        let entries = entries.collect::<Result<_>>()?;
+        let mut query = self.0.prepare_cached("SELECT temp, swap FROM swaps")?;
+        let swaps = query.query_and_then([], |row| {
+            let swap = decode(&row.get::<_, Vec<u8>>(1)?, "swap")?;
+            Ok((row.get(0)?, swap))
+        })?;
+        Ok(Files {
+            entries,
+            swaps: swaps.collect::<Result<_>>()?,
+            root: root.map(i64::cast_unsigned),
+        })
     }
+}
 
-    /// Remembers what some files hold.
-    pub fn set_disk(&mut self, entries: &[DiskEntry]) -> Result<()> {
-        let tx = self.0.transaction()?;
-        let sql = "INSERT OR REPLACE INTO disk VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
-        let mut insert = tx.prepare_cached(sql)?;
-        for entry in entries {
-            insert.execute(params![
-                entry.path.as_str(),
+fn save_ops(tx: &Transaction, ops: &[SignedOp]) -> Result<()> {
+    let sql = "INSERT INTO ops (id, body, sig) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING";
+    let mut insert = tx.prepare_cached(sql)?;
+    let mut find = tx.prepare_cached("SELECT 1 FROM ops WHERE id = ?")?;
+    for signed in ops {
+        let id = signed.id();
+        for missing in signed.read()?.names() {
+            if !find.exists([missing.as_ref()])? {
+                return Err(IndexError::Hole { op: id, missing });
+            }
+        }
+        insert.execute(params![id.as_ref(), &signed.body[..], signed.sig])?;
+    }
+    Ok(())
+}
+
+fn save_files(tx: &Transaction, change: &FilesChange) -> Result<()> {
+    let sql = "INSERT OR REPLACE INTO disk VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+    let mut insert = tx.prepare_cached(sql)?;
+    let mut delete = tx.prepare_cached("DELETE FROM disk WHERE path = ?")?;
+    for (path, entry) in &change.entries {
+        let path = path.as_str();
+        match entry {
+            Some(entry) => insert.execute(params![
+                path,
                 entry.spelling,
                 encode(&entry.versions),
                 entry.stamp.size.cast_signed(),
@@ -232,26 +210,23 @@ impl Index {
                 entry.stamp.inode.cast_signed(),
                 entry.stamp.exec,
                 entry.read_ns,
-            ])?;
-        }
-        drop(insert);
-        Ok(tx.commit()?)
+            ])?,
+            None => delete.execute([path])?,
+        };
     }
-
-    /// Forgets a file, after it was removed from disk.
-    pub fn forget_disk(&mut self, path: &RelPath) -> Result<()> {
-        let sql = "DELETE FROM disk WHERE path = ?";
-        self.0.execute(sql, [path.as_str()])?;
-        Ok(())
+    let mut insert = tx.prepare_cached("INSERT OR REPLACE INTO swaps VALUES (?, ?)")?;
+    let mut delete = tx.prepare_cached("DELETE FROM swaps WHERE temp = ?")?;
+    for (temp, swap) in &change.swaps {
+        match swap {
+            Some(swap) => insert.execute(params![temp, encode(swap)])?,
+            None => delete.execute([temp])?,
+        };
     }
-
-    /// The known files that may have changed while Mylla was not looking. They have to be read
-    /// again, and all others do not. New files are not among them, since only a scan finds those.
-    pub fn may_have_changed(&self, root: &Path) -> Result<Vec<DiskEntry>> {
-        let mut entries = self.disk()?;
-        entries.retain(|entry| entry.may_have_changed(root));
-        Ok(entries)
+    if let Some(root) = change.root {
+        let root = root.map(u64::cast_signed);
+        tx.execute("UPDATE folder SET root = ?", [root])?;
     }
+    Ok(())
 }
 
 impl OpStore for Index {
@@ -267,21 +242,13 @@ impl OpStore for Index {
         Ok(tx.commit()?)
     }
 
-    fn append(&mut self, ops: &[SignedOp]) -> Result<()> {
-        let tx = self.0.transaction()?;
-        let sql = "INSERT INTO ops (id, body, sig) VALUES (?, ?, ?) ON CONFLICT (id) DO NOTHING";
-        let mut insert = tx.prepare_cached(sql)?;
-        let mut find = tx.prepare_cached("SELECT 1 FROM ops WHERE id = ?")?;
-        for signed in ops {
-            let id = signed.id();
-            for missing in signed.read()?.names() {
-                if !find.exists([missing.as_ref()])? {
-                    return Err(IndexError::Hole { op: id, missing });
-                }
-            }
-            insert.execute(params![id.as_ref(), &signed.body[..], signed.sig])?;
+    fn save(&mut self, ops: &[SignedOp], files: &FilesChange) -> Result<()> {
+        if ops.is_empty() && files.is_empty() {
+            return Ok(());
         }
-        drop((insert, find));
+        let tx = self.0.transaction()?;
+        save_ops(&tx, ops)?;
+        save_files(&tx, files)?;
         Ok(tx.commit()?)
     }
 }

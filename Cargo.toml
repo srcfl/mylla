@@ -25,15 +25,20 @@ caseless = "=0.2.2"
 data-encoding = "=2.11.1"
 ed25519-dalek = "=3.0.0"
 fastcdc = "=5.0.0"
+ignore = "=0.4.35"
 iroh = "=1.7.0"
 iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
+notify = "=9.0.0"
 postcard = { version = "=1.2.0", features = ["use-std"] }
 proptest = "=1.12.0"
 rand = "=0.10.5"
 # The database of iroh-blobs. Tests change its record of a crash.
 redb = "=4.6.0"
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
+rustix = { version = "=1.1.6", features = ["fs"] }
 serde = { version = "=1.0.230", features = ["derive"] }
+# How it compares lines is part of the protocol: all peers have to merge alike.
+similar = "=3.3.0"
 tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 tokio = "=1.54.2"

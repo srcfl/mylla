@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     chunk::{ChunkList, Content},
+    files::FilesChange,
     id::{DeviceId, FolderId, Hash, OpId, VersionId},
     member::MemberSet,
     path::RelPath,
@@ -377,7 +378,8 @@ impl fmt::Debug for DeviceKey {
     }
 }
 
-/// Where a device keeps the members and the ops of a folder. Synchronous on purpose.
+/// Where a device keeps the members and the ops of a folder, and what it knows of its files.
+/// Synchronous on purpose.
 pub trait OpStore {
     type Error;
 
@@ -385,14 +387,23 @@ pub trait OpStore {
     /// because of these members.
     fn add_members(&mut self, members: &MemberSet) -> Result<(), Self::Error>;
 
-    /// Adds all of the ops or none. Returns when they would survive a power cut. Only then may a
-    /// peer see them (decision D8). An op that is already there is left alone. An op that builds on
-    /// one that is not there is an error, since the store could never be read back.
+    /// Adds the ops and changes the files, all of it or nothing. If a file has become a version, its
+    /// op and the version that it shows are stored at once. Otherwise, it would become another
+    /// version after a crash.
+    ///
+    /// Returns when it would survive a power cut. Only then may a peer see the ops (decision D8). An
+    /// op that is already there is left alone. An op that builds on one that is not there is an
+    /// error, since the store could never be read back.
     ///
     /// After an error, the [`FolderState`](crate::state::FolderState) that admitted the ops is no
     /// longer of use: it would take them for duplicates when they come again, and they would never
     /// be stored. Throw it away and make a new one from the store.
-    fn append(&mut self, ops: &[SignedOp]) -> Result<(), Self::Error>;
+    fn save(&mut self, ops: &[SignedOp], files: &FilesChange) -> Result<(), Self::Error>;
+
+    /// Adds only ops.
+    fn append(&mut self, ops: &[SignedOp]) -> Result<(), Self::Error> {
+        self.save(ops, &FilesChange::default())
+    }
 }
 
 impl VersionId {

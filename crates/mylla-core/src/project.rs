@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// Heads of one path with the same content, highest first.
-type File<'a> = Vec<&'a Version>;
+pub(crate) type File<'a> = Vec<&'a Version>;
 
 impl FolderState {
     /// All files of the folder, conflict copies included. The same on every peer.
@@ -37,13 +37,8 @@ impl FolderState {
         let mut copies = Vec::new();
         for (path, state) in &self.paths {
             let heads = self.ranked(state);
-            let mut files: Vec<File> = Vec::new();
-            for head in heads.iter().filter(|head| head.content.is_some()) {
-                match files.iter_mut().find(|f| f[0].content == head.content) {
-                    Some(file) => file.push(head),
-                    None => files.push(vec![head]),
-                }
-            }
+            let wins = heads.first().is_some_and(|head| head.content.is_some());
+            let files = files_of(heads);
             if files.is_empty() {
                 continue;
             }
@@ -51,7 +46,7 @@ impl FolderState {
             let parents = name.match_indices('/').map(|(i, _)| name[..i].to_owned());
             taken.extend(parents);
             let mut files = files.into_iter();
-            if heads[0].content.is_some() {
+            if wins {
                 winners.entry(name).or_default().extend(files.next());
             }
             copies.extend(files);
@@ -96,12 +91,25 @@ impl FolderState {
     }
 }
 
+/// Puts the heads of one path that have the same content together. `heads` are in order, the winner
+/// first, and so are the files.
+pub(crate) fn files_of(heads: Vec<&Version>) -> Vec<File<'_>> {
+    let mut files: Vec<File> = Vec::new();
+    for head in heads.into_iter().filter(|head| head.content.is_some()) {
+        match files.iter_mut().find(|f| f[0].content == head.content) {
+            Some(file) => file.push(head),
+            None => files.push(vec![head]),
+        }
+    }
+    files
+}
+
 /// Two names that are the same file on a Mac, and on other systems that ignore letter case, fold to
 /// the same string. This is canonical caseless matching, from section 3.13 of the Unicode standard.
 ///
 /// Every peer needs the same tables, so they come from crates with a fixed version. Those in `std`
 /// change with the compiler.
-fn fold(name: &str) -> String {
+pub(crate) fn fold(name: &str) -> String {
     name.nfd().default_case_fold().nfd().collect()
 }
 

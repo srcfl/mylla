@@ -1,17 +1,16 @@
 //! A folder after a restart, and what the index knows about the files on disk.
 
 use std::{
-    collections::BTreeSet,
     fs::{self, File},
-    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
-use mylla::index::{DiskEntry, Index, IndexError, Stamp};
+use mylla::index::{Index, IndexError};
 use mylla_core::{
     chunk::Content,
-    id::{Hash, OpId, VersionId},
+    files::{DiskEntry, Files, FilesChange, Stamp, Swap},
+    id::{Hash, VersionId},
     member::{Member, Role},
     op::{Author, DeviceKey, Genesis, OpKind, OpStore, Precision, SignedOp},
     path::RelPath,
@@ -284,136 +283,36 @@ fn an_index_is_made_once_and_not_by_mistake() {
     assert!(Index::create(&empty, &genesis()).is_ok());
 }
 
-fn now_ns() -> i64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    now.as_nanos().try_into().unwrap()
-}
-
-/// A file that was written a minute ago, and what the index knows about it.
-fn tracked(root: &Path, spelling: &str) -> DiskEntry {
-    let file = root.join(spelling);
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::write(&file, spelling).unwrap();
-    set_age(&file, Duration::from_millis(60_123));
+fn entry(at: &str) -> DiskEntry {
     DiskEntry {
-        path: path(spelling),
-        spelling: spelling.into(),
-        versions: vec![VersionId(Hash::of(spelling.as_bytes()))],
-        stamp: Stamp::of(&fs::metadata(&file).unwrap()),
-        read_ns: now_ns(),
+        path: path(at),
+        spelling: at.into(),
+        versions: vec![VersionId(Hash::of(at.as_bytes()))],
+        stamp: Stamp {
+            size: 1,
+            mtime_ns: 2,
+            inode: 3,
+            exec: false,
+        },
+        read_ns: 4,
     }
 }
 
-fn set_age(file: &Path, age: Duration) {
-    let file = File::options().write(true).open(file).unwrap();
-    file.set_modified(SystemTime::now() - age).unwrap();
+fn change(entries: &[DiskEntry]) -> FilesChange {
+    let entries = entries.iter().cloned();
+    FilesChange {
+        entries: entries.map(|it| (it.path.clone(), Some(it))).collect(),
+        ..FilesChange::default()
+    }
 }
 
 #[test]
-fn only_files_that_may_have_changed_are_read_again() {
-    let (dir, db, mut index) = create();
-    let root = dir.path().join("folder");
-    let names = [
-        "same",
-        "sub/same",
-        "longer",
-        "same size",
-        "other file, same size and time",
-        "executable",
-        "gone",
-        "now a directory",
-        "now a link",
-    ];
-    let mut entries: Vec<_> = names.iter().map(|name| tracked(&root, name)).collect();
-    // As on a Mac that keeps names in decomposed form.
-    entries.push(tracked(&root, "a\u{30a}.md"));
-    index.set_disk(&entries).unwrap();
-    drop(index);
-
-    let at = |name: &str| root.join(name);
-    fs::write(at("longer"), "longer than before").unwrap();
-    fs::write(at("same size"), "SAME SIZE").unwrap();
-    let other = at("other file, same size and time");
-    let modified = fs::metadata(&other).unwrap().modified().unwrap();
-    fs::write(at("new"), fs::read(&other).unwrap()).unwrap();
-    File::options()
-        .write(true)
-        .open(at("new"))
-        .unwrap()
-        .set_modified(modified)
-        .unwrap();
-    fs::rename(at("new"), &other).unwrap();
-    fs::set_permissions(at("executable"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::remove_file(at("gone")).unwrap();
-    fs::remove_file(at("now a directory")).unwrap();
-    fs::create_dir(at("now a directory")).unwrap();
-    fs::rename(at("now a link"), dir.path().join("elsewhere")).unwrap();
-    symlink(dir.path().join("elsewhere"), at("now a link")).unwrap();
-
-    let mut index = Index::open(&db).unwrap();
-    let changed = |index: &Index| -> BTreeSet<_> {
-        let entries = index.may_have_changed(&root).unwrap().into_iter();
-        entries
-            .map(|entry| entry.path.as_str().to_owned())
-            .collect()
-    };
-    let expected = names[2..].iter().map(|name| name.to_string()).collect();
-    assert_eq!(changed(&index), expected);
-
-    // Once they have been read again, they are known.
-    let longer = DiskEntry {
-        stamp: Stamp::of(&fs::metadata(at("longer")).unwrap()),
-        read_ns: now_ns() + 1_000_000_000,
-        ..entries[2].clone()
-    };
-    index.set_disk(std::slice::from_ref(&longer)).unwrap();
-    index.forget_disk(&path("gone")).unwrap();
-    let left = names[3..].iter().filter(|name| **name != "gone");
-    assert_eq!(changed(&index), left.map(|name| name.to_string()).collect());
-
-    entries[2] = longer;
-    entries.retain(|entry| entry.spelling != "gone");
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    assert_eq!(index.disk().unwrap(), entries);
-}
-
-/// A second write in the same tick of the file system's clock leaves the same time and size.
-#[test]
-fn a_file_read_right_after_it_was_written_is_read_again() {
-    let (dir, _, mut index) = create();
-    let mut entry = tracked(dir.path(), "a.md");
-    let mut check = |written_ns, read_ns| {
-        let file = File::options()
-            .write(true)
-            .open(dir.path().join("a.md"))
-            .unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_nanos(written_ns))
-            .unwrap();
-        entry.stamp = Stamp::of(&file.metadata().unwrap());
-        entry.read_ns = read_ns;
-        index.set_disk(std::slice::from_ref(&entry)).unwrap();
-        !index.may_have_changed(dir.path()).unwrap().is_empty()
-    };
-    const SECOND: u64 = 1_000_000_000;
-    let written = 1_797_249_600 * SECOND + 123_456_789;
-    let at = |ns: u64| i64::try_from(ns).unwrap();
-    assert!(check(written, at(written)));
-    assert!(check(written, at(written + SECOND / 100)));
-    assert!(!check(written, at(written + SECOND / 10)));
-    // Read before it was written, as when the clock was set back.
-    assert!(check(written, at(written - SECOND)));
-    // Some file systems keep only whole seconds.
-    let written = 1_797_249_600 * SECOND;
-    assert!(check(written, at(written + SECOND)));
-    assert!(!check(written, at(written + 3 * SECOND)));
-}
-
-#[test]
-fn unusual_numbers_survive() {
-    let (_dir, _, mut index) = create();
-    let entry = DiskEntry {
-        path: path("a.md"),
-        spelling: "a.md".into(),
+fn what_is_known_of_the_files_survives_a_restart() {
+    let (_dir, db, mut index) = create();
+    assert_eq!(index.files().unwrap(), Files::default());
+    let unusual = DiskEntry {
+        // As on a Mac that keeps names in decomposed form.
+        spelling: "a\u{30a}.md".into(),
         // Two devices wrote the same.
         versions: [0xff, 0].map(|byte| VersionId(Hash([byte; 32]))).into(),
         stamp: Stamp {
@@ -423,22 +322,67 @@ fn unusual_numbers_survive() {
             exec: true,
         },
         read_ns: i64::MAX,
+        ..entry("\u{e5}.md")
     };
-    index.set_disk(std::slice::from_ref(&entry)).unwrap();
-    assert_eq!(index.disk().unwrap(), [entry]);
-    let missing = OpId(Hash([0; 32]));
-    assert!(index.load().unwrap().op(&missing).is_none());
+    let swap = |temp: &str, before| Swap {
+        temp: temp.into(),
+        path: path("b.md"),
+        spelling: "b.md".into(),
+        before,
+        after: vec![VersionId(Hash([7; 32]))],
+    };
+    let swaps = [
+        swap(".mylla~1", Some(entry("b.md"))),
+        swap("b/.mylla~2", None),
+    ];
+    let first = FilesChange {
+        swaps: swaps
+            .iter()
+            .map(|swap| (swap.temp.clone(), Some(swap.clone())))
+            .collect(),
+        root: Some(Some(u64::MAX)),
+        ..change(&[unusual.clone(), entry("b.md"), entry("gone.md")])
+    };
+    let second = FilesChange {
+        entries: [(path("gone.md"), None)].into(),
+        swaps: [(".mylla~1".to_owned(), None)].into(),
+        root: None,
+    };
+    index.save(&[], &first).unwrap();
+    index.save(&[], &second).unwrap();
+    let mut expected = Files::default();
+    expected.apply(first);
+    expected.apply(second);
+    assert_eq!(expected.entries.len(), 2);
+    assert_eq!(index.files().unwrap(), expected);
+    drop(index);
+    assert_eq!(Index::open(&db).unwrap().files().unwrap(), expected);
 }
 
-/// Target T6 in docs/PLAN.md, as far as the index goes: what a restart costs when nothing changed.
+/// Otherwise, after a crash, a change could be in the folder and not in what we know of the file, and
+/// it would be made a second time.
+#[test]
+fn an_op_and_its_file_are_saved_together() {
+    let (_dir, _, mut index) = create();
+    let mut state = index.load().unwrap();
+    let ops = ["1", "2"].map(|text| write(&mut state, &key(0), "a.md", text));
+    let files = change(&[entry("a.md")]);
+    // The op before it is missing.
+    assert!(index.save(&ops[1..], &files).is_err());
+    assert_eq!(index.files().unwrap(), Files::default());
+    index.save(&ops, &files).unwrap();
+    assert_eq!(index.all().unwrap(), ops);
+    assert_eq!(index.files().unwrap().entries.len(), 1);
+}
+
+/// What the index adds to a restart, for target T6 in docs/PLAN.md.
 ///
 /// `cargo test -p mylla --test index -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement"]
-fn warm_start_with_10_000_files() {
+fn a_folder_with_10_000_files() {
     const FILES: usize = 10_000;
-    let (dir, db, mut index) = create();
-    let root = dir.path().join("folder");
+    let (_dir, db, mut index) = create();
     let mut state = index.load().unwrap();
     let (mut ops, mut entries) = (Vec::new(), Vec::new());
     for i in 0..FILES {
@@ -447,7 +391,7 @@ fn warm_start_with_10_000_files() {
         let versions = vec![state.heads(&path(&name))[0].id];
         entries.push(DiskEntry {
             versions,
-            ..tracked(&root, &name)
+            ..entry(&name)
         });
     }
     let time = |what: &str, run: &mut dyn FnMut()| {
@@ -456,9 +400,9 @@ fn warm_start_with_10_000_files() {
         println!("{what}: {:?}", start.elapsed());
         start.elapsed()
     };
-    time("add all ops", &mut || index.append(&ops).unwrap());
-    time("remember all files", &mut || {
-        index.set_disk(&entries).unwrap()
+    let files = change(&entries);
+    time("save all ops and files", &mut || {
+        index.save(&ops, &files).unwrap()
     });
     let one = write(&mut state, &key(0), "one.md", "1");
     time("add one op", &mut || {
@@ -469,10 +413,10 @@ fn warm_start_with_10_000_files() {
     });
     drop(index);
 
-    let warm = time("warm start", &mut || {
+    let warm = time("open", &mut || {
         let index = Index::open(&db).unwrap();
-        assert_eq!(index.load().unwrap().tree(), state.tree());
-        assert_eq!(index.may_have_changed(&root).unwrap(), []);
+        assert_eq!(index.load().unwrap().op_count(), FILES + 1);
+        assert_eq!(index.files().unwrap().entries.len(), FILES);
     });
     assert!(warm < Duration::from_secs(5));
 }

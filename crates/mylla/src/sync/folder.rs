@@ -20,7 +20,7 @@ use mylla_core::{
 use tokio::{
     runtime::Handle,
     select,
-    sync::{mpsc, oneshot, watch},
+    sync::{Mutex, OwnedMutexGuard, mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout_at},
 };
 use tokio_util::{
@@ -47,7 +47,7 @@ const COMMANDS: usize = 64;
 /// first.
 const LEAD: usize = 4;
 /// How long a write waits for ops of this device that a peer has.
-const CATCH_UP: Duration = Duration::from_secs(10);
+pub(crate) const CATCH_UP: Duration = Duration::from_secs(10);
 /// Ops go before all blobs.
 const OPS_FIRST: i32 = Priority::Asked as i32 + 1;
 
@@ -66,6 +66,8 @@ struct Shared {
     changes: watch::Sender<u64>,
     /// When the first write no longer waits for what other devices have.
     write_at: Instant,
+    /// Whoever has this takes care of the files on disk.
+    files: Arc<Mutex<()>>,
     cancel: CancellationToken,
 }
 
@@ -94,9 +96,20 @@ enum Command {
         reply: oneshot::Sender<Result<OpId, DraftError>>,
     },
     View(View),
+    Change(Change),
 }
 
 type View = Box<dyn FnOnce(&Engine<Index>) + Send>;
+type Change = Box<dyn FnOnce(&mut Engine<Index>, Now) -> Result<Vec<Effect>, IndexError> + Send>;
+
+/// When a change of the engine happens.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Now {
+    /// Milliseconds since 1970.
+    pub wall_ms: i64,
+    /// Whether the folder has waited for long enough to learn about its own later ops (decision D8).
+    pub may_write: bool,
+}
 
 impl Folder {
     pub(super) async fn open(
@@ -106,7 +119,10 @@ impl Folder {
     ) -> Result<Self, SyncError> {
         context.cancel = context.cancel.child_token();
         let key = context.key.clone();
-        let load = move || Ok::<_, IndexError>(Engine::new(index.load()?, index, key));
+        let load = move || {
+            let (state, files) = (index.load()?, index.files()?);
+            Ok::<_, IndexError>(Engine::new(state, files, index, key))
+        };
         let engine = context.tasks.spawn_blocking(load).await;
         let engine = engine.map_err(|_| SyncError::Closed)??;
         let (commands, inbox) = mpsc::channel(COMMANDS);
@@ -119,6 +135,7 @@ impl Folder {
             ready: watch::Sender::new(BTreeMap::new()),
             changes: watch::Sender::new(0),
             write_at: Instant::now() + context.first_write_wait,
+            files: Arc::default(),
             cancel: context.cancel.clone(),
         }));
         let driver = Driver {
@@ -167,6 +184,43 @@ impl Folder {
         let view: View = Box::new(move |engine| drop(tx.send(view(engine))));
         self.send(Command::View(view)).await?;
         rx.await.map_err(|_| SyncError::Closed)
+    }
+
+    /// Lets the engine do something that may make ops, or change what it knows of the files on disk.
+    pub(crate) async fn change<T: Send + 'static>(
+        &self,
+        change: impl FnOnce(&mut Engine<Index>, Now) -> Result<(T, Vec<Effect>), IndexError>
+        + Send
+        + 'static,
+    ) -> Result<T, SyncError> {
+        let (tx, rx) = oneshot::channel();
+        let change: Change = Box::new(move |engine, now| {
+            let (result, effects) = change(engine, now)?;
+            let _ = tx.send(result);
+            Ok(effects)
+        });
+        self.send(Command::Change(change)).await?;
+        rx.await.map_err(|_| SyncError::Closed)
+    }
+
+    /// Tells whoever looks at [`changes`](Self::changes) that something has changed which made no op.
+    pub(crate) fn touch(&self) {
+        self.0.changes.send_modify(|n| *n += 1);
+    }
+
+    /// Returns when the folder is closed.
+    pub(crate) async fn closed(&self) {
+        self.0.cancel.cancelled().await;
+    }
+
+    /// When the first write no longer waits for what other devices have.
+    pub(crate) fn write_at(&self) -> Instant {
+        self.0.write_at
+    }
+
+    /// Only one at a time can take care of the files on disk.
+    pub(crate) fn lock_files(&self) -> Option<OwnedMutexGuard<()>> {
+        self.0.files.clone().try_lock_owned().ok()
     }
 
     async fn send(&self, command: Command) -> Result<(), SyncError> {
@@ -340,6 +394,11 @@ impl Folder {
     }
 }
 
+fn wall_ms() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |now| now.as_millis() as i64)
+}
+
 /// Runs the engine on a thread of its own, since the index waits for the disk.
 struct Driver {
     folder: Folder,
@@ -421,9 +480,7 @@ impl Driver {
                 if is_last_try {
                     self.engine.stop_waiting();
                 }
-                let now = SystemTime::now().duration_since(UNIX_EPOCH);
-                let now = now.map_or(0, |now| now.as_millis() as i64);
-                let result = match self.engine.write(now, *write) {
+                let result = match self.engine.write(wall_ms(), *write) {
                     Ok((id, effects)) => {
                         self.run_effects(effects)?;
                         self.folder.0.changes.send_modify(|n| *n += 1);
@@ -434,6 +491,20 @@ impl Driver {
                 };
                 // Whoever asked may have gone.
                 let _ = reply.send(result);
+                Ok(())
+            }
+            Command::Change(change) => {
+                let has_waited = Instant::now() >= self.folder.0.write_at;
+                let now = Now {
+                    wall_ms: wall_ms(),
+                    may_write: has_waited || self.engine.has_heard_from_all(),
+                };
+                let before = self.engine.state().op_count();
+                let effects = change(&mut self.engine, now)?;
+                self.run_effects(effects)?;
+                if self.engine.state().op_count() != before {
+                    self.folder.0.changes.send_modify(|n| *n += 1);
+                }
                 Ok(())
             }
         }

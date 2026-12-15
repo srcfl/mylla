@@ -8,6 +8,7 @@ use common::*;
 use mylla_core::{
     chunk::Content,
     engine::{Effect, Engine, Event, Fetched, Link, MAX_OPS, WINDOW, WriteError, at_a_time},
+    files::{Files, FilesChange},
     id::{DeviceId, OpId},
     member::{MemberSet, Role},
     op::{Author, Op, OpKind, OpStore, SignedOp},
@@ -40,7 +41,7 @@ struct Net {
 impl Node {
     fn new(n: u32, disk: Disk) -> Self {
         Self {
-            engine: Engine::new(disk.load(), disk, key(n)),
+            engine: Engine::new(disk.load(), disk.files.clone(), disk, key(n)),
             fetches: Vec::new(),
             old_fetches: Vec::new(),
             closed: Vec::new(),
@@ -676,12 +677,12 @@ fn nothing_is_sent_if_the_op_cannot_be_stored() {
         fn add_members(&mut self, _: &MemberSet) -> Result<(), &'static str> {
             Ok(())
         }
-        fn append(&mut self, _: &[SignedOp]) -> Result<(), &'static str> {
+        fn save(&mut self, _: &[SignedOp], _: &FilesChange) -> Result<(), &'static str> {
             Err("disk full")
         }
     }
     let engine = || {
-        let mut engine = Engine::new(state(&writers(2)), Full, key(0));
+        let mut engine = Engine::new(state(&writers(2)), Files::default(), Full, key(0));
         engine.step(0, Event::Up(Link(1), key(1).id())).unwrap();
         engine
             .step(0, Event::Msg(Link(1), Msg::Have(BTreeMap::new())))

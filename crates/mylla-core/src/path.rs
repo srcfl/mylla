@@ -1,5 +1,7 @@
 //! File names inside a folder.
 
+use std::borrow::Borrow;
+
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
@@ -27,6 +29,12 @@ impl RelPath {
         &self.0
     }
 
+    /// Whether this is the file `place`, or is in the directory `place`. All files are in the empty one.
+    pub fn is_under(&self, place: &str) -> bool {
+        let rest = self.0.strip_prefix(place);
+        rest.is_some_and(|rest| place.is_empty() || rest.is_empty() || rest.starts_with('/'))
+    }
+
     /// Puts `mark` before the extension, for the name of a conflict copy. If the result would be
     /// too long, the name is cut, and if need be the file goes in a directory further up.
     ///
@@ -46,6 +54,13 @@ impl RelPath {
         let stem = &stem[..stem.floor_char_boundary(room)];
         let slash = if dir.is_empty() { "" } else { "/" };
         Self(format!("{dir}{slash}{stem}{mark}{ext}"))
+    }
+}
+
+/// For looking up names in a map. Both are compared byte by byte.
+impl Borrow<str> for RelPath {
+    fn borrow(&self) -> &str {
+        &self.0
     }
 }
 

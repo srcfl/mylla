@@ -41,6 +41,10 @@ pub struct Version {
     /// One more than the greatest depth of the parents. Unlike the lamport time of an op, it
     /// follows from the id.
     pub depth: u64,
+    /// The order in which a merge puts two versions: the lamport time and the writer of the op. Two
+    /// devices can do the same merge at different lamport times, so for a merge it follows from the
+    /// parents instead.
+    pub order: (u64, DeviceId),
     /// The ops that made this version. One, unless several devices did the same merge.
     pub ops: BTreeSet<OpId>,
 }
@@ -387,21 +391,7 @@ impl FolderState {
         wall_ms: i64,
         write: LocalWrite,
     ) -> Result<Op, DraftError> {
-        if !self.members.is_writer(writer) {
-            return Err(DraftError::NotAWriter);
-        }
-        let mut tips = self.logs.get(&writer).into_iter().flat_map(|log| &log.tips);
-        let last = tips.next();
-        if tips.next().is_some() {
-            return Err(DraftError::Forked);
-        }
-        let mut waiting = self.held.values();
-        let dropped = self.dropped.get(&writer);
-        if waiting.any(|(_, pending)| pending.op.writer == writer)
-            || dropped.is_some_and(|tip| !self.ops.contains_key(&tip.op))
-        {
-            return Err(DraftError::Behind);
-        }
+        let last = self.last_op(writer)?;
         let mut parents = BTreeSet::new();
         for base in &write.base {
             let version = self.versions.get(base);
@@ -434,6 +424,26 @@ impl FolderState {
             // All other ops that it names were just looked up.
             Err(Refused::Held(_)) => Err(OpError::BadRestore.into()),
         }
+    }
+
+    /// The last op of a device that can go on with its log.
+    pub(crate) fn last_op(&self, writer: DeviceId) -> Result<Option<Tip>, DraftError> {
+        if !self.members.is_writer(writer) {
+            return Err(DraftError::NotAWriter);
+        }
+        let mut tips = self.logs.get(&writer).into_iter().flat_map(|log| &log.tips);
+        let last = tips.next();
+        if tips.next().is_some() {
+            return Err(DraftError::Forked);
+        }
+        let mut waiting = self.held.values();
+        let dropped = self.dropped.get(&writer);
+        if waiting.any(|(_, pending)| pending.op.writer == writer)
+            || dropped.is_some_and(|tip| !self.ops.contains_key(&tip.op))
+        {
+            return Err(DraftError::Behind);
+        }
+        Ok(last.copied())
     }
 
     /// Checks an op against the ones it builds on.
@@ -650,15 +660,20 @@ impl FolderState {
     ) -> Version {
         let parents: Vec<_> = self.replaced(op, path).into_iter().collect();
         let depths = parents.iter().map(|parent| self.versions[parent].depth);
-        let by = match op.kind {
-            OpKind::Merge { .. } => None,
-            _ => Some(id),
+        let orders = parents.iter().map(|parent| self.versions[parent].order.0);
+        let (by, order) = match op.kind {
+            OpKind::Merge { .. } => {
+                let latest = orders.max().unwrap_or(0);
+                (None, (latest + 1, DeviceId([0; 32])))
+            }
+            _ => (Some(id), (op.lamport, op.writer)),
         };
         Version {
             id: VersionId::of(path, content, &parents, by),
             path: path.clone(),
             content: content.copied(),
             depth: 1 + depths.max().unwrap_or(0),
+            order,
             parents,
             ops: BTreeSet::new(),
         }
@@ -771,6 +786,15 @@ impl FolderState {
 
     pub(crate) fn ops(&self) -> impl Iterator<Item = OpId> {
         self.ops.keys().copied()
+    }
+
+    pub fn op_count(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// The version that an op left at the last path that it changed. For a move, that is the new one.
+    pub(crate) fn made(&self, id: &OpId) -> VersionId {
+        *self.ops[id].made.last().expect("every op makes a version")
     }
 
     pub fn op(&self, id: &OpId) -> Option<&Op> {
