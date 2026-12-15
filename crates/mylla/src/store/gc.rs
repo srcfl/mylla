@@ -7,7 +7,7 @@
 //! named by no file until it returns.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeSet, HashSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -17,7 +17,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use mylla_core::{
-    chunk::{Content, Part, Walk},
+    chunk::{Content, Part, read_node},
     id::Hash,
 };
 use tokio::{
@@ -52,8 +52,8 @@ pub struct Gc {
     gate: Arc<RwLock<()>>,
     /// Imports that have not returned yet.
     importing: AtomicUsize,
-    /// Content that was imported, and when.
-    pins: Mutex<BTreeMap<Content, Instant>>,
+    /// Content that was imported, and when, the oldest first.
+    pins: Mutex<VecDeque<(Instant, Content)>>,
     /// Blobs of purged files that no file that stays has.
     refused: Mutex<HashSet<Hash>>,
     /// Told when an import failed, so that a collection can free what it stored.
@@ -98,13 +98,16 @@ impl Gc {
         Importing(self)
     }
 
-    /// Keeps imported content for a while, for the op that will name it.
+    /// Keeps imported content for a while, for the op that will name it. What is older goes now, so
+    /// that a program that writes in a loop grows this only by what it imports in [`PIN`].
     pub(crate) fn pin(&self, content: Content) {
         let content = Content {
             exec: false,
             ..content
         };
-        lock(&self.pins).insert(content, Instant::now());
+        let mut pins = lock(&self.pins);
+        expire(&mut pins);
+        pins.push_back((Instant::now(), content));
     }
 
     /// Notes that an import failed, and that what it stored can go.
@@ -161,52 +164,104 @@ impl Gc {
         let Plan { mut keep, purged } = planner().await?;
         {
             let mut pins = lock(&self.pins);
-            pins.retain(|_, at| at.elapsed() < PIN);
-            keep.extend(pins.keys().filter(|content| !purged.contains(content)));
+            expire(&mut pins);
+            let pinned = pins.iter().map(|(_, content)| content);
+            keep.extend(pinned.filter(|content| !purged.contains(content)));
         }
-        let mut live = HashSet::new();
+        let mut live = Marks::default();
         for content in &keep {
             mark(store, content, &mut live).await?;
         }
-        let mut gone = HashSet::new();
+        let mut gone = Marks::default();
         for content in &purged {
             mark(store, content, &mut gone).await?;
         }
-        gone.retain(|id| !live.contains(id));
-        *lock(&self.refused) = gone;
-        Ok(live)
+        gone.blobs.retain(|id| !live.blobs.contains(id));
+        *lock(&self.refused) = gone.blobs;
+        Ok(live.blobs)
     }
 }
 
-/// Adds the blobs of a file that are here to `live`: each node of its tree, and each chunk below a
-/// node that is here. A node that is not here, or damaged, is kept, and what is below it cannot be
-/// known. A node that is named again is looked at once, so the work follows the size of the store,
-/// not the size that the record claims (decision D13).
-pub(crate) async fn mark<S: ContentStore + ?Sized>(
+/// Forgets what was imported longer than [`PIN`] ago.
+fn expire(pins: &mut VecDeque<(Instant, Content)>) {
+    while pins.front().is_some_and(|(at, _)| at.elapsed() >= PIN) {
+        pins.pop_front();
+    }
+}
+
+/// What a collection has marked.
+#[derive(Default)]
+struct Marks {
+    /// The blobs to keep.
+    blobs: HashSet<Hash>,
+    /// The nodes that are read, or were: each once.
+    nodes: HashSet<Hash>,
+}
+
+/// Marks the blobs of a file that are here: each node of its tree, and all that a node that is here
+/// names. A node that is not here, or damaged, is kept, and what is below it cannot be known.
+///
+/// What a node names follows from its own bytes, not from the size in the record or from the tree
+/// that named it, so each node is read once whichever files name it, and the work follows the size
+/// of the store, not the size that a record claims (decision D13). A record whose size its tree does
+/// not fit, which any op can carry, thus marks no less than the right one, and a tree that names a
+/// node of another file as a chunk does not keep what is below that node from being marked.
+async fn mark<S: ContentStore + ?Sized>(
     store: &S,
     content: &Content,
-    live: &mut HashSet<Hash>,
+    marks: &mut Marks,
 ) -> Result<()> {
-    let Ok(mut walk) = Walk::new(content) else {
+    if content.size == 0 || content.check().is_err() {
         return Ok(());
-    };
-    while let Some(part) = walk.next_part() {
-        let id = part.id();
-        if !live.insert(id) && matches!(part, Part::Node(_)) {
-            walk.leave();
+    }
+    let mut todo = Vec::new();
+    if marks.nodes.insert(content.tree) {
+        todo.push(content.tree);
+    }
+    while let Some(id) = todo.pop() {
+        marks.blobs.insert(id);
+        let node = match get(store, Part::Node(id)).await {
+            Ok(Some(node)) => node,
+            Ok(None) | Err(StoreError::Content(_)) => continue,
+            Err(error) => return Err(error),
+        };
+        let Some((level, ids)) = read_node(&node) else {
             continue;
-        }
-        if let Part::Node(_) = part {
-            let node = match get(store, part).await {
-                Ok(node) => node,
-                Err(StoreError::Content(_)) => None,
-                Err(error) => return Err(error),
-            };
-            // A tree that cannot be the file's has nothing more to keep.
-            if node.is_none_or(|node| walk.enter(node).is_err()) {
-                walk.leave();
+        };
+        for id in ids {
+            match level {
+                0 => {
+                    marks.blobs.insert(id);
+                }
+                _ if marks.nodes.insert(id) => todo.push(id),
+                _ => {}
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a collection, what was imported an hour ago goes all the same.
+    #[tokio::test(start_paused = true)]
+    async fn pins_expire_as_new_ones_come() {
+        let gc = Gc::default();
+        let content = |n: u8| Content {
+            size: 1,
+            exec: false,
+            tree: Hash([n; 32]),
+            root: Hash([n; 32]),
+        };
+        for n in 0..100 {
+            gc.pin(content(n));
+        }
+        tokio::time::advance(PIN).await;
+        gc.pin(content(100));
+        let pins = lock(&gc.pins);
+        let pinned: Vec<_> = pins.iter().map(|(_, content)| *content).collect();
+        assert_eq!(pinned, [content(100)]);
+    }
 }

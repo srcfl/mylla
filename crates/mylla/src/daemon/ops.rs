@@ -751,6 +751,12 @@ impl Daemon {
             let content = version.content.ok_or_else(|| {
                 ApiError::invalid(format!("{n} is a deletion, which has no content"))
             })?;
+            // A purge refuses its content everywhere, for good, and the empty file has no bytes.
+            if content.size == 0 {
+                return Err(ApiError::invalid(format!(
+                    "{n} is an empty file, which has nothing to purge"
+                )));
+            }
             if state.is_purged(&content) {
                 return Err(ApiError::conflict(format!("{n} is purged already")));
             }

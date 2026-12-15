@@ -31,7 +31,7 @@ use mylla::{
     sync::{Folder, Node, Scrubbed, SyncError},
 };
 use mylla_core::{
-    chunk::{Content, ContentError, MAX_CHUNK, Part, Walk},
+    chunk::{Content, ContentError, MAX_CHUNK, MIN_CHUNK, Part, Walk, read_node},
     engine::Engine,
     id::{DeviceId, FolderId, Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
@@ -938,7 +938,9 @@ async fn a_chunk_that_was_damaged_on_disk_is_fetched_again() {
     let blobs = fs::read_dir(dir.path().join("blobs/data")).unwrap();
     let mut damaged = 0;
     for blob in blobs.map(|file| file.unwrap().path()) {
-        if blob.extension().unwrap() == "data" && damaged < 3 {
+        // Chunks, not the nodes of the tree, which are files as well.
+        let is_chunk = fs::metadata(&blob).unwrap().len() >= MIN_CHUNK as u64;
+        if blob.extension().unwrap() == "data" && is_chunk && damaged < 3 {
             let mut chunk = fs::read(&blob).unwrap();
             chunk[10_000] ^= 1;
             fs::write(&blob, chunk).unwrap();
@@ -2077,6 +2079,26 @@ async fn a_purged_secret_is_gone_from_every_device() {
     assert_eq!(b.store.count().1, 0);
 }
 
+/// An old version that this device no longer keeps comes again when someone asks for it, as a
+/// restore does, and a collection before the restore names it does not take it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_version_that_came_again_stays_until_it_is_used() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    a.knows(&b);
+    let old = noise("old", 300_000);
+    a.write("a.md", &old).await.unwrap();
+    a.write("a.md", b"new").await.unwrap();
+    synced(&[&a, &b], 2).await;
+    let content = a.import(&old).await;
+    // Only the heads are kept.
+    b.folder.collect(Some(i64::MAX)).await.unwrap();
+    assert!(b.store.read(&content, u64::MAX).await.is_err());
+    b.folder.repair(&content).await.unwrap();
+    b.folder.collect(Some(i64::MAX)).await.unwrap();
+    a.close().await;
+    assert_eq!(b.store.read(&content, u64::MAX).await.unwrap(), old);
+}
+
 /// A power cut right after the store closed: the files of the newest blobs never reached the disk,
 /// and iroh-blobs cannot tell (docs/PLAN.md, 5.5). The index syncs each write, so no acknowledged
 /// write is lost (D8), and a scrub fetches what was lost from a peer.
@@ -2133,7 +2155,9 @@ async fn after_a_power_cut_a_scrub_fetches_what_was_lost() {
         assert!(a.store.read(content, u64::MAX).await.is_err());
     }
     a.knows(&b);
-    a.can_ask().await;
+    // A damaged node is found at the start, and fetched as any missing blob is. A damaged chunk is
+    // not: only the scrub reads it.
+    synced(&[&a, &b], 7).await;
     let scrubbed = a.folder.scrub(u64::MAX).await.unwrap();
     assert_eq!(
         (scrubbed.sound, scrubbed.repaired, scrubbed.damaged),
@@ -2153,4 +2177,70 @@ async fn after_a_power_cut_a_scrub_fetches_what_was_lost() {
     assert_eq!(b.store.count().0, 0, "{asked} asked before");
     assert!(scrubbed.bytes >= 3 * 200_000 + 4 * 300_000);
     let _: Scrubbed = scrubbed;
+}
+
+/// A writer's tree can name a node of another file as a chunk. A scrub that read it as a chunk has
+/// not looked at what is below it, so damage there in the other file must still be found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scrub_looks_below_a_node_that_another_tree_names_as_a_chunk() {
+    let b = Device::new(1, &[1, 7]).await;
+    let data = noise("scrubbed", 3_000_000);
+    let real = b.import(&data).await;
+    let filler = b.import(b"filler").await;
+    let node_below = async |id: Hash| {
+        let node = b.store.get(id, u64::MAX).await.unwrap().unwrap();
+        let (level, mut ids) = read_node(&node).unwrap();
+        (level, ids.next().unwrap())
+    };
+    let (1, node) = node_below(real.tree).await else {
+        panic!("a file of 3 MB has two levels");
+    };
+    let (0, chunk) = node_below(node).await else {
+        panic!("the level below lists chunks");
+    };
+    let tree: Vec<u8> = [0].into_iter().chain(node.0).collect();
+    let other = Content {
+        size: MIN_CHUNK as u64,
+        exec: false,
+        tree: b.store.put(tree.into()).await.unwrap(),
+        root: Hash::of(b"a tree of one chunk, which is a node"),
+    };
+    // By device 7: the other file is an older version at a path that comes first.
+    let (genesis, key) = (genesis("notes"), key(7));
+    let mut state = FolderState::new(genesis.clone());
+    state.add_members(members(&genesis, &[7]));
+    let mut ops = Vec::new();
+    for (at, content) in [("a.md", other), ("a.md", filler), ("b.md", real)] {
+        let base = state.heads(&path(at)).iter().map(|head| head.id).collect();
+        let kind = OpKind::Put {
+            path: path(at),
+            content,
+        };
+        let op = key.sign(
+            &state
+                .draft(key.id(), 0, local_write(7, kind, base))
+                .unwrap(),
+        );
+        state.admit(op.clone());
+        ops.push(op);
+    }
+    let (endpoint, connection) = connect_with(7, &b, QuicTransportConfig::builder()).await;
+    let (mut to, _from) = join(&connection, &b.folder).await;
+    send(&mut to, &Msg::Ops(ops)).await;
+    let all_here = async |b: &Device| {
+        let all = move |engine: &Engine<Index>| [other, filler, real].iter().all(|c| engine.has(c));
+        b.folder.view(all).await.unwrap()
+    };
+    until("all is here", async || all_here(&b).await).await;
+    drop((connection, endpoint));
+
+    let dir = b.close().await;
+    let file = dir.path().join("blobs/data").join(format!("{chunk}.data"));
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[10_000] ^= 1;
+    fs::write(&file, bytes).unwrap();
+    let b = Device::open(1, dir).await;
+    until("all is here again", async || all_here(&b).await).await;
+    let scrubbed = b.folder.scrub(u64::MAX).await.unwrap();
+    assert_eq!(scrubbed.damaged, [real]);
 }

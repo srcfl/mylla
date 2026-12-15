@@ -443,6 +443,10 @@ impl Folder {
     /// Goes on for as long as anything comes. A device that does not answer holds this up for 10 to
     /// 20 seconds. A file that does not fit on the disk of the store fails with
     /// [`NoRoom`](StoreError::NoRoom), unless all of it is here.
+    ///
+    /// The file is kept for [`PIN`](crate::store::PIN), as an import is, also if this device no
+    /// longer keeps it: so a collection does not take it before whoever asked can use it, such as a
+    /// restore that names it.
     pub async fn repair(&self, content: &Content) -> Result<(), SyncError> {
         // It must not come back (spec §4.8).
         let it = *content;
@@ -451,6 +455,9 @@ impl Folder {
             .await?
         {
             return Err(SyncError::Purged);
+        }
+        if let Some(gc) = self.0.store.gc() {
+            gc.pin(*content);
         }
         let writers = BTreeSet::new();
         let fetched = self.fetch(content, true, Priority::Asked, &writers);

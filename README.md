@@ -120,14 +120,14 @@ On the new device: `mylla pair 42-otter-pencil-violin ~/notes`, or without a dir
 | `mylla blame <path> [<version>]` | Each line with the agent and version that wrote it |
 | `mylla diff <path> [<from>] [<to>]` | A unified diff, by default of the last change |
 | `mylla restore <path>@<version> [--why ...]` | Makes an old version current, as a new version |
-| `mylla purge <path>@<version> [--why ...]` | Only on the folder's owner: deletes the content of an old version on every device, for good, such as a secret written by mistake. No file may show it now. The log keeps that it was purged, by whom and why |
+| `mylla purge <path>@<version> [--why ...]` | Only on the folder's owner: deletes the content of an old version on every device, for good, such as a secret written by mistake. No file may show it now, and it cannot be the empty file. Parts that a version that is still kept shares with it stay, so purge a later version that still has the secret too, and rotate a leaked secret all the same. The log keeps that it was purged, by whom and why |
 | `mylla passkey register\|login\|list\|remove` | Passkeys of the person on this device: see above |
 | `mylla login` | Signs in to Myllra in the browser, as the alternative to a passkey |
 | `mylla pair --folder <name> [--reader] [--no-passkey] [--yes]` | On a member: shows a one-time code that lets one device join |
 | `mylla pair <code> [<dir>] [--existing]` | On the new device: joins with the code, as `join` does with a ticket |
 | `mylla mcp` | The agent API as MCP tools on standard input and output |
 
-**Old content.** Every device keeps what each file shows now, and each version that was replaced less than 90 days ago (`retention_days` in the config, or in a folder's `folder.toml`; 0 keeps everything). Who changed what, and why, is kept for ever. `log` marks a version whose content was purged, or is older than this device keeps; `diff` and `restore` then say `gone`, unless a device that keeps more, such as a seed, can send it. Once a day, each device reads what it keeps, slowly, and fetches what is damaged again from the others.
+**Old content.** Every device keeps what each file shows now, and each older version until 90 days after the last change that replaced it, by the clock of the device that made that change (`retention_days` in the config, or in a folder's `folder.toml`; 0 keeps everything). Who changed what, and why, is kept for ever. `log` marks a version whose content was purged, or is older than this device keeps; `diff` and `restore` then say `gone`, unless a device that keeps more, such as a seed, can send it. Once a day, each device reads what it keeps, slowly, and fetches what is damaged again from the others.
 
 A path is a path on disk, or a path in the folder with `--folder <name>`. A version is `v1`, `v2` and so on, as `log` numbers them, or the start of an id. With `--json`, the output is for scripts. File names, reasons and agent names from others are escaped, so they cannot move the cursor or fake a line.
 

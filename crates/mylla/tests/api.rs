@@ -1443,12 +1443,12 @@ async fn history_is_one_command_away() {
 }
 
 /// Spec §4.8: the owner purges a version that was written by mistake. It stays in the log as
-/// purged, nothing shows it again, and nobody can write it again.
+/// purged, nothing shows it again, nobody can write it again, and the daemon deletes its bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_purged_version_stays_in_the_log_and_is_gone() {
     let a = Device::start("alice", None).await;
     a.share(None).await;
-    for text in ["private\n", "clean\n"] {
+    for text in ["private 9f3e1a\n", "clean\n"] {
         let reply = a.client.write(&write("notes.md", text, "s")).await.unwrap();
         assert_eq!(reply.outcome, Outcome::Written);
     }
@@ -1461,10 +1461,19 @@ async fn a_purged_version_stays_in_the_log_and_is_gone() {
     };
     let error = a.client.purge(&purge("v2")).await.unwrap_err();
     assert_eq!(error.code(), "conflict");
+    let secret = b"private 9f3e1a";
+    assert!(!holding(&a.home(), secret).is_empty());
     let reply = a.client.purge(&purge("v1")).await.unwrap();
     assert_eq!(reply.path, "notes.md");
     let error = a.client.purge(&purge("v1")).await.unwrap_err();
     assert_eq!(error.code(), "conflict");
+    // The purge starts a collection, long before the first one that the daemon makes anyway.
+    let gone = until("the purged bytes are gone from the disk", || async {
+        holding(&a.home(), secret).is_empty()
+    });
+    tokio::time::timeout(Duration::from_secs(20), gone)
+        .await
+        .unwrap();
 
     let log = a.client.log(&target("notes.md")).await.unwrap();
     let entries: Vec<_> = log
@@ -1505,11 +1514,49 @@ async fn a_purged_version_stays_in_the_log_and_is_gone() {
         version: Some("v1".into()),
     };
     assert_eq!(a.client.blame(&blame).await.unwrap_err().code(), "gone");
-    let again = a.client.write(&write("other.md", "private\n", "s")).await;
+    let again = a
+        .client
+        .write(&write("other.md", "private 9f3e1a\n", "s"))
+        .await;
     assert_eq!(again.unwrap_err().code(), "gone");
     assert_eq!(
         content(&a.client, "notes.md").await.as_deref(),
         Some("clean\n")
     );
+
+    // An empty file has nothing to purge, and the purge would refuse every empty file for good.
+    for text in ["", "x"] {
+        a.client.write(&write("empty.md", text, "s")).await.unwrap();
+    }
+    let empty = PurgeRequest {
+        target: target("empty.md"),
+        ..purge("v1")
+    };
+    assert_eq!(a.client.purge(&empty).await.unwrap_err().code(), "invalid");
+    let reply = a
+        .client
+        .write(&write("__init__.py", "", "s"))
+        .await
+        .unwrap();
+    assert_eq!(reply.outcome, Outcome::Written);
     a.stop().await;
+}
+
+/// The files under `dir` that have these bytes in them.
+fn holding(dir: &Path, bytes: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            true => found.extend(holding(&path, bytes)),
+            false => {
+                // A file that goes meanwhile holds nothing.
+                let data = fs::read(&path).unwrap_or_default();
+                if data.windows(bytes.len()).any(|window| window == bytes) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
 }

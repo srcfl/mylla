@@ -150,9 +150,9 @@ pub struct FolderState {
     logs: BTreeMap<DeviceId, Log>,
     versions: BTreeMap<VersionId, Version>,
     pub(crate) paths: BTreeMap<RelPath, PathState>,
-    /// When each version that another builds on was replaced: the earliest wall time of the ops that
-    /// build on it. Only for retention, which each device decides for itself (spec §4.8).
-    replaced: BTreeMap<VersionId, i64>,
+    /// The ops that build on each version, also those that do not count. Only for retention, which
+    /// each device decides for itself (spec §4.8).
+    replaced_by: BTreeMap<VersionId, BTreeSet<OpId>>,
     /// The content that the owner purged, without the executable bit, with the ops that did it.
     purged: BTreeMap<Content, BTreeSet<OpId>>,
     /// The ops that do not count, since their device could no longer write.
@@ -232,7 +232,7 @@ impl FolderState {
             logs: BTreeMap::new(),
             versions: BTreeMap::new(),
             paths: BTreeMap::new(),
-            replaced: BTreeMap::new(),
+            replaced_by: BTreeMap::new(),
             purged: BTreeMap::new(),
             void: BTreeSet::new(),
             held: BTreeMap::new(),
@@ -816,10 +816,8 @@ impl FolderState {
 
     fn add_version(&mut self, op: OpId, version: Version, counts: bool) {
         let (id, path) = (version.id, version.path.clone());
-        let wall_ms = self.ops[&op].op.wall_ms;
         for parent in &version.parents {
-            let at = self.replaced.entry(*parent).or_insert(wall_ms);
-            *at = wall_ms.min(*at);
+            self.replaced_by.entry(*parent).or_default().insert(op);
         }
         let is_new = !self.versions.contains_key(&id);
         let counted = !is_new && self.counts(&id);
@@ -847,7 +845,7 @@ impl FolderState {
     }
 
     /// Whether any op that made this version counts.
-    fn counts(&self, version: &VersionId) -> bool {
+    pub(crate) fn counts(&self, version: &VersionId) -> bool {
         let ops = &self.versions[version].ops;
         ops.iter().any(|op| !self.is_void(op))
     }
@@ -958,22 +956,31 @@ impl FolderState {
     /// Whether a device keeps the content of this version, if it keeps all content that was replaced
     /// at `cutoff` (milliseconds since 1970) or later. With `None`, it keeps all content.
     ///
-    /// The content of every head is kept, and the content of no purged version. A version counts as
-    /// replaced at the wall time of the first op that builds on it, as its writer's clock had it.
+    /// The content of every head is kept, and the content of no purged version, nor of one that only
+    /// ops that do not count made. A version counts as replaced at the latest wall time of the ops
+    /// that count and build on it, as their writers' clocks had it, but never before the op that
+    /// made it. So no clock that is behind can make a version go sooner than another device's op
+    /// replaced it, or than its own writer wrote it.
     pub fn is_kept(&self, version: &Version, cutoff: Option<i64>) -> bool {
         let Some(content) = &version.content else {
             return false;
         };
-        if self.is_purged(content) {
+        if self.is_purged(content) || !self.counts(&version.id) {
             return false;
         }
+        let Some(cutoff) = cutoff else {
+            return true;
+        };
         let is_head = |state: &PathState| state.heads.contains(&version.id);
-        match (cutoff, self.replaced.get(&version.id)) {
-            (None, _) | (_, None) => true,
-            (Some(cutoff), Some(at)) => {
-                *at >= cutoff || self.paths.get(&version.path).is_some_and(is_head)
-            }
-        }
+        self.replaced_at(version) >= cutoff || self.paths.get(&version.path).is_some_and(is_head)
+    }
+
+    /// When a version that counts was replaced, for retention (see [`is_kept`](Self::is_kept)).
+    fn replaced_at(&self, version: &Version) -> i64 {
+        let by = self.replaced_by.get(&version.id).into_iter().flatten();
+        let ops = version.ops.iter().chain(by).filter(|op| !self.is_void(op));
+        let times = ops.map(|op| self.ops[op].op.wall_ms);
+        times.max().unwrap_or(i64::MAX)
     }
 
     /// The contents of all versions that a device keeps, without the executable bit (see

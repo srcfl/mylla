@@ -328,9 +328,12 @@ impl<S: OpStore> Engine<S> {
     }
 
     /// Whether the content of this version is gone from this device for good, or until a peer has it
-    /// again: it was replaced before the cutoff, or purged.
+    /// again: it was replaced before the cutoff, or purged. Not for a version that only ops that do
+    /// not count made, whose content no device fetches in the first place.
     pub fn is_collected(&self, version: &crate::state::Version) -> bool {
-        version.content.is_some() && !self.state.is_kept(version, self.cutoff)
+        version.content.is_some()
+            && self.state.counts(&version.id)
+            && !self.state.is_kept(version, self.cutoff)
     }
 
     /// Notes that some content is not kept.

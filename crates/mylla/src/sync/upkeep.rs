@@ -58,24 +58,35 @@ impl Folder {
 
     /// Reads each blob that this device keeps and has, at most `rate` bytes a second, and checks
     /// it against its id. A file with a blob that is damaged or missing is fetched again from the
-    /// connected devices. Each blob is read once, also if many files have it.
+    /// connected devices. Each blob is read once, also if many files have it, unless one file's tree
+    /// names it as a chunk and another's as a node.
     ///
     /// iroh-blobs notices a blob that a power cut damaged only if the cut came while the store was
     /// open. This finds the others, and those that a disk damaged on its own.
     pub async fn scrub(&self, rate: u64) -> Result<Scrubbed, SyncError> {
         let contents = self.view(Engine::kept_here).await?;
+        // Blobs that were read and found sound: chunks, and nodes with all that is below them. A
+        // tree can name a node as a chunk, so which of the two is part of it.
         let (mut scrubbed, mut seen, mut owed) = (Scrubbed::default(), HashSet::new(), 0);
+        let remember = |seen: &mut HashSet<(Hash, bool)>, part| {
+            if seen.len() >= MAX_SEEN {
+                seen.clear();
+            }
+            seen.insert(part);
+        };
         for content in contents {
             let Ok(mut walk) = Walk::new(&content) else {
                 continue;
             };
-            let mut is_sound = true;
+            // The nodes that this walk went into. Each stands for all below it once the walk has
+            // gone through all of that, and found it sound.
+            let (mut is_sound, mut fits, mut entered) = (true, true, HashSet::new());
             while let Some(part) = walk.next_part() {
                 if self.is_closed() {
                     return Err(SyncError::Closed);
                 }
                 let (id, is_node) = (part.id(), matches!(part, Part::Node(_)));
-                if seen.contains(&id) {
+                if seen.contains(&(id, is_node)) || is_node && entered.contains(&id) {
                     if is_node {
                         walk.leave();
                     }
@@ -97,16 +108,23 @@ impl Folder {
                 scrubbed.blobs += 1;
                 scrubbed.bytes += blob.len() as u64;
                 owed += blob.len() as u64;
-                if seen.len() >= MAX_SEEN {
-                    seen.clear();
-                }
-                seen.insert(id);
-                if is_node && walk.enter(blob).is_err() {
+                if !is_node {
+                    remember(&mut seen, (id, false));
+                } else if walk.enter(blob).is_err() {
+                    // The record's fault, which no copy mends. What is below is not looked at.
+                    fits = false;
                     walk.leave();
+                } else if entered.len() < MAX_SEEN {
+                    entered.insert(id);
                 }
                 if owed >= SLEEP_AFTER {
                     sleep(Duration::from_secs_f64(owed as f64 / rate.max(1) as f64)).await;
                     owed = 0;
+                }
+            }
+            if is_sound && fits {
+                for id in entered {
+                    remember(&mut seen, (id, true));
                 }
             }
             // A collection meanwhile may have taken what is no longer kept.

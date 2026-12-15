@@ -67,11 +67,14 @@ fn node(level: u8, ids: &[Hash]) -> Bytes {
 }
 
 /// The files in which iroh-blobs keeps the blobs over 16 KiB.
-fn blob_files(dir: &Path) -> Vec<PathBuf> {
+/// The files of the chunks of 16 KiB or more. Every blob is a file of its own, but the nodes of
+/// the trees are smaller, and so may be the last chunk of a file.
+fn chunk_files(dir: &Path) -> Vec<PathBuf> {
     fs::read_dir(dir.join("data"))
         .unwrap()
         .map(|file| file.unwrap().path())
         .filter(|path| path.extension().unwrap() == "data")
+        .filter(|path| fs::metadata(path).unwrap().len() >= MIN_CHUNK as u64)
         .collect()
 }
 
@@ -501,7 +504,7 @@ async fn a_damaged_chunk_is_named_and_repaired() {
     let content = import(&store, &data).await.unwrap();
     store.close().await.unwrap();
 
-    let path = &blob_files(dir.path())[0];
+    let path = &chunk_files(dir.path())[0];
     let chunk = fs::read(path).unwrap();
     let mut damaged = chunk.clone();
     damaged[10_000] ^= 1;
@@ -532,7 +535,7 @@ async fn a_repaired_blob_can_be_read_at_once() {
         store.put(blob.clone()).await.unwrap();
     }
     store.close().await.unwrap();
-    for path in blob_files(dir.path()) {
+    for path in chunk_files(dir.path()) {
         fs::write(path, [0; 20_000]).unwrap();
     }
 
@@ -612,7 +615,7 @@ async fn a_damaged_node_is_missing() {
     }
 }
 
-/// The same in a real store, where a node is kept in the database rather than in a file of its own.
+/// The same in a real store, where a node is a file of its own, as every blob is.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_was_damaged_on_disk_is_missing() {
     let dir = tempfile::tempdir().unwrap();
@@ -622,19 +625,14 @@ async fn a_node_that_was_damaged_on_disk_is_missing() {
     let root = nodes(&store, &content).await.remove(0);
     store.close().await.unwrap();
 
-    // Two of its ids in a row are in no other blob. The database does not check what it holds, and
-    // may have older copies of the page, which do no harm.
-    let path = dir.path().join("blobs.db");
-    let mut db = fs::read(&path).unwrap();
-    let ids = &root[1..65];
-    let places: Vec<_> = (0..db.len() - 64)
-        .filter(|at| &db[*at..at + 64] == ids)
-        .collect();
-    assert!(!places.is_empty(), "the node is in the database");
-    for at in places {
-        db[at + 10] ^= 1;
-    }
-    fs::write(&path, db).unwrap();
+    let path = dir
+        .path()
+        .join("data")
+        .join(format!("{}.data", content.tree));
+    let mut node = fs::read(&path).unwrap();
+    assert_eq!(node, root);
+    node[10] ^= 1;
+    fs::write(&path, node).unwrap();
 
     let store = IrohStore::open(dir.path()).await.unwrap();
     let error = store.get(content.tree, u64::MAX).await.unwrap_err();
@@ -725,7 +723,7 @@ async fn a_chunk_lost_in_a_power_cut_is_missing() {
 
     let crashed = crash(dir.path());
     reboot(crashed.path());
-    let path = &blob_files(crashed.path())[0];
+    let path = &chunk_files(crashed.path())[0];
     let chunk = fs::read(path).unwrap();
     fs::write(path, &chunk[..10_000]).unwrap();
 

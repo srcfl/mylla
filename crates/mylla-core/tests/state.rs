@@ -1468,4 +1468,92 @@ mod purge {
         assert_eq!(kept(Some(50)), ["2", "3", "never replaced"].into());
         assert_eq!(kept(Some(1000)), ["3", "never replaced"].into());
     }
+
+    /// A writer whose clock is behind does not make what it replaces go sooner, on any device.
+    #[test]
+    fn a_clock_that_is_behind_does_not_shorten_retention() {
+        let [mut a, mut b] = [0, 1].map(|n| Device::new(n, &writers(2)));
+        let first = a.write(put("a.md", "1"));
+        b.take([&first]);
+        b.now = NOON - 365 * DAY;
+        let second = b.write(put("a.md", "2"));
+        a.take([&second]);
+        for state in [&a.state, &b.state] {
+            assert!(state.kept(Some(NOON - 90 * DAY)).contains(&content("1")));
+            // It was replaced when it was written, as far as anyone can tell.
+            assert!(state.kept(Some(NOON)).contains(&content("1")));
+            assert!(!state.kept(Some(NOON + 1)).contains(&content("1")));
+        }
+    }
+
+    /// The ops of a reader or of a removed device do not count, so they neither say when content
+    /// was replaced nor add content to keep.
+    #[test]
+    fn ops_that_do_not_count_change_nothing_that_is_kept() {
+        let mut members = writers(1);
+        members.bind(key(1).id(), member(1, Role::Reader(None)));
+        let mut a = Device::new(0, &members);
+        let first = a.write(put("a.md", "1"));
+        // It thinks that it may write, and that it is 1970.
+        let mut reader = Device::new(1, &writers(2));
+        reader.take([&first]);
+        reader.now = 0;
+        let real = content("real");
+        let wrong = mylla_core::chunk::Content { size: 1, ..real };
+        let void = [
+            reader.write(put("a.md", "void")),
+            reader.write(OpKind::Put {
+                path: path("b.md"),
+                content: wrong,
+            }),
+        ];
+        a.take(&void);
+        a.now = NOON + 60_000;
+        a.write(put("a.md", "2"));
+        assert!(a.state.kept(Some(a.now - 90 * DAY)).contains(&content("1")));
+        let kept = a.state.kept(None);
+        assert!(!kept.contains(&content("void")) && !kept.contains(&wrong));
+    }
+
+    /// A device that was away for long and changed a file builds on a version that the others
+    /// replaced long ago. That version stays, so that the two can be merged against it, while the
+    /// op counts.
+    #[test]
+    fn a_version_that_a_recent_op_builds_on_is_kept() {
+        let [mut a, mut b] = [0, 1].map(|n| Device::new(n, &writers(2)));
+        let base = a.write(put("a.md", "base"));
+        b.take([&base]);
+        a.now = NOON + DAY;
+        let ours = a.write(put("a.md", "ours"));
+        b.now = NOON + 200 * DAY;
+        let theirs = b.write(put("a.md", "theirs"));
+        a.take([&theirs]);
+        b.take([&ours]);
+        let cutoff = Some(NOON + 110 * DAY);
+        for state in [&a.state, &b.state] {
+            assert_eq!(state.heads(&path("a.md")).len(), 2);
+            assert!(state.kept(cutoff).contains(&content("base")));
+        }
+        let mut members = writers(2);
+        members.remove(b.key.id(), None);
+        a.state.add_members(members);
+        assert!(!a.state.kept(cutoff).contains(&content("base")));
+    }
+
+    /// The empty file has no bytes to remove, and a purge of it would refuse every empty file from
+    /// then on, for good.
+    #[test]
+    fn the_empty_file_cannot_be_purged() {
+        let mut a = Device::new(0, &writers(1));
+        let empty = a.write(put("a.md", ""));
+        a.write(put("a.md", "text"));
+        let refused = a.draft(purge("a.md", &empty, ""), &[]);
+        assert_eq!(refused, Err(DraftError::Op(OpError::EmptyPurge)));
+        // Signed anyway, it is refused by every device.
+        let mut op = a.draft(put("b.md", "b"), &[]).unwrap();
+        op.kind = purge("a.md", &empty, "");
+        let signed = a.key.sign(&op);
+        assert_eq!(a.state.admit(signed), Admit::Invalid(OpError::EmptyPurge));
+        assert!(a.draft(put("__init__.py", ""), &[]).is_ok());
+    }
 }

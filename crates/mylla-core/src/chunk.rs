@@ -184,6 +184,15 @@ impl Builder {
     }
 }
 
+/// The level of a node and the ids that it lists, if it has the shape of a node. This follows from
+/// its bytes alone, whichever file names it: at level 0 the ids are chunks, above it nodes.
+pub fn read_node(node: &[u8]) -> Option<(u8, impl Iterator<Item = Hash> + '_)> {
+    let (&level, ids) = node.split_first()?;
+    let (ids, rest) = ids.as_chunks::<32>();
+    let fits = (1..=MAX_ENTRIES).contains(&ids.len()) && rest.is_empty();
+    fits.then(|| (level, ids.iter().map(|id| Hash(*id))))
+}
+
 fn done<E>(
     level: usize,
     ids: &[Hash],
@@ -284,8 +293,7 @@ impl Walk {
             return Err(ContentError::BadBlob(id));
         }
         let count = (node.len().saturating_sub(1) / 32) as u64;
-        let fits = (1 + 32..=MAX_NODE).contains(&node.len())
-            && (node.len() - 1).is_multiple_of(32)
+        let fits = read_node(&node).is_some()
             && level.map_or(node[0] <= self.top, |level| node[0] == level);
         let chunks = match node.first() {
             Some(0) => count,

@@ -122,7 +122,8 @@ enum Command {
     },
     /// Deletes the content of an old version on every device, for good: `mylla purge
     /// notes.md@v3`. For a secret that was written by mistake. Only the folder's owner can, and only
-    /// for a version that no file shows. The history keeps that it was purged, and by whom.
+    /// for a version that no file shows and that is not empty. The history keeps that it was
+    /// purged, and by whom.
     Purge {
         target: String,
         #[arg(long)]
@@ -463,7 +464,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             print.out(&reply, || {
                 format!(
                     "Purged {}@{}: each device deletes its content when it hears of it, and none \
-                     sends it again.\n",
+                     sends it again. Parts that a version that is still kept has as well stay, so \
+                     purge a later version that still has a secret too, and rotate a leaked \
+                     secret all the same.\n",
                     shown(&reply.path),
                     shown(version)
                 )

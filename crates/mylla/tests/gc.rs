@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     time::Duration,
 };
@@ -15,7 +15,7 @@ use futures_util::FutureExt;
 use iroh::endpoint::{RecvStream, SendStream};
 use mylla::store::{self, ContentStore, Disk, Gc, IrohStore, MemStore, Plan, Planner, StoreError};
 use mylla_core::{
-    chunk::{Content, Part, Walk},
+    chunk::{Content, MIN_CHUNK, Part, Walk},
     id::Hash,
 };
 use tempfile::TempDir;
@@ -310,6 +310,49 @@ async fn purged_blobs_go_and_are_refused() {
     }
 }
 
+/// A purged secret is gone from the files of the store, not only from its index. Most secrets are
+/// small files, and a blob in a page of the database would stay readable there (spec §4.8).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purged_small_secret_leaves_no_bytes_in_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = IrohStore::open(dir.path()).await.unwrap();
+    let marker = b"purge me 4b1d7c";
+    let mut secret = noise("small secret", 1_500);
+    secret.extend_from_slice(marker);
+    let content = store
+        .import(Box::new(io::Cursor::new(secret)), false)
+        .await
+        .unwrap();
+    // Small files that stay, before and after it.
+    let mut kept = Vec::new();
+    for n in 0..100 {
+        kept.push(fetched(&store, &noise(&format!("small {n}"), 2_000)).await);
+    }
+    assert!(!holding(dir.path(), marker).is_empty());
+    store.retain(plan(&kept, &[content])).await.unwrap();
+    assert_eq!(holding(dir.path(), marker), Vec::<PathBuf>::new());
+    store.close().await.unwrap();
+    assert_eq!(holding(dir.path(), marker), Vec::<PathBuf>::new());
+}
+
+/// The files under `dir` that have these bytes in them.
+fn holding(dir: &Path, bytes: &[u8]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        match entry.file_type().unwrap().is_dir() {
+            true => found.extend(holding(&path, bytes)),
+            false => {
+                let data = fs::read(&path).unwrap_or_default();
+                if data.windows(bytes.len()).any(|window| window == bytes) {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// A tree that names one node over and over costs a collection one look at it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_named_many_times_is_marked_once() {
@@ -335,6 +378,42 @@ async fn a_node_named_many_times_is_marked_once() {
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(store.has(chunk).await.unwrap() && store.has(below).await.unwrap());
     assert_eq!(store.size().await.unwrap(), 20_000 + 5 * (1 + 32 * 32));
+}
+
+/// Any op can carry a record that names the tree of a kept file with a size that the tree does not
+/// fit, or a tree of its own that names a node of that file as a chunk. One that is marked first
+/// must not keep the blobs of the right one from being kept (spec §4.8: a collection never deletes
+/// what a head needs).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_record_does_not_hide_the_right_one() {
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let data = noise("head", 3_000_000);
+        let head = fetched(&**store, &data).await;
+        // Too small for the root, or for what is below the root. Each sorts before the right one.
+        for size in [1, 10 * MIN_CHUNK as u64, head.size / 2] {
+            let wrong = Content { size, ..head };
+            assert!(wrong.check().is_ok() && wrong < head);
+            store.retain(plan(&[wrong, head], &[])).await.unwrap();
+            assert_eq!(store.read(&head, u64::MAX).await.unwrap(), data, "{size}");
+        }
+        let root = store.get(head.tree, u64::MAX).await.unwrap().unwrap();
+        let node = Hash(root[1..33].try_into().unwrap());
+        let tree: Vec<u8> = [0].into_iter().chain(node.0).collect();
+        let wrong = Content {
+            size: MIN_CHUNK as u64,
+            exec: false,
+            tree: store.put(tree.into()).await.unwrap(),
+            root: Hash::of(b"a tree of one chunk, which is a node"),
+        };
+        assert!(wrong < head);
+        store.retain(plan(&[wrong, head], &[])).await.unwrap();
+        assert_eq!(store.read(&head, u64::MAX).await.unwrap(), data);
+        // Nor can a purged one take them.
+        let wrong = Content { size: 1, ..head };
+        store.retain(plan(&[head], &[wrong])).await.unwrap();
+        assert_eq!(store.read(&head, u64::MAX).await.unwrap(), data);
+    }
 }
 
 /// A crash at any moment of a collection leaves every kept blob there: it deletes less, never more.

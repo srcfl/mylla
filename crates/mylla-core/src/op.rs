@@ -119,9 +119,9 @@ pub enum OpKind {
         content: Content,
     },
     /// Removes the content that the op `of` put at `path` from every device, such as a secret that
-    /// should never have been written (spec §4.8). Only the folder's owner can. It changes no file:
-    /// the op stays in the log as a tombstone, and the content is never kept, sent or fetched again,
-    /// whichever version has it.
+    /// should never have been written (spec §4.8). Only the folder's owner can, and not for an empty
+    /// file. It changes no file: the op stays in the log as a tombstone, and the content is never
+    /// kept, sent or fetched again, whichever version has it.
     Purge {
         path: RelPath,
         of: OpId,
@@ -237,6 +237,10 @@ impl Op {
         }
         if let Some(content) = self.kind.content().or(self.kind.purged()) {
             content.check().map_err(|_| OpError::BadContent)?;
+        }
+        // It would remove no bytes, and refuse every empty file from then on, for good.
+        if self.kind.purged().is_some_and(|content| content.size == 0) {
+            return Err(OpError::EmptyPurge);
         }
         Ok(())
     }
@@ -355,6 +359,8 @@ pub enum OpError {
     NotOwner,
     #[error("the purged op did not put this content at this path")]
     BadPurge,
+    #[error("an empty file has nothing to purge")]
+    EmptyPurge,
 }
 
 /// The position of an op in its writer's log. The hash shows when a log has forked, which a number
