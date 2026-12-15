@@ -16,6 +16,7 @@ use tokio::{
     sync::mpsc,
     time::{Instant, sleep},
 };
+use tracing::debug;
 
 use crate::myllra::{Identity, MsgId, Myllra, MyllraError};
 
@@ -34,6 +35,8 @@ pub enum MeetError {
     TooLong,
     #[error("cannot pass messages through Myllra: {0}")]
     Myllra(#[from] MyllraError),
+    #[error("cannot pair on the local network: {0}")]
+    Lan(String),
 }
 
 /// Which side of a pairing.
@@ -52,6 +55,8 @@ pub trait Pipe: Send {
     /// The next message from the other side. Waits for as long as it takes: the caller sets the
     /// time limits.
     async fn recv(&mut self) -> Result<Vec<u8>, MeetError>;
+    /// Where the two sides met, as it is shown.
+    fn via(&self) -> String;
 }
 
 #[async_trait]
@@ -84,6 +89,10 @@ impl Pipe for MemPipe {
 
     async fn recv(&mut self) -> Result<Vec<u8>, MeetError> {
         self.from.recv().await.ok_or(MeetError::Gone)
+    }
+
+    fn via(&self) -> String {
+        "memory".into()
     }
 }
 
@@ -341,6 +350,91 @@ impl Pipe for ChannelPipe {
             };
             sleep(wait.saturating_sub(start.elapsed())).await;
         }
+    }
+
+    fn via(&self) -> String {
+        format!("the Myllra channel {}", self.channel)
+    }
+}
+
+/// Several places to meet, in the order in which they are tried (PLAN 6.1). The member waits at
+/// all of them, and the first try that comes, at any of them, is the one: a code still has one
+/// try. The new device goes to them in order, and to the next one only if nobody waits with its
+/// number at one. So where two devices could meet at either, they always meet at the first.
+pub struct Either(pub Vec<Arc<dyn Rendezvous>>);
+
+#[async_trait]
+impl Rendezvous for Either {
+    async fn meet(&self, nameplate: u16, side: Side) -> Result<Box<dyn Pipe>, MeetError> {
+        let mut pipes = Vec::new();
+        let mut error = None;
+        for rendezvous in &self.0 {
+            match rendezvous.meet(nameplate, side).await {
+                Ok(pipe) if side == Side::New => return Ok(pipe),
+                Ok(pipe) => pipes.push(pipe),
+                Err(failed) => {
+                    debug!(error = %failed, "cannot meet there; trying the next place");
+                    // That nobody waits says less than why a place could not be used.
+                    if !matches!(failed, MeetError::Nobody) || error.is_none() {
+                        error = Some(failed);
+                    }
+                }
+            }
+        }
+        match pipes.len() {
+            0 => Err(error.unwrap_or(MeetError::Nobody)),
+            1 => Ok(pipes.remove(0)),
+            _ => Ok(Box::new(FirstOf {
+                pipes,
+                chosen: None,
+            })),
+        }
+    }
+}
+
+/// The member's side at several places, until the first try comes at one of them. The others are
+/// dropped then, and stop waiting.
+struct FirstOf {
+    pipes: Vec<Box<dyn Pipe>>,
+    chosen: Option<Box<dyn Pipe>>,
+}
+
+#[async_trait]
+impl Pipe for FirstOf {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), MeetError> {
+        // The member speaks only once a try has come.
+        let chosen = self.chosen.as_mut().ok_or(MeetError::Nobody)?;
+        chosen.send(message).await
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>, MeetError> {
+        if let Some(chosen) = &mut self.chosen {
+            return chosen.recv().await;
+        }
+        loop {
+            let waiting = self.pipes.iter_mut().map(|pipe| pipe.recv());
+            let (result, at, _) = futures_util::future::select_all(waiting).await;
+            match result {
+                Ok(message) => {
+                    let chosen = self.pipes.swap_remove(at);
+                    self.pipes.clear();
+                    self.chosen = Some(chosen);
+                    return Ok(message);
+                }
+                Err(error) => {
+                    debug!(%error, "one place to meet failed");
+                    drop(self.pipes.swap_remove(at));
+                    if self.pipes.is_empty() {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+
+    fn via(&self) -> String {
+        let chosen = self.chosen.as_ref().map(|pipe| pipe.via());
+        chosen.unwrap_or_else(|| "nowhere yet".into())
     }
 }
 

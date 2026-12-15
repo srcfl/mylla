@@ -32,6 +32,8 @@ futures-util = { version = "=0.3.34", default-features = false, features = ["std
 ignore = "=0.4.35"
 iroh = "=1.7.0"
 iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
+# Pairing on the local network: a throwaway endpoint, found by mDNS (PLAN 6.1).
+iroh-mdns-address-lookup = "=0.6.1"
 notify = "=9.0.0"
 postcard = { version = "=1.2.0", features = ["use-std"] }
 proptest = "=1.12.0"

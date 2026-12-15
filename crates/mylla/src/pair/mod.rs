@@ -11,6 +11,7 @@
 //! [`Invitation`](crate::invite::Invitation) and the members that it knows. The new device joins,
 //! and says whether it could: only then does the member take the invitation and pass it on.
 
+pub mod lan;
 pub mod rendezvous;
 pub mod words;
 
@@ -216,6 +217,11 @@ impl Session {
             .map_err(|_| PairError::Damaged)?;
         self.received += 1;
         postcard::from_bytes(plain).map_err(|_| PairError::Damaged)
+    }
+
+    /// Where the two sides met, as it is shown.
+    pub fn via(&self) -> String {
+        self.pipe.via()
     }
 }
 

@@ -20,6 +20,7 @@ futures-util.workspace = true
 ignore.workspace = true
 iroh.workspace = true
 iroh-blobs.workspace = true
+iroh-mdns-address-lookup.workspace = true
 mylla-core.workspace = true
 notify.workspace = true
 postcard.workspace = true

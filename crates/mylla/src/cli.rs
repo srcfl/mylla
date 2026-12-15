@@ -598,7 +598,8 @@ async fn offer(
                     state.name.as_deref().unwrap_or("?"),
                     state.device.as_deref().unwrap_or("?"),
                 );
-                eprintln!("{who} wants to join {}.", shown(&offer.name));
+                let via = state.via.as_deref().map(shown).unwrap_or_default();
+                eprintln!("{who} wants to join {}. Met on {via}.", shown(&offer.name));
                 let yes = yes || confirm("Let it join?")?;
                 // What comes next, the loop asks for.
                 client.pair_answer(&offer.offer, yes).await?;
@@ -659,7 +660,8 @@ async fn accept(
             false => "",
         };
         format!(
-            "Joined {}{place}, invited by device {}{vouched}.\n",
+            "Met the other device on {}.\nJoined {}{place}, invited by device {}{vouched}.\n",
+            shown(&reply.via),
             shown(&reply.name),
             short(&reply.by)
         )

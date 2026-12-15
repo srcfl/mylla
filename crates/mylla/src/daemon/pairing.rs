@@ -37,14 +37,18 @@ use crate::{
     myllra::record::is_handle,
     pair::{
         ANSWER, ANSWER_WAY, Answer, Code, Hello, JOINED, Join, Joined, Joining, Limiter, PairError,
-        REPLY, Session, as_member, as_new, machine_name,
-        rendezvous::{Channel, Rendezvous},
+        REPLY, Session, as_member, as_new,
+        lan::{self, Lan},
+        machine_name,
+        rendezvous::{Channel, Either, Rendezvous},
     },
     ticket::Ticket,
 };
 
 /// How often the channel is read while two devices pair.
 const PAIR_POLL: Duration = Duration::from_millis(250);
+/// How long the new device looks on the local network before it goes to the channel.
+const LAN_LOOK: Duration = Duration::from_secs(3);
 /// How long a call waits for the next step of a pairing.
 const NEXT: Duration = Duration::from_secs(25);
 /// The most pairings that a daemon keeps at once, also those that ended a moment ago (decision
@@ -194,24 +198,38 @@ impl Daemon {
         &self.0.pairing
     }
 
-    /// Where two devices meet: what the tests gave, or the person's channel in Myllra.
+    /// Where two devices meet: what the tests gave, or else the local network and the person's
+    /// channel in Myllra, in that order (PLAN 6.1). The member waits at both, and the new device
+    /// looks on the network first, so two devices that could meet at either meet there.
     fn rendezvous(&self) -> Result<Arc<dyn Rendezvous>, ApiError> {
         if let Some(rendezvous) = &self.0.rendezvous {
             return Ok(rendezvous.clone());
         }
-        let no = || {
-            ApiError::invalid(
-                "pairing with a code needs a Myllra to meet in; give the other device a ticket \
-                 instead (`mylla share`)",
-            )
-        };
-        let myllra = self.0.myllra.clone().ok_or_else(no)?;
+        let mut places: Vec<Arc<dyn Rendezvous>> = Vec::new();
         let channel = self
             .0
-            .settings
-            .pair_channel(&self.me().person)
-            .ok_or_else(no)?;
-        Ok(Arc::new(Channel::new(myllra, channel, PAIR_POLL)))
+            .myllra
+            .clone()
+            .zip(self.0.settings.pair_channel(&self.me().person));
+        if self.0.settings.pair_lan() {
+            // Not long, if a channel comes after it: the member waits there too.
+            let look = match channel {
+                Some(_) => LAN_LOOK,
+                None => lan::LOOK,
+            };
+            places.push(Arc::new(Lan::new(look)));
+        }
+        if let Some((myllra, channel)) = channel {
+            places.push(Arc::new(Channel::new(myllra, channel, PAIR_POLL)));
+        }
+        match places.len() {
+            0 => Err(ApiError::invalid(
+                "pairing with a code needs the local network (`pair_lan`) or a Myllra channel to \
+                 meet in; give the other device a ticket instead (`mylla share`)",
+            )),
+            1 => Ok(places.remove(0)),
+            _ => Ok(Arc::new(Either(places))),
+        }
     }
 
     /// Offers a code that lets one device join a folder.
@@ -347,6 +365,9 @@ impl Daemon {
             }
             Ok(result) => result?,
         };
+        let via = session.via();
+        debug!(%via, "a device tried a code");
+        step(&offer.state, |state| state.via = Some(via));
         // All that follows, up to the answer, within this time: the new device waits a little
         // longer (`ANSWER_WAY`), so that an answer never goes to nobody.
         let deadline = Instant::now() + ANSWER;
@@ -608,6 +629,7 @@ impl Daemon {
         }
         let rendezvous = self.rendezvous()?;
         let mut session = as_new(&*rendezvous, &code).await?;
+        let via = session.via();
         let joining: Joining = timeout(REPLY, session.recv())
             .await
             .map_err(|_| PairError::NoAnswer)??;
@@ -701,6 +723,7 @@ impl Daemon {
             path: joined.path,
             by: opened.by.to_string(),
             attested: checked.is_some(),
+            via,
         })
     }
 

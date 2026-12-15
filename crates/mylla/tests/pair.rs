@@ -20,7 +20,8 @@ use mylla::{
     myllra::{Identity, Local},
     pair::{
         Answer, Hello, Join, Joined, Joining, Session, as_new,
-        rendezvous::{Channel, MeetError, Mem, Rendezvous},
+        lan::{Lan, MemNetwork},
+        rendezvous::{Channel, Either, MeetError, Mem, Rendezvous},
         words::WORDS,
     },
 };
@@ -1016,4 +1017,123 @@ async fn a_device_without_names_offers_no_code() {
     assert!(refused.to_string().contains("whose device"), "{refused}");
     one.close().await;
     two.close().await;
+}
+
+/// Where the pairings of `agent` meet: the local network in `network`, and then, if given, the
+/// Myllra channel own-alice in `channels`, as the daemon chooses without a test (PLAN 6.1).
+fn places(
+    agent: &str,
+    network: &MemNetwork,
+    channels: Option<&std::path::Path>,
+) -> Arc<dyn Rendezvous> {
+    let lan: Arc<dyn Rendezvous> =
+        Arc::new(Lan::on(Arc::new(network.clone()), Duration::from_secs(2)));
+    let Some(channels) = channels else {
+        return lan;
+    };
+    let me = Identity {
+        agent: agent.into(),
+        person: "alice".into(),
+    };
+    let myllra = Arc::new(Local::new(channels, me).unwrap());
+    let channel = Arc::new(Channel::new(
+        myllra,
+        "own-alice".into(),
+        Duration::from_millis(20),
+    ));
+    Arc::new(Either(vec![lan, channel]))
+}
+
+/// Pairs `new` into the only folder of `member` without a passkey, and says where they met, as
+/// each side says it.
+async fn pair_via(member: &Device, new: &Device) -> (String, String, Duration) {
+    let request = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    let offer = member.client.pair_offer(&request).await.unwrap();
+    let start = Instant::now();
+    let accepted = tokio::spawn({
+        let (client, request) = (new.client.clone(), accept(&offer.code, Some(&new.files)));
+        async move { client.pair_accept(&request).await }
+    });
+    next_until(&member.client, &offer.offer, "asking").await;
+    member.client.pair_answer(&offer.offer, true).await.unwrap();
+    let done = next_until(&member.client, &offer.offer, "done").await;
+    let joined = accepted.await.unwrap().unwrap();
+    (done.via.unwrap(), joined.via, start.elapsed())
+}
+
+/// Two devices on one network, without a Myllra, pair there within 3 s of the code (T8). Where a
+/// Myllra channel is there as well, they still meet on the network, the first place that both
+/// can use; a device that is not on the member's network meets it in the channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_pair_on_the_local_network_first() {
+    let (network, elsewhere) = (MemNetwork::default(), MemNetwork::default());
+    let one = Device::start_meeting(
+        "alice-claude",
+        "alice",
+        places("alice-claude", &network, None),
+        "",
+    )
+    .await;
+    let two = Device::start_meeting(
+        "alice-codex",
+        "alice",
+        places("alice-codex", &network, None),
+        "",
+    )
+    .await;
+    fs::write(one.files.join("notes.md"), "hello\n").unwrap();
+    one.share().await;
+    one.sign_in("").await;
+    let (member, new, took) = pair_via(&one, &two).await;
+    assert_eq!(
+        (member.as_str(), new.as_str()),
+        ("the local network", "the local network")
+    );
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    until("the files come", || async {
+        fs::read_to_string(two.files.join("notes.md")).is_ok()
+    })
+    .await;
+    one.close().await;
+    two.close().await;
+
+    let channels = tempdir();
+    let at = Some(channels.path());
+    let one = Device::start_meeting(
+        "alice-claude",
+        "alice",
+        places("alice-claude", &network, at),
+        "",
+    )
+    .await;
+    let two = Device::start_meeting(
+        "alice-codex",
+        "alice",
+        places("alice-codex", &network, at),
+        "",
+    )
+    .await;
+    let three = Device::start_meeting(
+        "alice-cursor",
+        "alice",
+        places("alice-cursor", &elsewhere, at),
+        "",
+    )
+    .await;
+    one.share().await;
+    one.sign_in("").await;
+    let (member, new, _) = pair_via(&one, &two).await;
+    assert_eq!(
+        (member.as_str(), new.as_str()),
+        ("the local network", "the local network")
+    );
+    let (member, new, _) = pair_via(&one, &three).await;
+    let channel = "the Myllra channel own-alice";
+    assert_eq!((member.as_str(), new.as_str()), (channel, channel));
+    for device in [one, two, three] {
+        device.close().await;
+    }
 }

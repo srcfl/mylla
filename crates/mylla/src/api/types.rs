@@ -515,6 +515,10 @@ pub struct PairState {
     pub message: Option<String>,
     #[serde(default)]
     pub attested: bool,
+    /// Where the other device was met, once it has tried the code: `the local network` or `the
+    /// Myllra channel <name>`.
+    #[serde(default)]
+    pub via: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -540,4 +544,7 @@ pub struct PairAcceptReply {
     pub by: String,
     /// Whether a passkey of the person vouched for this device.
     pub attested: bool,
+    /// Where the two devices met: `the local network` or `the Myllra channel <name>`.
+    #[serde(default)]
+    pub via: String,
 }

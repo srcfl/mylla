@@ -58,6 +58,10 @@ pub struct Settings {
     pub pair_channel: Option<String>,
     /// How long a pairing code can be used, in seconds. Ten minutes if not set.
     pub pair_code_secs: Option<u64>,
+    /// Whether two devices may meet on the local network to pair. On if not set: the member then
+    /// announces, by mDNS, that it offers a pairing, with the number of its code (not the words).
+    /// With `false`, only the Myllra channel.
+    pub pair_lan: Option<bool>,
     /// How many days the content of a version is kept after another replaced it, in every folder
     /// that does not say otherwise in its `folder.toml`. The content of every file as it is now is
     /// always kept, and the history of who changed what for ever. 0 keeps all content for ever. A
@@ -159,6 +163,11 @@ impl Settings {
         lasts
             .unwrap_or(crate::pair::CODE_LASTS)
             .max(Duration::from_secs(1))
+    }
+
+    /// Whether devices may meet on the local network to pair.
+    pub fn pair_lan(&self) -> bool {
+        self.pair_lan.unwrap_or(true)
     }
 
     /// The channel to pair in, for a person. `None` if pairing through Myllra is off.
