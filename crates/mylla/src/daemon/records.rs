@@ -5,6 +5,10 @@
 //! An invitation counts once its inviter is a writer. One that comes before its inviter's own
 //! invitation or binding waits, and is tried again when the members change, for an hour at most:
 //! peers send it again. One whose inviter is a reader, or was removed, never counts.
+//!
+//! A folder keeps at most [`MAX_KEPT`] invitations, and at most [`MAX_PER_PERSON`] for devices of
+//! one person. A writer invites only devices of its own person, so one that mints invitations for
+//! keys of its own fills only its own person's part.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,8 +34,10 @@ use super::{ApiError, Daemon, Open, lock};
 use crate::invite::{Invitation, Refused};
 
 const FILE: &str = "invitations.json";
-/// The most invitations that a folder keeps, and that wait for their inviter (decision D13).
+/// The most invitations that a folder keeps, for one person, and that wait for their inviter
+/// (decision D13).
 const MAX_KEPT: usize = 4096;
+const MAX_PER_PERSON: usize = 256;
 const MAX_WAITING: usize = 256;
 /// How long an invitation waits for its inviter.
 const WAIT: Duration = Duration::from_secs(3600);
@@ -41,12 +47,27 @@ pub(super) struct Records {
     /// The invitations that count, in the order they came.
     kept: Vec<Bytes>,
     ids: BTreeSet<Hash>,
+    /// How many of them invite a device of each person.
+    persons: BTreeMap<String, usize>,
     /// Those whose inviter is not known as a writer yet.
     waiting: BTreeMap<Hash, Candidate>,
-    /// The devices whose invitation carries a passkey's certificate that holds, with the inviter
-    /// and the person. Whether it vouches for them depends on the inviter's person
-    /// ([`vouched`](crate::invite::vouched)).
-    pub(super) certified: BTreeMap<DeviceId, (DeviceId, String)>,
+    /// The devices whose invitations carry a passkey's certificate that holds, with each
+    /// inviter and person. Whether one vouches for them depends on the inviter's person
+    /// ([`vouched`](crate::invite::vouched)). All of them are kept, so that every device with the
+    /// same invitations says the same.
+    pub(super) certified: BTreeMap<DeviceId, BTreeSet<(DeviceId, String)>>,
+}
+
+/// Where invitations come from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    /// This folder's own, from its directory: each counts again as it did when it came, also if
+    /// its inviter has been removed since.
+    Kept,
+    /// From peers. One whose inviter is not known yet waits.
+    Peers,
+    /// From a pairing on this device: it counts now, or never.
+    Paired,
 }
 
 /// An invitation that holds, as it was opened.
@@ -55,6 +76,7 @@ struct Candidate {
     bytes: Bytes,
     invitation: Invitation,
     certified: bool,
+    source: Source,
     since: Instant,
 }
 
@@ -99,21 +121,17 @@ fn save(dir: &std::path::Path, kept: &[Bytes]) -> io::Result<()> {
 impl Daemon {
     /// Takes invitations from wherever they came: checks them, binds the devices they invite, keeps
     /// them, and passes them on. Returns the devices that were bound.
-    ///
-    /// With `restoring`, they are this folder's own, from its directory: one that binds its device
-    /// as it is bound already counts again, whoever invited it. It was checked when it came, and
-    /// its inviter may have been removed since.
     pub(super) async fn take_invitations(
         &self,
         open: &Open,
         found: Vec<Bytes>,
-        restoring: bool,
+        source: Source,
     ) -> Result<Vec<DeviceId>, ApiError> {
         let _taking = open.taking.lock().await;
         let mut members = open.folder.view(|e| e.state().members().clone()).await?;
         let now = Instant::now();
         let mut candidates: BTreeMap<Hash, Candidate> = BTreeMap::new();
-        let room = {
+        let (room, mut persons) = {
             let mut records = lock(&open.records);
             records
                 .waiting
@@ -131,6 +149,7 @@ impl Daemon {
                             bytes,
                             invitation,
                             certified,
+                            source,
                             since: now,
                         };
                         candidates.insert(id, candidate);
@@ -140,38 +159,45 @@ impl Daemon {
             }
             let waiting = records.waiting.iter();
             candidates.extend(waiting.map(|(id, waiting)| (*id, waiting.clone())));
-            MAX_KEPT.saturating_sub(records.kept.len())
+            let room = MAX_KEPT.saturating_sub(records.kept.len());
+            (room, records.persons.clone())
         };
         // In rounds, since one may invite the inviter of another.
         let mut admitted: Vec<Hash> = Vec::new();
         let mut added = MemberSet::new(&open.genesis);
-        loop {
+        'rounds: loop {
             let mut progress = false;
             for (id, candidate) in &candidates {
                 if admitted.contains(id) {
                     continue;
                 }
+                let invitation = &candidate.invitation;
+                let result = match candidate.source {
+                    Source::Kept => Ok(invitation.member()),
+                    Source::Peers | Source::Paired => invitation.admit(&open.genesis, &members),
+                };
+                let member = match result {
+                    Ok(member) => member,
+                    Err(Refused::NotYet) => continue,
+                    Err(why) => {
+                        debug!(folder = %open.id(), %why, "an invitation does not count");
+                        continue;
+                    }
+                };
                 if admitted.len() >= room {
                     warn!(folder = %open.id(), "too many invitations; more do not count here");
-                    break;
+                    break 'rounds;
                 }
-                let invitation = &candidate.invitation;
-                let member = invitation.member();
-                let is_bound = members.get(invitation.device).is_some();
-                let result = match restoring && is_bound {
-                    true if !members.would_change(invitation.device, &member) => Ok(member),
-                    _ => invitation.admit(&open.genesis, &members),
-                };
-                match result {
-                    Ok(member) => {
-                        members.bind(invitation.device, member.clone());
-                        added.bind(invitation.device, member);
-                        admitted.push(*id);
-                        progress = true;
-                    }
-                    Err(Refused::NotYet) => {}
-                    Err(why) => debug!(folder = %open.id(), %why, "an invitation does not count"),
+                let count = persons.entry(invitation.person.clone()).or_default();
+                if *count >= MAX_PER_PERSON {
+                    debug!(folder = %open.id(), "too many invitations for one person");
+                    continue;
                 }
+                *count += 1;
+                members.bind(invitation.device, member.clone());
+                added.bind(invitation.device, member);
+                admitted.push(*id);
+                progress = true;
             }
             if !progress {
                 break;
@@ -182,7 +208,9 @@ impl Daemon {
             let mut records = lock(&open.records);
             for (id, candidate) in &candidates {
                 let refused = candidate.invitation.admit(&open.genesis, &members).err();
-                let waits = !admitted.contains(id) && refused == Some(Refused::NotYet);
+                let waits = candidate.source == Source::Peers
+                    && !admitted.contains(id)
+                    && refused == Some(Refused::NotYet);
                 if waits
                     && (records.waiting.contains_key(id) || records.waiting.len() < MAX_WAITING)
                 {
@@ -202,9 +230,17 @@ impl Daemon {
                 devices.push(invitation.device);
                 records.ids.insert(*id);
                 records.kept.push(candidate.bytes);
+                *records
+                    .persons
+                    .entry(invitation.person.clone())
+                    .or_default() += 1;
                 if candidate.certified {
                     let by = (invitation.by, invitation.person);
-                    records.certified.entry(invitation.device).or_insert(by);
+                    records
+                        .certified
+                        .entry(invitation.device)
+                        .or_default()
+                        .insert(by);
                 }
             }
             records.kept.clone()
@@ -214,12 +250,32 @@ impl Daemon {
             warn!(folder = %open.id(), %error, "cannot keep the invitations; peers send them again");
         }
         open.folder.set_records(kept);
-        if !restoring {
+        if source != Source::Kept {
             for device in &devices {
                 info!(folder = %open.id(), %device, "a device was invited");
             }
         }
         Ok(devices)
+    }
+
+    /// Whether an invitation from this device would count now, as it would be taken: before it is
+    /// given to the device that it invites.
+    pub(super) async fn may_invite(
+        &self,
+        open: &Open,
+        invitation: &Invitation,
+    ) -> Result<(), String> {
+        let members = open.folder.view(|e| e.state().members().clone()).await;
+        let members = members.map_err(|error| error.to_string())?;
+        invitation
+            .admit(&open.genesis, &members)
+            .map_err(|why| why.to_string())?;
+        let records = lock(&open.records);
+        let person = records.persons.get(&invitation.person).copied();
+        if records.kept.len() >= MAX_KEPT || person.unwrap_or(0) >= MAX_PER_PERSON {
+            return Err("the folder has as many invitations as it keeps".into());
+        }
+        Ok(())
     }
 }
 
@@ -243,8 +299,76 @@ pub(super) async fn run(daemon: Daemon, open: Arc<Open>) {
                 Vec::new()
             }
         };
-        if let Err(error) = daemon.take_invitations(&open, batch, false).await {
+        if let Err(error) = daemon.take_invitations(&open, batch, Source::Peers).await {
             debug!(folder = %open.id(), %error, "cannot take invitations");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mylla_core::{id::FolderId, member::Role, op::DeviceKey};
+
+    use super::*;
+    use crate::{daemon::Options, invite::claim};
+
+    fn invitation(by: &DeviceKey, folder: FolderId, device: &DeviceKey, person: &str) -> Bytes {
+        let agent = format!("{person}-claude");
+        Invitation {
+            folder,
+            device: device.id(),
+            agent: agent.clone(),
+            person: person.into(),
+            role: Role::Writer,
+            by: by.id(),
+            issued_ms: 1,
+            claim: claim(device, folder, &agent, person, Role::Writer),
+            cert: None,
+        }
+        .sign(by)
+    }
+
+    fn key(n: u32) -> DeviceKey {
+        let mut seed = [7; 32];
+        seed[..4].copy_from_slice(&n.to_le_bytes());
+        DeviceKey::from_bytes(&seed)
+    }
+
+    /// A writer that mints invitations for keys of its own fills only its own person's part of
+    /// the invitations that a folder keeps.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_person_fills_only_its_own_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, files) = (dir.path().join("home"), dir.path().join("files"));
+        for dir in [&home, &files] {
+            fs::create_dir(dir).unwrap();
+        }
+        let config = "agent = \"alice-claude\"\nperson = \"alice\"\nrelay = \"off\"\n\
+                      lookup = \"off\"\nlisten = \"127.0.0.1:0\"\nmyllra = \"off\"\n";
+        fs::write(home.join("config.toml"), config).unwrap();
+        let daemon = Daemon::start(&home, Options::default()).await.unwrap();
+        daemon.share(&files, None).await.unwrap();
+        let open = daemon.folders().pop().unwrap();
+        let (folder, owner) = (open.id(), &daemon.0.key);
+
+        let mallory = key(0);
+        let first = invitation(owner, folder, &mallory, "mallory");
+        let bound = daemon.take_invitations(&open, vec![first], Source::Peers);
+        assert_eq!(bound.await.unwrap(), [mallory.id()]);
+        let minted = (1..MAX_PER_PERSON as u32 + 10)
+            .map(|n| invitation(&mallory, folder, &key(n), "mallory"));
+        let bound = daemon.take_invitations(&open, minted.collect(), Source::Peers);
+        assert_eq!(bound.await.unwrap().len(), MAX_PER_PERSON - 1);
+        let more = invitation(&mallory, folder, &key(9999), "mallory");
+        let refused = daemon
+            .may_invite(&open, &Invitation::open(&more).unwrap().0)
+            .await;
+        assert!(refused.is_err());
+
+        let carol = key(10_000);
+        let invited = invitation(owner, folder, &carol, "carol");
+        let bound = daemon.take_invitations(&open, vec![invited], Source::Peers);
+        assert_eq!(bound.await.unwrap(), [carol.id()]);
+        daemon.close().await;
     }
 }

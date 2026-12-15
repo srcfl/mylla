@@ -2,10 +2,15 @@
 //! D16, D17). They need no Myllra channel: every member checks them on its own, and passes them on
 //! to the others with the folder's ops.
 //!
-//! The names in an invitation are the invited device's own: it signs them, with the folder, in a
-//! [`claim`]. So a member can neither give a device names that it did not choose, nor put it in a
-//! folder that it did not ask to join. Only the owner invites a device of another person, or makes
-//! a reader, and no invitation changes what a device that is bound already is bound as.
+//! The names and the role in an invitation are the invited device's own: it signs them, with the
+//! folder, in a [`claim`]. So a member can neither give a device names or a role that it did not
+//! ask for, nor put it in a folder that it did not ask to join. Only the owner invites a device of
+//! another person, or a reader.
+//!
+//! An invitation for a device that is bound already adds to what it is bound as, as a binding in
+//! the channel does ([`MemberSet::bind`]): a reader stays one, and the greater names count. Only
+//! the device can ask for anything else, and then every member ends with the same set, in whatever
+//! order the invitations come (decision D9).
 //!
 //! An invitation may carry a certificate from the person's passkey ([`PasskeyCert`]). Then any peer
 //! can check, without the network, that a human with that passkey vouched for the device, and not
@@ -44,7 +49,7 @@ pub struct Invitation {
     /// The member that invites it, and signs this.
     pub by: DeviceId,
     pub issued_ms: i64,
-    /// The invited device's signature over the folder and its names: see [`claim`].
+    /// The invited device's signature over the folder, its names and the role: see [`claim`].
     pub claim: Vec<u8>,
     pub cert: Option<PasskeyCert>,
 }
@@ -67,33 +72,33 @@ pub enum Refused {
     Role,
     #[error("only the folder's owner can invite a device of another person")]
     OtherPerson,
-    #[error("the device is in the folder already, bound as something else")]
-    Bound,
 }
 
-/// What a device signs to ask to join a folder under these names. The member that invites it puts
-/// this in the invitation.
-pub fn claim(key: &DeviceKey, folder: FolderId, agent: &str, person: &str) -> Vec<u8> {
-    key.sign_record(CLAIM, &claimed(folder, key.id(), agent, person))
+/// What a device signs to ask to join a folder under these names, in this role. The member that
+/// invites it puts this in the invitation.
+pub fn claim(key: &DeviceKey, folder: FolderId, agent: &str, person: &str, role: Role) -> Vec<u8> {
+    key.sign_record(CLAIM, &claimed(folder, key.id(), agent, person, role))
         .to_vec()
 }
 
-/// Whether `device` signed [`claim`] for this folder and these names.
+/// Whether `device` signed [`claim`] for this folder, these names and this role.
 pub fn claim_holds(
     device: DeviceId,
     folder: FolderId,
     agent: &str,
     person: &str,
+    role: Role,
     sig: &[u8],
 ) -> bool {
     let Ok(sig) = <[u8; SIG]>::try_from(sig) else {
         return false;
     };
-    device.has_signed(CLAIM, &claimed(folder, device, agent, person), &sig)
+    device.has_signed(CLAIM, &claimed(folder, device, agent, person, role), &sig)
 }
 
-fn claimed(folder: FolderId, device: DeviceId, agent: &str, person: &str) -> Vec<u8> {
-    postcard::to_stdvec(&(VERSION, folder, device, agent, person)).expect("writing to memory")
+fn claimed(folder: FolderId, device: DeviceId, agent: &str, person: &str, role: Role) -> Vec<u8> {
+    let claimed = (VERSION, folder, device, agent, person, role);
+    postcard::to_stdvec(&claimed).expect("writing to memory")
 }
 
 impl Invitation {
@@ -105,8 +110,8 @@ impl Invitation {
     }
 
     /// Reads a signed invitation. `None` if it is damaged, of another version, not signed by its
-    /// `by`, not claimed by its device, names that cannot be in a binding, or its certificate does
-    /// not hold or says something else than the invitation.
+    /// `by`, its names and role not claimed by its device, names that cannot be in a binding, or
+    /// its certificate does not hold or says something else than the invitation.
     pub fn open(bytes: &[u8]) -> Option<(Self, Option<Checked>)> {
         let at = bytes.len().checked_sub(SIG)?;
         let (body, sig) = bytes.split_at(at);
@@ -118,7 +123,7 @@ impl Invitation {
             && is_handle(&i.agent)
             && is_handle(&i.person)
             && i.by.has_signed(CONTEXT, body, &sig)
-            && claim_holds(i.device, i.folder, &i.agent, &i.person, &i.claim);
+            && claim_holds(i.device, i.folder, &i.agent, &i.person, i.role, &i.claim);
         if !fits {
             return None;
         }
@@ -158,10 +163,10 @@ impl Invitation {
     /// - The inviter has to be a writer now: a device that was removed cannot let others in.
     /// - Only the owner makes readers (spec §4.6), and invites devices of other persons. A writer
     ///   invites devices of its own person, so that it cannot bind a device as someone else's.
-    /// - A device that is bound already keeps what it is bound as: an invitation that would change
-    ///   it does not count. One that changes nothing does, so that it can be taken again.
     ///
-    /// Whether a passkey vouched for the device does not matter here.
+    /// A device that is bound already is bound as both, as [`MemberSet::bind`] says. That cannot
+    /// make a reader of a writer, or rename it, against its will: it signed the names and the role
+    /// itself. Whether a passkey vouched for the device does not matter here.
     pub fn admit(&self, genesis: &Genesis, members: &MemberSet) -> Result<Member, Refused> {
         if self.folder != genesis.id() {
             return Err(Refused::OtherFolder);
@@ -192,11 +197,7 @@ impl Invitation {
                 return Err(Refused::OtherPerson);
             }
         }
-        let member = self.member();
-        if members.would_change(self.device, &member) {
-            return Err(Refused::Bound);
-        }
-        Ok(member)
+        Ok(self.member())
     }
 }
 
@@ -250,7 +251,7 @@ mod tests {
             role,
             by: key(by).id(),
             issued_ms: 1,
-            claim: claim(&key(device), folder, agent, person),
+            claim: claim(&key(device), folder, agent, person, role),
             cert: None,
         }
     }
@@ -305,8 +306,13 @@ mod tests {
         renamed.person = "zz".into();
         assert_eq!(Invitation::open(&renamed.sign(&key(1))), None);
         let mut by_inviter = invitation(1, 2);
-        by_inviter.claim = claim(&key(1), by_inviter.folder, "alice-codex", "alice");
+        let (folder, writer) = (by_inviter.folder, Role::Writer);
+        by_inviter.claim = claim(&key(1), folder, "alice-codex", "alice", writer);
         assert_eq!(Invitation::open(&by_inviter.sign(&key(1))), None);
+        // The role is claimed too.
+        let mut reader = invitation(1, 2);
+        reader.role = Role::Reader(None);
+        assert_eq!(Invitation::open(&reader.sign(&key(1))), None);
         let mut elsewhere = invitation(1, 2);
         elsewhere.folder = FolderId(Hash([9; 32]));
         assert_eq!(Invitation::open(&elsewhere.sign(&key(1))), None);
@@ -404,19 +410,20 @@ mod tests {
         assert_eq!(reader.admit(&genesis, &members), Err(Refused::Role));
         let again = named(2, 3, "carol", "carol-claude", Role::Writer);
         assert_eq!(again.admit(&genesis, &members), Err(Refused::OtherPerson));
-        // Names that carol did not claim do not even open.
+        // Names or a role that carol did not claim do not even open, also from the owner.
         let mut renamed = named(2, 3, "carol", "carol-claude", Role::Writer);
         renamed.person = "zz".into();
         renamed.agent = "zz-agent".into();
         assert_eq!(Invitation::open(&renamed.sign(&key(2))), None);
-        // The owner, under bob's own person: it is bound as something else.
-        let owner = named(2, 1, "bob", "zz-agent", Role::Writer);
-        assert_eq!(owner.admit(&genesis, &members), Err(Refused::Bound));
-        // Even the owner cannot change what a member is bound as.
-        let by_owner = named(1, 3, "carol", "carol-claude", Role::Reader(None));
-        assert_eq!(by_owner.admit(&genesis, &members), Err(Refused::Bound));
+        let mut demoted = named(1, 3, "carol", "carol-claude", Role::Writer);
+        demoted.role = Role::Reader(None);
+        assert_eq!(Invitation::open(&demoted.sign(&key(1))), None);
+        // The owner, under bob's own person, with a claim that the owner did not sign.
+        let mut owner = named(2, 1, "bob", "zz-agent", Role::Writer);
+        owner.claim = again.claim.clone();
+        assert_eq!(Invitation::open(&owner.sign(&key(2))), None);
         let mut after = members.clone();
-        for invitation in [reader, again, owner, by_owner] {
+        for invitation in [reader, again] {
             if let Ok(member) = invitation.admit(&genesis, &after) {
                 after.bind(invitation.device, member);
             }
@@ -424,6 +431,55 @@ mod tests {
         assert_eq!(after, members);
         assert_eq!(after.get(key(3).id()), Some(&carol()));
         assert!(after.is_writer(key(3).id()));
+    }
+
+    /// The owner makes a reader of alice's phone, with the phone's claim. Her laptop, a writer,
+    /// cannot turn that into a writer's invitation: the phone claimed the role too.
+    #[test]
+    fn a_claim_for_a_reader_does_not_make_a_writer() {
+        let (genesis, mut members) = team();
+        members.bind(key(4).id(), member(Role::Writer, "alice", "alice-codex"));
+        let by_owner = named(1, 5, "alice", "alice-phone", Role::Reader(None));
+        let bytes = by_owner.sign(&key(1));
+        let (opened, _) = Invitation::open(&bytes).unwrap();
+        assert_eq!(
+            opened.admit(&genesis, &members),
+            Ok(member(Role::Reader(None), "alice", "alice-phone"))
+        );
+        let mut forged = opened;
+        forged.role = Role::Writer;
+        forged.by = key(4).id();
+        assert_eq!(Invitation::open(&forged.sign(&key(4))), None);
+    }
+
+    /// A device that claimed two roles, as in two pairings at once, is bound as both, in whatever
+    /// order they come: as a reader, the same on every peer.
+    #[test]
+    fn invitations_for_one_device_count_the_same_in_any_order() {
+        let (genesis, mut members) = team();
+        members.bind(key(4).id(), member(Role::Writer, "alice", "alice-codex"));
+        let writer = named(4, 5, "alice", "alice-phone", Role::Writer);
+        let reader = named(1, 5, "alice", "alice-phone", Role::Reader(None));
+        let renamed = named(4, 5, "alice", "alice-zphone", Role::Writer);
+        let orders = [
+            [&writer, &reader, &renamed],
+            [&reader, &renamed, &writer],
+            [&renamed, &writer, &reader],
+        ];
+        let after: Vec<MemberSet> = orders
+            .iter()
+            .map(|order| {
+                let mut after = members.clone();
+                for invitation in order {
+                    let member = invitation.admit(&genesis, &after).unwrap();
+                    after.bind(invitation.device, member);
+                }
+                after
+            })
+            .collect();
+        assert!(after.iter().all(|set| *set == after[0]));
+        let phone = after[0].get(key(5).id()).unwrap();
+        assert_eq!(*phone, member(Role::Reader(None), "alice", "alice-zphone"));
     }
 
     /// A writer cannot bind a new device as another person's agent; the owner can, as it says

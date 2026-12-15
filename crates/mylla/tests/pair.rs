@@ -11,10 +11,17 @@ use std::{
 use mylla::{
     api::{
         self, Client,
-        types::{PairAcceptRequest, PairOfferRequest, PairState, RemoveRequest, ShareRequest},
+        types::{
+            JoinRequest, PairAcceptRequest, PairOfferRequest, PairState, RemoveRequest,
+            ShareRequest,
+        },
     },
     daemon::{Daemon, Options, SOCKET},
-    pair::{rendezvous::Mem, words::WORDS},
+    pair::{
+        Answer, Hello, Join, Joining, as_new,
+        rendezvous::{MeetError, Mem},
+        words::WORDS,
+    },
 };
 use serde_json::Value;
 use tempfile::TempDir;
@@ -150,6 +157,15 @@ impl Device {
         self.client.share(&share).await.unwrap().folder
     }
 
+    /// What this device is in its only folder, as `device` sees it.
+    async fn role_of(&self, device: &Device) -> Option<String> {
+        let status = self.client.status().await.unwrap();
+        let folder = status.folders.into_iter().next()?;
+        let id = device.daemon.device().to_string();
+        let member = folder.members.into_iter().find(|m| m.device == id);
+        member.map(|m| m.role)
+    }
+
     async fn members(&self) -> Vec<(String, bool)> {
         let status = self.client.status().await.unwrap();
         let folder = status.folders.into_iter().next();
@@ -216,6 +232,7 @@ fn accept(code: &str, path: Option<&PathBuf>) -> PairAcceptRequest {
     PairAcceptRequest {
         code: code.into(),
         path: path.map(|path| path.display().to_string()),
+        parent: None,
         existing: false,
     }
 }
@@ -290,7 +307,15 @@ async fn a_passkey_vouches_for_a_paired_device_and_the_others_learn_of_it() {
     let signing = next_until(&one.client, &offer.offer, "signing").await;
     let shown = asked(signing.url.as_deref().unwrap()).await.unwrap();
     assert_eq!(shown["kind"], "certify");
-    assert!(shown.to_string().contains(&two.daemon.device().to_string()));
+    // The page shows what the passkey vouches for: the folder, the machine and the device.
+    let shown = shown.to_string();
+    for part in [
+        "\"files\"".to_owned(),
+        two.daemon.device().to_string(),
+        mylla::pair::machine_name(),
+    ] {
+        assert!(shown.contains(&part), "{part} in {shown}");
+    }
     let used = use_link(signing.url.as_deref().unwrap(), &mut soft).await;
     assert!(used.status().is_success(), "{:?}", used.text().await);
     let done = next_until(&one.client, &offer.offer, "done").await;
@@ -513,13 +538,31 @@ async fn pairing_cannot_demote_a_member_or_bind_another_person() {
     assert!(why.contains("another person"), "{why}");
     assert!(bob.client.status().await.unwrap().folders.is_empty());
 
-    // The owner may invite bob.
-    let done = pair(&one, &bob, &plain).await;
+    // The owner may invite bob, one pairing at a time: a second code for the folder, while bob
+    // waits for the first, is refused before bob signs anything.
+    let first = one.client.pair_offer(&plain).await.unwrap();
+    let accepted = tokio::spawn({
+        let (client, request) = (bob.client.clone(), accept(&first.code, Some(&bob.files)));
+        async move { client.pair_accept(&request).await }
+    });
+    next_until(&one.client, &first.offer, "asking").await;
+    let second = one.client.pair_offer(&reader).await.unwrap();
+    let refused = bob
+        .client
+        .pair_accept(&accept(&second.code, None))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "conflict", "{refused}");
+    assert!(refused.to_string().contains("pairing into"), "{refused}");
+    one.client.pair_answer(&first.offer, true).await.unwrap();
+    let done = next_until(&one.client, &first.offer, "done").await;
     assert!(!done.attested);
-    assert!(bob.client.status().await.unwrap().folders.len() == 1);
+    accepted.await.unwrap().unwrap();
+    assert_eq!(one.role_of(&bob).await.as_deref(), Some("writer"));
+    assert_eq!(bob.role_of(&bob).await.as_deref(), Some("writer"));
 
-    // At most 16 pairings at once, also those that ended a moment ago: here, three.
-    let mut opened = 3;
+    // At most 16 pairings at once, also those that ended a moment ago: here, four.
+    let mut opened = 4;
     let busy = loop {
         match one.client.pair_offer(&plain).await {
             Ok(_) => opened += 1,
@@ -589,4 +632,222 @@ async fn with_a_myllra_the_first_passkey_needs_a_sign_in_there() {
         refused.message
     );
     daemon.close().await;
+}
+
+/// Where the new device's files cannot go, it says so before anything is signed or bound: before
+/// the code is used, if it was told where, so that the same code works once the place is right.
+/// Without a directory, it makes one with the folder's name, as `join` does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_cannot_join_is_not_bound() {
+    let mem = Mem::default();
+    let one = Device::start("alice-claude", &mem, "").await;
+    let two = Device::start("alice-codex", &mem, "").await;
+    let three = Device::start("alice-cursor", &mem, "").await;
+    one.share().await;
+    one.sign_in("laptop").await;
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+
+    // Files in the directory, and nothing said about them.
+    fs::write(two.files.join("mine.txt"), "mine\n").unwrap();
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let refused = two
+        .client
+        .pair_accept(&accept(&offer.code, Some(&two.files)))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "not_empty", "{refused}");
+    assert_eq!(one.members().await.len(), 1);
+    // Said, with the same code: it was not used.
+    let accepted = tokio::spawn({
+        let mut request = accept(&offer.code, Some(&two.files));
+        request.existing = true;
+        let client = two.client.clone();
+        async move { client.pair_accept(&request).await }
+    });
+    next_until(&one.client, &offer.offer, "asking").await;
+    one.client.pair_answer(&offer.offer, true).await.unwrap();
+    let done = next_until(&one.client, &offer.offer, "done").await;
+    assert_eq!(done.message, None);
+    accepted.await.unwrap().unwrap();
+    assert_eq!(one.members().await.len(), 2);
+
+    // The new device stops while the member asks, as with Ctrl-C: the yes finds nobody, and
+    // nothing is bound.
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let stopped = tokio::spawn({
+        let (client, request) = (
+            three.client.clone(),
+            accept(&offer.code, Some(&three.files)),
+        );
+        async move { client.pair_accept(&request).await }
+    });
+    next_until(&one.client, &offer.offer, "asking").await;
+    stopped.abort();
+    let _ = stopped.await;
+    one.client.pair_answer(&offer.offer, true).await.unwrap();
+    let why = failed(&one.client, &offer.offer).await;
+    assert!(why.contains("gone"), "{why}");
+    assert_eq!(one.members().await.len(), 2);
+
+    // Without a directory: one with the folder's name, which is in three's directory already.
+    let parent = three.files.parent().unwrap().to_owned();
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let mut request = accept(&offer.code, None);
+    request.parent = Some(parent.display().to_string());
+    let refused = three.client.pair_accept(&request).await.unwrap_err();
+    assert!(refused.to_string().contains("there already"), "{refused}");
+    let why = failed(&one.client, &offer.offer).await;
+    assert!(why.contains("there already"), "{why}");
+    assert_eq!(one.members().await.len(), 2);
+    assert!(three.client.status().await.unwrap().folders.is_empty());
+    // In another directory, it makes the new one.
+    let place = parent.join("place");
+    fs::create_dir(&place).unwrap();
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let accepted = tokio::spawn({
+        let mut request = accept(&offer.code, None);
+        request.parent = Some(place.display().to_string());
+        let client = three.client.clone();
+        async move { client.pair_accept(&request).await }
+    });
+    next_until(&one.client, &offer.offer, "asking").await;
+    one.client.pair_answer(&offer.offer, true).await.unwrap();
+    next_until(&one.client, &offer.offer, "done").await;
+    let joined = accepted.await.unwrap().unwrap();
+    let files = place.join("files").canonicalize().unwrap();
+    assert_eq!(joined.path, Some(files.display().to_string()));
+    until("the files come", || async {
+        fs::read_to_string(files.join("mine.txt")).is_ok()
+    })
+    .await;
+    for device in [one, two, three] {
+        device.close().await;
+    }
+}
+
+/// The new device's side of a pairing that takes the answer and then goes, without saying whether
+/// it joined, as when its process stops then.
+async fn take_the_answer_and_go(mem: &Mem, member: &Device, new: &Device, reader: bool) {
+    let request = PairOfferRequest {
+        reader,
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    let offer = member.client.pair_offer(&request).await.unwrap();
+    let code = offer.code.parse().unwrap();
+    let key = mylla::identity::device_key(new.daemon.home()).unwrap();
+    let me = new.daemon.me();
+    let mut session = loop {
+        match as_new(mem, &code).await {
+            Err(mylla::pair::PairError::Meet(MeetError::Nobody)) => {
+                sleep(Duration::from_millis(20)).await
+            }
+            session => break session.unwrap(),
+        }
+    };
+    let joining: Joining = session.recv().await.unwrap();
+    let hello = Hello::new(&key, &session, &joining, &me.agent, &me.person, "gone");
+    session.send(&Join::Hello(hello)).await.unwrap();
+    next_until(&member.client, &offer.offer, "asking").await;
+    member.client.pair_answer(&offer.offer, true).await.unwrap();
+    let answer: Answer = session.recv().await.unwrap();
+    assert!(matches!(answer, Answer::Welcome { .. }));
+    drop(session);
+    let done = next_until(&member.client, &offer.offer, "done").await;
+    let message = done.message.unwrap_or_default();
+    assert!(message.contains("did not say"), "{message}");
+}
+
+/// A device that got its invitation but did not say whether it joined is bound, as it may have
+/// joined. If it did not, it can pair again as the same, or join with a ticket, and then it is
+/// what every member sees it as.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_did_not_say_that_it_joined_can_still_join() {
+    let mem = Mem::default();
+    let one = Device::start("alice-claude", &mem, "").await;
+    let two = Device::start("alice-codex", &mem, "").await;
+    let three = Device::start("alice-cursor", &mem, "").await;
+    let share = ShareRequest {
+        path: one.files.display().to_string(),
+        channel: None,
+    };
+    let ticket = one.client.share(&share).await.unwrap().ticket;
+    one.sign_in("laptop").await;
+
+    // Invited as a reader, it joins with the ticket, and then sees itself as one too.
+    take_the_answer_and_go(&mem, &one, &two, true).await;
+    assert_eq!(one.role_of(&two).await.as_deref(), Some("reader"));
+    let join = JoinRequest {
+        ticket: ticket.clone(),
+        path: Some(two.files.display().to_string()),
+        existing: false,
+    };
+    two.client.join(&join).await.unwrap();
+    until("the device sees that it is a reader", || async {
+        two.role_of(&two).await.as_deref() == Some("reader")
+    })
+    .await;
+    assert_eq!(one.role_of(&two).await.as_deref(), Some("reader"));
+
+    // Invited as a writer, it pairs again as a writer, and not as anything else.
+    take_the_answer_and_go(&mem, &one, &three, false).await;
+    assert_eq!(one.role_of(&three).await.as_deref(), Some("writer"));
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    let reader = PairOfferRequest {
+        reader: true,
+        ..plain.clone()
+    };
+    let offer = one.client.pair_offer(&reader).await.unwrap();
+    let refused = three
+        .client
+        .pair_accept(&accept(&offer.code, Some(&three.files)))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("in the folder already"),
+        "{refused}"
+    );
+    let done = pair(&one, &three, &plain).await;
+    assert_eq!(done.message, None);
+    assert_eq!(three.role_of(&three).await.as_deref(), Some("writer"));
+    assert_eq!(one.role_of(&three).await.as_deref(), Some("writer"));
+    for device in [one, two, three] {
+        device.close().await;
+    }
+}
+
+/// A device that joined with a ticket, and whose binding the others have not read, does not know
+/// whose devices it may invite: its invitations would wait, so it offers no code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_without_names_offers_no_code() {
+    let mem = Mem::default();
+    let one = Device::start("alice-claude", &mem, "").await;
+    let two = Device::start("alice-codex", &mem, "").await;
+    let share = ShareRequest {
+        path: one.files.display().to_string(),
+        channel: None,
+    };
+    let ticket = one.client.share(&share).await.unwrap().ticket;
+    let join = JoinRequest {
+        ticket,
+        path: Some(two.files.display().to_string()),
+        existing: false,
+    };
+    two.client.join(&join).await.unwrap();
+    two.sign_in("phone").await;
+    let refused = two
+        .client
+        .pair_offer(&PairOfferRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "forbidden", "{refused}");
+    assert!(refused.to_string().contains("whose device"), "{refused}");
+    one.close().await;
+    two.close().await;
 }

@@ -3,11 +3,13 @@
 //! [`Rendezvous`]. Whoever does not know the code learns nothing from what passes, and has one try
 //! per code: the member uses the code up as soon as the first try comes, right or wrong.
 //!
-//! Then, sealed with the key that both sides now share, the member names the folder, and the new
-//! device says who it is: it signs that with its device key for this session, and claims its names
-//! in that folder ([`claim`](crate::invite::claim)), or says that it has the folder already. The
+//! Then, sealed with the key that both sides now share, the member names the folder and the role,
+//! and the new device checks where the files would go, and says who it is: it signs that with its
+//! device key for this session, and claims its names and the role in that folder
+//! ([`claim`](crate::invite::claim)). Or it says no, such as when it has the folder already. The
 //! member, once its human says yes, sends the folder's ticket, a signed
-//! [`Invitation`](crate::invite::Invitation) and the members that it knows.
+//! [`Invitation`](crate::invite::Invitation) and the members that it knows. The new device joins,
+//! and says whether it could: only then does the member take the invitation and pass it on.
 
 pub mod rendezvous;
 pub mod words;
@@ -16,8 +18,8 @@ use std::{collections::VecDeque, fmt, str::FromStr, time::Duration};
 
 use mylla_core::{
     id::{DeviceId, FolderId},
-    member::MemberSet,
-    op::DeviceKey,
+    member::{MemberSet, Role},
+    op::{DeviceKey, Genesis},
 };
 use rand::random;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
@@ -38,6 +40,8 @@ pub const REPLY: Duration = Duration::from_secs(20);
 pub const ANSWER: Duration = Duration::from_secs(600);
 /// How much longer than [`ANSWER`] the new device waits for the member's answer, for the way.
 pub const ANSWER_WAY: Duration = Duration::from_secs(60);
+/// How long the member waits for the new device to say that it has joined.
+pub const JOINED: Duration = Duration::from_secs(60);
 /// After this many codes are used up by wrong tries within [`PAUSE`], pairing pauses for as long.
 pub const WRONG_TRIES: usize = 3;
 pub const PAUSE: Duration = Duration::from_secs(600);
@@ -275,17 +279,28 @@ pub async fn as_new(rendezvous: &dyn Rendezvous, code: &Code) -> Result<Session,
     Ok(Session::new(pipe, &secret, Side::New))
 }
 
-/// The member's first message: which folder the new device is asked to join.
+/// The member's first message: which folder the new device is asked to join, and as what. The
+/// genesis gives the folder's id and its name, for a new directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Joining {
-    pub folder: FolderId,
+    pub genesis: Genesis,
+    pub role: Role,
 }
 
 /// What the new device says to [`Joining`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Join {
     Hello(Hello),
-    /// It does not join, and says why, such as that it has the folder already.
+    /// It does not join, and says why, such as that it has the folder already, or that the files
+    /// cannot go where it was asked to put them.
+    No(String),
+}
+
+/// What the new device says after [`Answer::Welcome`]: whether it has joined. The member binds it
+/// only then, so that a device that could not join is not left in the folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Joined {
+    Yes,
     No(String),
 }
 
@@ -297,7 +312,7 @@ pub struct Hello {
     pub person: String,
     /// The name of the machine, to be shown to the member's human.
     pub name: String,
-    /// The device's claim to these names in the folder, for the invitation.
+    /// The device's claim to these names and the role in the folder, for the invitation.
     pub claim: Vec<u8>,
     sig: Vec<u8>,
 }
@@ -306,7 +321,7 @@ impl Hello {
     pub fn new(
         key: &DeviceKey,
         session: &Session,
-        folder: FolderId,
+        joining: &Joining,
         agent: &str,
         person: &str,
         name: &str,
@@ -321,7 +336,7 @@ impl Hello {
             agent: agent.into(),
             person: person.into(),
             name,
-            claim: invite::claim(key, folder, agent, person),
+            claim: invite::claim(key, joining.genesis.id(), agent, person, joining.role),
             sig: Vec::new(),
         };
         hello.sig = key.sign_record(HELLO, &hello.signed(session)).to_vec();
@@ -339,9 +354,9 @@ impl Hello {
         postcard::to_stdvec(&body).expect("writing to memory")
     }
 
-    /// Whether the device signed this for this session, and claimed its names in the folder, with
-    /// names that a binding can have.
-    pub fn holds(&self, session: &Session, folder: FolderId) -> bool {
+    /// Whether the device signed this for this session, and claimed its names and the role in the
+    /// folder, with names that a binding can have.
+    pub fn holds(&self, session: &Session, folder: FolderId, role: Role) -> bool {
         let Ok(sig) = <[u8; 64]>::try_from(self.sig.as_slice()) else {
             return false;
         };
@@ -350,7 +365,14 @@ impl Hello {
             && self.name.chars().count() <= MAX_NAME
             && !self.name.chars().any(char::is_control)
             && self.device.has_signed(HELLO, &self.signed(session), &sig)
-            && invite::claim_holds(self.device, folder, &self.agent, &self.person, &self.claim)
+            && invite::claim_holds(
+                self.device,
+                folder,
+                &self.agent,
+                &self.person,
+                role,
+                &self.claim,
+            )
     }
 }
 
@@ -362,7 +384,8 @@ pub enum Answer {
         /// A signed [`Invitation`](crate::invite::Invitation).
         invitation: Vec<u8>,
         /// The members that the member knows, so that the new device can talk to them from the
-        /// start. They come from a device that the human chose, and are taken as they are.
+        /// start. They come from a device that the human chose, and are taken as they are,
+        /// unchecked (docs/PASSKEYS.md).
         members: MemberSet,
     },
     Refused(String),
@@ -473,14 +496,25 @@ mod tests {
         assert_eq!(tries, 1);
         assert_eq!(member.id, new.id);
         let key = DeviceKey::from_bytes(&[7; 32]);
-        let folder = FolderId(mylla_core::id::Hash([3; 32]));
-        let hello = Hello::new(&key, &new, folder, "alice-codex", "alice", "laptop\n");
+        let joining = Joining {
+            genesis: Genesis {
+                v: Genesis::VERSION,
+                owner: DeviceKey::from_bytes(&[8; 32]).id(),
+                name: "notes".into(),
+                nonce: [0; 16],
+            },
+            role: Role::Writer,
+        };
+        let folder = joining.genesis.id();
+        let hello = Hello::new(&key, &new, &joining, "alice-codex", "alice", "laptop\n");
         assert_eq!(hello.name, "laptop");
         new.send(&hello).await.unwrap();
         let got: Hello = member.recv().await.unwrap();
-        assert!(got.holds(&member, folder));
-        // Its claim is for that folder only.
-        assert!(!got.holds(&member, FolderId(mylla_core::id::Hash([4; 32]))));
+        assert!(got.holds(&member, folder, Role::Writer));
+        // Its claim is for that folder and that role only.
+        let elsewhere = FolderId(mylla_core::id::Hash([4; 32]));
+        assert!(!got.holds(&member, elsewhere, Role::Writer));
+        assert!(!got.holds(&member, folder, Role::Reader(None)));
         member.send(&Answer::Refused("no".into())).await.unwrap();
         assert_eq!(
             new.recv::<Answer>().await.unwrap(),
@@ -489,10 +523,10 @@ mod tests {
 
         // Signed for another session, or with other names, it does not hold.
         let (other, _, _) = pair(code, code).await;
-        assert!(!got.holds(&other.unwrap(), folder));
+        assert!(!got.holds(&other.unwrap(), folder, Role::Writer));
         let mut renamed = got.clone();
         renamed.person = "bob".into();
-        assert!(!renamed.holds(&member, folder));
+        assert!(!renamed.holds(&member, folder, Role::Writer));
     }
 
     #[tokio::test]

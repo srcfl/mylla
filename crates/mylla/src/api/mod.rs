@@ -258,7 +258,9 @@ async fn pair_accept(
     Json(r): Json<PairAcceptRequest>,
 ) -> Reply<types::PairAcceptReply> {
     let path = r.path.as_deref().map(Path::new);
-    Ok(Json(daemon.pair_accept(&r.code, path, r.existing).await?))
+    let parent = r.parent.as_deref().map(Path::new);
+    let accepted = daemon.pair_accept(&r.code, path, parent, r.existing);
+    Ok(Json(accepted.await?))
 }
 
 #[derive(Deserialize)]

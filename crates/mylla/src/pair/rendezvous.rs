@@ -64,11 +64,9 @@ pub trait Rendezvous: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct Mem(Arc<Mutex<HashMap<u16, MemSlot>>>);
 
-struct MemSlot {
-    to_member: mpsc::UnboundedSender<Vec<u8>>,
-    /// Until a new device takes it.
-    new_inbox: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
-}
+/// The new device's end of the pipe, until a new device takes it. Then only the two sides hold
+/// the pipe, so that each notices when the other has gone.
+struct MemSlot(Option<MemPipe>);
 
 struct MemPipe {
     to: mpsc::UnboundedSender<Vec<u8>>,
@@ -101,24 +99,21 @@ impl Rendezvous for Mem {
                     to: to_new,
                     from: member_inbox,
                 };
-                let slot = MemSlot {
-                    to_member,
-                    new_inbox: Some(new_inbox),
+                let new = MemPipe {
+                    to: to_member,
+                    from: new_inbox,
                 };
-                slots.insert(nameplate, slot);
+                slots.insert(nameplate, MemSlot(Some(new)));
                 Ok(Box::new(member))
             }
             Side::New => {
                 let slot = slots.get_mut(&nameplate).ok_or(MeetError::Nobody)?;
-                // The member has gone: the code ran out, or was used.
-                if slot.to_member.is_closed() {
+                let new = slot.0.take().ok_or(MeetError::Taken)?;
+                // The member has gone: the code ran out.
+                if new.to.is_closed() {
                     return Err(MeetError::Nobody);
                 }
-                let inbox = slot.new_inbox.take().ok_or(MeetError::Taken)?;
-                Ok(Box::new(MemPipe {
-                    to: slot.to_member.clone(),
-                    from: inbox,
-                }))
+                Ok(Box::new(new))
             }
         }
     }
@@ -386,6 +381,9 @@ mod tests {
             Some(MeetError::Taken)
         ));
         talk(&mut *member, &mut *new).await;
+        // Each side notices when the other has gone.
+        drop(new);
+        assert!(matches!(member.recv().await, Err(MeetError::Gone)));
     }
 
     #[tokio::test]

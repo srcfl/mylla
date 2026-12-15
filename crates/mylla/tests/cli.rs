@@ -510,12 +510,22 @@ fn passkeys_and_pairing_from_the_command_line() {
         let code = line.trim().strip_prefix("mylla pair ")?;
         Some(code.to_owned())
     });
-    let bob_files = bob.files.to_str().unwrap();
-    let joined = bob.ok(&["pair", &code, bob_files]);
-    assert!(joined.contains("Joined alice-files"), "{joined}");
+    // Without a directory, as `join`: a new one with the folder's name, here.
+    let here = dir.path().join("bob-place");
+    fs::create_dir(&here).unwrap();
+    let output = command(&bob.home, &bob.env)
+        .args(["pair", &code])
+        .current_dir(&here)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let joined = String::from_utf8(output.stdout).unwrap();
+    assert!(joined.contains("Joined alice-files in "), "{joined}");
     assert!(finished(member).contains("Paired"));
+    let bob_files = here.join("alice-files");
     until("the files come to bob", || {
-        fs::read_to_string(bob.files.join("notes.md")).is_ok_and(|text| text == "first line\n")
+        fs::read_to_string(bob_files.join("notes.md")).is_ok_and(|text| text == "first line\n")
     });
     let status = alice.ok(&["status"]);
     assert!(status.contains("bob-claude (bob) writer"), "{status}");

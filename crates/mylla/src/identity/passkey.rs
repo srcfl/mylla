@@ -531,6 +531,25 @@ mod tests {
         assert!(matches!(error, PasskeyError::Refused(_)), "{error}");
     }
 
+    /// A passkey that does not verify who uses it is not registered: it could not make anyone
+    /// present, nor vouch for a device.
+    #[test]
+    fn a_registration_without_user_verification_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = Rp::new(RP, ORIGIN).unwrap();
+        let keys = Passkeys::load(dir.path()).unwrap();
+        let (mut options, state) = rp.start_register(&keys, "alice").unwrap();
+        // A client that does not ask for it, and an authenticator that does not do it.
+        let selection = options.public_key.authenticator_selection.as_mut().unwrap();
+        selection.user_verification = serde_json::from_value(json!("discouraged")).unwrap();
+        let reply = SoftPasskey::new(true)
+            .do_registration(url(ORIGIN), options)
+            .unwrap();
+        let error = rp.finish_register(&reply, &state, "", 1).unwrap_err();
+        assert!(matches!(error, PasskeyError::Refused(_)), "{error}");
+        assert!(keys.keys().is_empty());
+    }
+
     #[test]
     fn a_certificate_is_signed_once_and_checked_like_a_peer_does() {
         let dir = tempfile::tempdir().unwrap();

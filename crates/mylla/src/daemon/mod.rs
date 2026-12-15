@@ -139,6 +139,8 @@ struct Inner {
     folders: Mutex<BTreeMap<FolderId, Arc<Open>>>,
     /// Held while a folder is shared or joined, so that two cannot take the same place.
     adding: tokio::sync::Mutex<()>,
+    /// The folders that this device is pairing into, one pairing each.
+    pairing_into: Mutex<BTreeSet<FolderId>>,
     reads: Mutex<Reads>,
     cancel: CancellationToken,
     tasks: TaskTracker,
@@ -276,6 +278,7 @@ impl Daemon {
             node,
             folders: Mutex::default(),
             adding: tokio::sync::Mutex::default(),
+            pairing_into: Mutex::default(),
             reads: Mutex::new(Reads::new(MAX_READS)),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -473,7 +476,9 @@ impl Daemon {
         }
         let invitations = records::load(&open.dir);
         if !invitations.is_empty()
-            && let Err(error) = self.take_invitations(&open, invitations, true).await
+            && let Err(error) = self
+                .take_invitations(&open, invitations, records::Source::Kept)
+                .await
         {
             warn!(folder = %open.id(), %error, "cannot take the invitations");
         }
@@ -679,7 +684,9 @@ impl Daemon {
             }
         };
         if let Some(bytes) = bytes
-            && let Err(error) = self.take_invitations(&open, vec![bytes], false).await
+            && let Err(error) = self
+                .take_invitations(&open, vec![bytes], records::Source::Paired)
+                .await
         {
             warn!(folder = %open.id(), %error, "cannot keep the invitation");
         }
@@ -710,6 +717,17 @@ impl Daemon {
             ));
         }
         Ok(path)
+    }
+
+    /// Whether a join could put a folder's files in `path`, as [`join_with`](Self::join_with)
+    /// checks it, but without making anything: so that a pairing fails before it uses up its code,
+    /// or the member binds the device.
+    fn check_new_place(&self, path: &Path, existing: bool) -> Result<(), ApiError> {
+        self.check_place(&resolved(path)?)?;
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => self.check_join_place(path, existing).map(drop),
+        }
     }
 
     /// Makes the directory of a new folder in the home directory, and opens it.
@@ -817,7 +835,12 @@ impl Daemon {
             let genesis = state.genesis();
             let vouched: BTreeSet<DeviceId> = certified
                 .into_iter()
-                .filter(|(_, (by, person))| invite::vouched(genesis, members, *by, person))
+                .filter(|(_, by)| {
+                    let vouched = |(by, person): &(DeviceId, String)| {
+                        invite::vouched(genesis, members, *by, person)
+                    };
+                    by.iter().any(vouched)
+                })
                 .map(|(device, _)| device)
                 .collect();
             let role = match () {

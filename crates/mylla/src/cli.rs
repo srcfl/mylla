@@ -138,7 +138,8 @@ enum Command {
     /// On the new device: `mylla pair <code> [dir]` (`-` reads the code from standard input).
     Pair {
         code: Option<String>,
-        /// Where the files go on the new device, as for a join.
+        /// Where the files go on the new device. Without it, as for a join: a new directory with
+        /// the folder's name in the current one.
         dir: Option<PathBuf>,
         /// The folder to invite to, on the member.
         #[arg(long)]
@@ -567,9 +568,15 @@ async fn offer(
                 }
             }
             "done" => {
-                return print.out(&state, || match state.attested {
-                    true => "Paired. Your passkey vouched for the device.\n".into(),
-                    false => "Paired.\n".into(),
+                return print.out(&state, || {
+                    let mut text = match state.attested {
+                        true => "Paired. Your passkey vouched for the device.\n".to_owned(),
+                        false => "Paired.\n".to_owned(),
+                    };
+                    if let Some(message) = &state.message {
+                        text.push_str(&format!("Note: {message}.\n"));
+                    }
+                    text
                 });
             }
             "failed" => bail!("{}", state.message.as_deref().unwrap_or("pairing failed")),
@@ -586,14 +593,17 @@ async fn accept(
     dir: Option<PathBuf>,
     existing: bool,
 ) -> anyhow::Result<()> {
-    let path = match dir {
-        Some(dir) => Some(absolute(&dir)?.display().to_string()),
-        None => None,
+    // Without a directory, a new one with the folder's name here, as for a join.
+    let (path, parent) = match dir {
+        Some(dir) => (Some(absolute(&dir)?), None),
+        None => (None, Some(absolute(Path::new("."))?)),
     };
+    let shown_path = |path: Option<PathBuf>| path.map(|path| path.display().to_string());
     eprintln!("Waiting for the other device to let this one in...");
     let request = PairAcceptRequest {
         code,
-        path,
+        path: shown_path(path),
+        parent: shown_path(parent),
         existing,
     };
     let reply = client.pair_accept(&request).await?;

@@ -254,24 +254,33 @@ impl Daemon {
         Ok(passkeys.keys().iter().map(info).collect())
     }
 
-    /// Starts the registration of a passkey. Every one but the first needs the person. The first
-    /// needs a sign-in to Myllra (`mylla login`) where there is one; without, it is whoever comes
-    /// first, as whoever can use this socket can use the device already (docs/PASSKEYS.md).
+    /// Whether a passkey may be registered now. Every one but the first needs the person. The
+    /// first needs a sign-in to Myllra (`mylla login`) where there is one; without, it is whoever
+    /// comes first, as whoever can use this socket can use the device already (docs/PASSKEYS.md).
+    ///
+    /// Asked when a registration starts, and again when it ends: a passkey may have been
+    /// registered meanwhile, or the sign-in may have run out.
+    fn may_register(&self, passkeys: &Passkeys, rp: &Rp) -> Result<(), ApiError> {
+        if self.usable(passkeys, rp) > 0 {
+            self.need_presence("adding a passkey")?;
+        } else if self.0.myllra_url.is_some() && self.presence().is_none() {
+            return Err(ApiError::new(
+                "sign_in",
+                "the first passkey here needs you, not an agent: sign in to Myllra first with \
+                 `mylla login`, then try again within ten minutes",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Starts the registration of a passkey, if [`may_register`](Self::may_register) says so.
     ///
     /// A registration never makes the person present: only a sign-in does.
     pub async fn register_passkey(&self, label: String) -> Result<CeremonyReply, ApiError> {
         let rp = self.rp().await?;
         let (state, options) = {
             let (_file, passkeys) = self.passkeys().await?;
-            if self.usable(&passkeys, &rp) > 0 {
-                self.need_presence("adding a passkey")?;
-            } else if self.0.myllra_url.is_some() && self.presence().is_none() {
-                return Err(ApiError::new(
-                    "sign_in",
-                    "the first passkey here needs you, not an agent: sign in to Myllra first with \
-                     `mylla login`, then try again within ten minutes",
-                ));
-            }
+            self.may_register(&passkeys, &rp)?;
             let (options, state) = rp.start_register(&passkeys, &self.me().person)?;
             (state, options)
         };
@@ -291,13 +300,9 @@ impl Daemon {
                 .finish_register(&reply, &state, &label, now_ms())
                 .map_err(|e| e.to_string())?;
             let (_file, mut passkeys) = daemon.passkeys().await.map_err(|e| e.message)?;
-            // Asked again: a passkey may have been registered meanwhile, or the person's presence
-            // may have run out.
-            if daemon.usable(&passkeys, &rp) > 0 && daemon.presence().is_none() {
-                let why = "a passkey is registered here now, so adding another one needs you: sign \
-                           in with `mylla passkey login`, then try again";
-                return Err(why.to_owned());
-            }
+            daemon
+                .may_register(&passkeys, &rp)
+                .map_err(|error| error.message)?;
             let id = entry.id();
             passkeys.add(entry).map_err(|e| e.to_string())?;
             info!(passkey = %id, "a passkey was registered");
@@ -450,5 +455,78 @@ impl Daemon {
     pub(super) fn has_passkeys(&self) -> bool {
         Passkeys::load(self.home())
             .is_ok_and(|p| p.keys().iter().any(|e| e.rp_id == self.keys().rp_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use webauthn_authenticator_rs::{WebauthnAuthenticator, softpasskey::SoftPasskey};
+    use webauthn_rs::prelude::Url;
+
+    use super::*;
+    use crate::{daemon::Options, myllra::Local};
+
+    /// Uses a ceremony's link as a browser on this machine would, with a new software passkey.
+    async fn register_with_a_new_passkey(url: &str) {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let origin = url.split("/c/").next().unwrap().to_owned();
+        let ask = http.get(format!("{url}/ask")).send().await.unwrap();
+        let ask: Value = ask.json().await.unwrap();
+        let options = serde_json::from_value(ask["options"].clone()).unwrap();
+        let at = Url::parse(&origin).unwrap();
+        let reply = SoftPasskey::new(true).do_registration(at, options).unwrap();
+        let sent = http.post(url).header("origin", origin).json(&reply);
+        sent.send().await.unwrap();
+    }
+
+    /// Where there is a Myllra, the first passkey needs a sign-in there, also when the passkey
+    /// comes: one that ran out meanwhile no longer counts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_first_passkey_needs_the_sign_in_until_it_is_registered() {
+        crate::install_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let config = "agent = \"alice-claude\"\nperson = \"alice\"\nrelay = \"off\"\n\
+                      lookup = \"off\"\nlisten = \"127.0.0.1:0\"\nmyllra = \"off\"\n\
+                      passkey_port = 0\n";
+        std::fs::write(home.join("config.toml"), config).unwrap();
+        let channels = dir.path().join("channels");
+        std::fs::create_dir(&channels).unwrap();
+        let me = crate::myllra::Identity {
+            agent: "alice-claude".into(),
+            person: "alice".into(),
+        };
+        let options = Options {
+            myllra: Some(Arc::new(Local::new(&channels, me).unwrap())),
+            // Never asked: the sign-in is made up below.
+            myllra_url: Some("http://127.0.0.1:9".into()),
+            ..Options::default()
+        };
+        let daemon = Daemon::start(&home, options).await.unwrap();
+        daemon.set_presence(Via::Myllra);
+        let started = daemon.register_passkey("laptop".into()).await.unwrap();
+        *lock(&daemon.keys().presence) = None;
+        register_with_a_new_passkey(&started.url).await;
+        let wait = Duration::from_secs(30);
+        let outcome = daemon.ceremony(&started.ceremony, wait).await.unwrap();
+        assert!(!outcome.done);
+        assert!(
+            outcome.message.contains("mylla login"),
+            "{}",
+            outcome.message
+        );
+        assert!(daemon.list_passkeys().await.unwrap().is_empty());
+
+        // Signed in until it comes, it is registered.
+        daemon.set_presence(Via::Myllra);
+        let started = daemon.register_passkey("laptop".into()).await.unwrap();
+        register_with_a_new_passkey(&started.url).await;
+        let outcome = daemon.ceremony(&started.ceremony, wait).await.unwrap();
+        assert!(outcome.done, "{}", outcome.message);
+        assert_eq!(daemon.list_passkeys().await.unwrap().len(), 1);
+        daemon.close().await;
     }
 }

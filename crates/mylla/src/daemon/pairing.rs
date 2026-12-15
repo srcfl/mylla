@@ -3,14 +3,18 @@
 
 use std::{
     collections::BTreeMap,
-    path::Path,
+    fs,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
-use mylla_core::{id::FolderId, member::Role};
+use mylla_core::{
+    id::FolderId,
+    member::{Member, Role},
+};
 use rand::random;
 use tokio::{
     sync::{oneshot, watch},
@@ -18,15 +22,15 @@ use tokio::{
 };
 use tracing::{debug, info};
 
-use super::{ApiError, Daemon, Open, keys::now_ms, lock};
+use super::{ApiError, Daemon, Open, keys::now_ms, lock, records::Source};
 use crate::{
     api::types::{PairAcceptReply, PairOfferReply, PairState},
     identity::cert::{DeviceCert, VERSION as CERT_VERSION, fingerprint},
     invite::Invitation,
     myllra::record::is_handle,
     pair::{
-        ANSWER, ANSWER_WAY, Answer, Code, Hello, Join, Joining, Limiter, PairError, REPLY, Session,
-        as_member, as_new, machine_name,
+        ANSWER, ANSWER_WAY, Answer, Code, Hello, JOINED, Join, Joined, Joining, Limiter, PairError,
+        REPLY, Session, as_member, as_new, machine_name,
         rendezvous::{Channel, Rendezvous},
     },
     ticket::Ticket,
@@ -85,6 +89,35 @@ fn step(state: &watch::Sender<PairState>, change: impl FnOnce(&mut PairState)) {
     });
 }
 
+/// A folder that this device is pairing into, until the pairing ends.
+struct PairingInto {
+    daemon: Daemon,
+    folder: FolderId,
+}
+
+impl Drop for PairingInto {
+    fn drop(&mut self) {
+        lock(&self.daemon.0.pairing_into).remove(&self.folder);
+    }
+}
+
+/// The new directory for a folder that the member named, in `parent`, as `mylla join` makes one
+/// without a directory: never one that is there already, such as `.ssh`.
+fn new_dir_in(parent: &Path, name: &str) -> Result<PathBuf, String> {
+    let say = "say where its files go: `mylla pair <code> <dir>`";
+    if name.starts_with('.') {
+        return Err(format!(
+            "the folder is called {}, which starts with a dot; {say}",
+            crate::text::shown(name)
+        ));
+    }
+    let dir = parent.join(name);
+    if fs::symlink_metadata(&dir).is_ok() {
+        return Err(format!("{} is there already; {say}", dir.display()));
+    }
+    Ok(dir)
+}
+
 impl Daemon {
     fn pairing(&self) -> &Pairing {
         &self.0.pairing
@@ -121,11 +154,26 @@ impl Daemon {
         let rendezvous = self.rendezvous()?;
         let open = self.folder_named(folder)?;
         let me = self.device();
-        let is_writer = open.folder.view(move |e| e.state().members().is_writer(me));
-        if !is_writer.await? {
+        let (is_writer, is_named) = open
+            .folder
+            .view(move |e| {
+                let members = e.state().members();
+                let is_named = members.get(me).is_some_and(|m| !m.person.is_empty());
+                (members.is_writer(me), is_named)
+            })
+            .await?;
+        if !is_writer {
             return Err(ApiError::new(
                 "forbidden",
                 "only a writer of the folder can invite",
+            ));
+        }
+        // Its invitations count once the others know whose devices it may invite.
+        if !is_named && me != open.genesis.owner {
+            return Err(ApiError::new(
+                "forbidden",
+                "the members do not know whose device this is yet, so it cannot invite: wait \
+                 until `mylla status` shows its binding in the channel",
             ));
         }
         if reader && me != open.genesis.owner {
@@ -232,7 +280,11 @@ impl Daemon {
         // longer (`ANSWER_WAY`), so that an answer never goes to nobody.
         let deadline = Instant::now() + ANSWER;
         let folder = open.id();
-        session.send(&Joining { folder }).await?;
+        let joining = Joining {
+            genesis: open.genesis.clone(),
+            role,
+        };
+        session.send(&joining).await?;
         let join = timeout_at(deadline, session.recv()).await;
         let hello: Hello = match join.map_err(|_| PairError::NoAnswer)?? {
             Join::Hello(hello) => hello,
@@ -243,19 +295,45 @@ impl Daemon {
                 )));
             }
         };
-        if !hello.holds(&session, folder) || hello.device == self.device() {
+        if !hello.holds(&session, folder, role) || hello.device == self.device() {
             return Err(PairError::Damaged);
         }
         let members = open.folder.view(|e| e.state().members().clone()).await;
         let members = members.map_err(|e| PairError::Refused(e.to_string()))?;
-        // A device that is bound already would be bound again as something else, which counts on
-        // no peer; or, as a reader, would lose all that it wrote.
-        if members.knows(hello.device) {
+        // A device that the folder knows can pair again only as what it is: one whose earlier
+        // pairing ended before it could say that it joined. Bound as both, it could lose all that
+        // it wrote; removed, it is out for good.
+        let member = Member {
+            role,
+            person: hello.person.clone(),
+            agent: hello.agent.clone(),
+        };
+        let as_before =
+            members.is_member(hello.device) && !members.would_change(hello.device, &member);
+        if members.knows(hello.device) && !as_before {
             return refuse(&mut session, "the device is in the folder already").await;
         }
         if self.device() != open.genesis.owner && hello.person != self.me().person {
             let why = "only the folder's owner can invite a device of another person";
             return refuse(&mut session, why).await;
+        }
+        let mut invitation = Invitation {
+            folder,
+            device: hello.device,
+            agent: hello.agent.clone(),
+            person: hello.person.clone(),
+            role,
+            by: self.device(),
+            issued_ms: now_ms(),
+            claim: hello.claim.clone(),
+            cert: None,
+        };
+        // Asked before the person is, and again before the invitation is given.
+        let cannot =
+            |why: String| PairError::Refused(format!("this device cannot invite now: {why}"));
+        if let Err(why) = self.may_invite(open, &invitation).await {
+            let _ = refuse(&mut session, "the member cannot invite").await;
+            return Err(cannot(why));
         }
         let shown = crate::text::shown;
         step(&offer.state, |state| {
@@ -275,34 +353,20 @@ impl Daemon {
                 .await;
             return Err(PairError::Refused("you said no".into()));
         }
-        let mut invitation = Invitation {
-            folder,
-            device: hello.device,
-            agent: hello.agent.clone(),
-            person: hello.person.clone(),
-            role,
-            by: self.device(),
-            issued_ms: now_ms(),
-            claim: hello.claim.clone(),
-            cert: None,
-        };
+        invitation.issued_ms = now_ms();
         // A passkey vouches only for the devices of its own person.
         if attest && hello.person == self.me().person {
-            invitation.cert = Some(self.vouch(offer, &invitation, deadline).await?);
+            let cert = self.vouch(offer, open, &invitation, &hello.name, deadline);
+            invitation.cert = Some(cert.await?);
         }
         if Instant::now() >= deadline {
             return refuse(&mut session, "it took too long; ask for a new code").await;
         }
-        let bytes = invitation.sign(&self.0.key);
-        let invited = self
-            .take_invitations(open, vec![bytes.clone()], false)
-            .await;
-        if !invited.is_ok_and(|devices| devices.contains(&hello.device)) {
-            let _ = session
-                .send(&Answer::Refused("the member cannot invite".into()))
-                .await;
-            return Err(PairError::Refused("this device cannot invite now".into()));
+        if let Err(why) = self.may_invite(open, &invitation).await {
+            let _ = refuse(&mut session, "the member cannot invite").await;
+            return Err(cannot(why));
         }
+        let bytes = invitation.sign(&self.0.key);
         let members = open.folder.view(|e| e.state().members().clone()).await;
         let members = members.map_err(|e| PairError::Refused(e.to_string()))?;
         let welcome = Answer::Welcome {
@@ -310,12 +374,36 @@ impl Daemon {
             invitation: bytes.to_vec(),
             members,
         };
+        // If this fails, the device never had the invitation.
         session.send(&welcome).await?;
-        info!(folder = %open.id(), device = %hello.device, "a device was paired");
+        // Only a device that has joined is bound. If it does not say, it may have: then it needs
+        // to be let in, and if it has not, it can pair again as the same.
+        let unsure = match timeout(JOINED, session.recv::<Joined>()).await {
+            Ok(Ok(Joined::Yes)) => false,
+            Ok(Ok(Joined::No(why))) => {
+                return Err(PairError::Refused(format!(
+                    "the device could not join: {}",
+                    said(&why)
+                )));
+            }
+            _ => true,
+        };
+        let invited = self
+            .take_invitations(open, vec![bytes], Source::Paired)
+            .await;
+        if !invited.is_ok_and(|devices| devices.contains(&hello.device)) {
+            return Err(PairError::Refused(
+                "this device can no longer let the device in; pair it with another member".into(),
+            ));
+        }
+        info!(folder = %open.id(), device = %hello.device, unsure, "a device was paired");
         let attested = invitation.cert.is_some();
         step(&offer.state, |state| {
             state.state = "done".into();
             state.attested = attested;
+            state.message = unsure.then(|| {
+                "the device did not say that it joined; if it has not, pair it again".into()
+            });
         });
         Ok(())
     }
@@ -324,7 +412,9 @@ impl Daemon {
     async fn vouch(
         &self,
         offer: &Offer,
+        open: &Open,
         invitation: &Invitation,
+        machine: &str,
         deadline: Instant,
     ) -> Result<crate::identity::cert::PasskeyCert, PairError> {
         let cert = DeviceCert {
@@ -337,11 +427,18 @@ impl Daemon {
             issued_ms: invitation.issued_ms,
             nonce: random(),
         };
+        let role = match invitation.role {
+            Role::Writer => "writer",
+            Role::Reader(_) => "reader",
+        };
         let shown = vec![
-            ("Folder".into(), invitation.folder.to_string()),
+            ("Folder".into(), open.genesis.name.clone()),
+            ("Folder id".into(), invitation.folder.to_string()),
+            ("Machine".into(), machine.to_owned()),
             ("Device key".into(), invitation.device.to_string()),
             ("Agent".into(), invitation.agent.clone()),
             ("Person".into(), invitation.person.clone()),
+            ("Role".into(), role.into()),
         ];
         let refused = |why: String| PairError::Refused(why);
         let (url, signed) = self
@@ -396,11 +493,13 @@ impl Daemon {
         Ok(state.borrow().clone())
     }
 
-    /// Joins a folder with a code from one of its members.
+    /// Joins a folder with a code from one of its members. The files go to `path`, or to a new
+    /// directory with the folder's name in `parent`; with neither, the folder has no directory.
     pub async fn pair_accept(
         &self,
         code: &str,
         path: Option<&Path>,
+        parent: Option<&Path>,
         existing: bool,
     ) -> Result<PairAcceptReply, ApiError> {
         let code: Code = code.parse()?;
@@ -411,21 +510,42 @@ impl Daemon {
                  that knows",
             ));
         }
+        let (path, parent) = match self.0.seed {
+            true => (None, None),
+            false => (path, parent),
+        };
+        // Before the code is used up: it still works once the place is right.
+        if let Some(path) = path {
+            self.check_new_place(path, existing)?;
+        }
         let rendezvous = self.rendezvous()?;
         let mut session = as_new(&*rendezvous, &code).await?;
         let joining: Joining = timeout(REPLY, session.recv())
             .await
             .map_err(|_| PairError::NoAnswer)??;
-        // Asked before anything is signed: as a reader, it would lose all that it wrote there.
-        if lock(&self.0.folders).contains_key(&joining.folder) {
-            let has = "this device has joined the folder already";
-            let _ = session.send(&Join::No(has.into())).await;
-            return Err(ApiError::conflict(has));
+        if joining.genesis.check().is_err() {
+            return Err(PairError::Damaged.into());
         }
+        let folder = joining.genesis.id();
+        // Asked before anything is signed. Of two pairings at once, both could count, and as a
+        // reader, it would lose all that it wrote there.
+        let place = match self.start_pairing_into(folder) {
+            Ok(guard) => self
+                .pairing_place(&joining, path, parent, existing)
+                .map(|place| (guard, place)),
+            Err(error) => Err(error),
+        };
+        let (_pairing, place) = match place {
+            Ok(place) => place,
+            Err(error) => {
+                let _ = session.send(&Join::No(error.message.clone())).await;
+                return Err(error);
+            }
+        };
         let hello = Hello::new(
             &self.0.key,
             &session,
-            joining.folder,
+            &joining,
             &me.agent,
             &me.person,
             &machine_name(),
@@ -450,22 +570,25 @@ impl Daemon {
         let (opened, checked) =
             Invitation::open(&invitation).ok_or(ApiError::from(PairError::Damaged))?;
         let fits = opened.device == self.device()
-            && opened.folder == joining.folder
-            && opened.folder == ticket.genesis.id()
+            && opened.folder == folder
+            && ticket.genesis == joining.genesis
+            && opened.role == joining.role
             && opened.agent == me.agent
             && opened.person == me.person;
         if !fits {
             return Err(PairError::Damaged.into());
         }
-        let folder: FolderId = opened.folder;
+        let invited = Some((members, opened.clone(), Bytes::from(invitation)));
         let joined = self
-            .join_with(
-                ticket,
-                path,
-                existing,
-                Some((members, opened.clone(), Bytes::from(invitation))),
-            )
-            .await?;
+            .join_with(ticket, place.as_deref(), existing, invited)
+            .await;
+        // The member binds this device only once it hears that it has joined.
+        let said = match &joined {
+            Ok(_) => Joined::Yes,
+            Err(error) => Joined::No(error.message.clone()),
+        };
+        let _ = session.send(&said).await;
+        let joined = joined?;
         debug!(%folder, "joined with a code");
         Ok(PairAcceptReply {
             folder: joined.folder,
@@ -474,5 +597,44 @@ impl Daemon {
             by: opened.by.to_string(),
             attested: checked.is_some(),
         })
+    }
+
+    /// Notes that this device pairs into a folder, until the guard is dropped. Refused if it has
+    /// the folder, or pairs into it already.
+    fn start_pairing_into(&self, folder: FolderId) -> Result<PairingInto, ApiError> {
+        let mut pairing = lock(&self.0.pairing_into);
+        if lock(&self.0.folders).contains_key(&folder) {
+            return Err(ApiError::conflict(
+                "this device has joined the folder already",
+            ));
+        }
+        if !pairing.insert(folder) {
+            return Err(ApiError::conflict(
+                "this device is pairing into the folder already",
+            ));
+        }
+        Ok(PairingInto {
+            daemon: self.clone(),
+            folder,
+        })
+    }
+
+    /// Where the files of the folder go, checked as a join would check it.
+    fn pairing_place(
+        &self,
+        joining: &Joining,
+        path: Option<&Path>,
+        parent: Option<&Path>,
+        existing: bool,
+    ) -> Result<Option<PathBuf>, ApiError> {
+        let place = match (path, parent) {
+            (Some(path), _) => path.to_owned(),
+            (None, Some(parent)) => {
+                new_dir_in(parent, &joining.genesis.name).map_err(ApiError::invalid)?
+            }
+            (None, None) => return Ok(None),
+        };
+        self.check_new_place(&place, existing)?;
+        Ok(Some(place))
     }
 }

@@ -33,7 +33,9 @@ const MAX_CREDENTIAL: usize = 1023;
 const MAX_AUTH_DATA: usize = 1024;
 const MAX_CLIENT_DATA: usize = 4096;
 const MAX_SIGNATURE: usize = 1024;
-const MAX_KEY: usize = 1024;
+/// An RS256 key of 8192 bits, the largest that is checked: a modulus of 1024 bytes, one more if a
+/// zero leads it, and an exponent.
+const MAX_KEY: usize = 1100;
 const MAX_ORIGIN: usize = 512;
 
 /// What a person's passkey vouches for. Encoded with postcard, which gives one encoding per value.
@@ -465,6 +467,21 @@ pub(crate) mod tests {
             ..good
         };
         assert_eq!(elsewhere.check(None), Err(CertError::Origin));
+    }
+
+    /// An RS256 key of 8192 bits is not too long to be checked.
+    #[test]
+    fn the_largest_rsa_key_fits() {
+        let good = signed(&cert(), RP, ORIGIN, true);
+        let large = |n: usize| PasskeyCert {
+            key: PublicKey::Rs256 {
+                n: vec![0xff; n],
+                e: vec![1, 0, 1],
+            },
+            ..good.clone()
+        };
+        assert_eq!(large(1025).check(None), Err(CertError::Signature));
+        assert_eq!(large(MAX_KEY).check(None), Err(CertError::Damaged));
     }
 
     #[test]

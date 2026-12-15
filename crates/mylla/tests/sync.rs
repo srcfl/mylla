@@ -1695,3 +1695,30 @@ async fn how_long_a_new_device_takes() {
     synced(&[&a, &b, &c], FILES + 1).await;
     println!("all of it, from two devices: {:?}", start.elapsed());
 }
+
+/// Records go to a peer when it connects, and later only the new ones: the list only grows, and
+/// sending all of it for each new one would cost the square of its length.
+#[tokio::test(flavor = "multi_thread")]
+async fn records_go_once_and_then_only_new_ones() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    let mut found = b.folder.found_records().unwrap();
+    let records = |n: u8| (0..n).map(|i| Bytes::from(vec![i; 8])).collect::<Vec<_>>();
+    a.folder.set_records(records(40));
+    a.knows(&b);
+    let mut got = Vec::new();
+    while got.len() < 40 {
+        let (from, part) = tokio::time::timeout(Duration::from_secs(30), found.recv())
+            .await
+            .expect("the records come")
+            .unwrap();
+        assert_eq!(from, key(0).id());
+        got.extend(part);
+    }
+    assert_eq!(got, records(40));
+    a.folder.set_records(records(41));
+    let (_, part) = found.recv().await.unwrap();
+    assert_eq!(part, records(41)[40..]);
+    for device in [a, b] {
+        device.close().await;
+    }
+}

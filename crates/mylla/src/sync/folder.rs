@@ -56,11 +56,14 @@ pub(crate) const CATCH_UP: Duration = Duration::from_secs(10);
 const OPS_FIRST: i32 = Priority::Asked as i32 + 1;
 /// Records from peers that wait for whoever checks them: at most this many parts, and this many
 /// bytes, from all peers together. More are dropped: they come again with the next stream, or
-/// when the sender learns of a new one.
+/// when the sender sends all of them again ([`RECORDS_AGAIN`]).
 const FOUND: usize = 256;
 const FOUND_BYTES: usize = 8 * 1024 * 1024;
 /// Records go in parts of this many, so that a part stays under the longest message.
 const RECORDS_AT_ONCE: usize = 32;
+/// A peer gets the records once, and then only new ones, but all of them again this often, for
+/// those that it could not take or check yet.
+const RECORDS_AGAIN: Duration = Duration::from_secs(3600);
 
 /// Records from peers, with the device that sent them.
 pub struct Found {
@@ -474,8 +477,10 @@ impl Folder {
         }
         let _ = to.set_priority(OPS_FIRST);
         let mut records = self.0.records.subscribe();
-        // Those that we have now go first.
+        // Those that we have now go first. The list only grows, so later, only what is new.
         records.mark_changed();
+        let mut sent = 0;
+        let mut again = tokio::time::interval_at(Instant::now() + RECORDS_AGAIN, RECORDS_AGAIN);
         let write = async {
             loop {
                 select! {
@@ -484,10 +489,19 @@ impl Folder {
                         None => return Ok(()),
                     },
                     Ok(()) = records.changed() => {
-                        let list = records.borrow_and_update().clone();
-                        for part in list.chunks(RECORDS_AT_ONCE) {
+                        let new = {
+                            let list = records.borrow_and_update();
+                            let from = if sent <= list.len() { sent } else { 0 };
+                            sent = list.len();
+                            list[from..].to_vec()
+                        };
+                        for part in new.chunks(RECORDS_AT_ONCE) {
                             wire::write(&mut to, &Msg::Records(part.to_vec()), MAX_MSG).await?;
                         }
+                    }
+                    _ = again.tick() => {
+                        sent = 0;
+                        records.mark_changed();
                     }
                 }
             }

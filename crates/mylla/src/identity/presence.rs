@@ -1,6 +1,10 @@
-//! Whether a person has just shown that they are here: with a passkey, or with a sign-in to Myllra
-//! in the browser. Inviting a device, and adding or removing a passkey, need it. Agents never have
-//! it, since a stored agent key never counts (OPEN-QUESTIONS Q9).
+//! Whether a person has just shown that they are here: with a sign-in with a passkey, or to Myllra
+//! in the browser. A registration does not count, nor does a stored agent key (OPEN-QUESTIONS Q9).
+//! Inviting a device, and adding or removing a passkey, need it.
+//!
+//! It is the daemon's, not a caller's: while the person is present, an agent that can use the
+//! socket can do the same. Without a Myllra, the first passkey is whoever's comes first, an agent's
+//! too (docs/PASSKEYS.md, Q34).
 
 use std::time::Duration;
 

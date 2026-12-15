@@ -466,7 +466,8 @@ pub struct PairAnswerRequest {
 pub struct PairState {
     pub step: u64,
     /// `waiting` for the code, `tried` (the code is used up), `asking` whether the device may join,
-    /// `signing` with the passkey at `url`, `done` or `failed`.
+    /// `signing` with the passkey at `url`, `done` (the device has joined, or did not say; then
+    /// `message` says so) or `failed`.
     pub state: String,
     pub device: Option<String>,
     pub agent: Option<String>,
@@ -485,6 +486,10 @@ pub struct PairAcceptRequest {
     /// As for a join.
     #[serde(default)]
     pub path: Option<String>,
+    /// Without `path`: the directory in which a new one with the folder's name is made, as
+    /// `mylla join` does without a directory. With neither, the folder has no directory.
+    #[serde(default)]
+    pub parent: Option<String>,
     #[serde(default)]
     pub existing: bool,
 }
