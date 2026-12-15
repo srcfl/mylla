@@ -1464,6 +1464,7 @@ async fn prepare(folder: &Folder, dir: &Arc<Dir>, step: Step) -> Result<Prepared
         // A file has the name of a directory that we need, or a link has.
         StoreError::Io(error) if dir::is_absent(&error) => Problem::InTheWay,
         StoreError::Io(error) => error.into(),
+        StoreError::NoRoom(no_room) => no_room.into(),
         error => Problem::Io(error.to_string()),
     })?;
     Ok(Prepared {
@@ -1472,6 +1473,9 @@ async fn prepare(folder: &Folder, dir: &Arc<Dir>, step: Step) -> Result<Prepared
     })
 }
 
+/// Writes nothing if the file does not fit on the disk. A file has no size limit, and without this,
+/// one that is larger than the free space would fill the disk, and do so again each time that it
+/// is tried (Q11).
 async fn export(
     folder: &Folder,
     dir: &Arc<Dir>,
@@ -1479,8 +1483,11 @@ async fn export(
     content: &Content,
 ) -> Result<(String, Stamp), StoreError> {
     let create = {
-        let (dir, name, exec) = (dir.clone(), name.to_owned(), content.exec);
-        move || dir.create(&name, exec)
+        let (dir, name, content) = (dir.clone(), name.to_owned(), *content);
+        move || -> Result<_, StoreError> {
+            dir.disk()?.fits(content.size)?;
+            Ok(dir.create(&name, content.exec)?)
+        }
     };
     let temp = spawn_blocking(create).await.map_err(io::Error::from)??;
     let mut file = File::from_std(temp.file.try_clone()?);
@@ -1495,6 +1502,7 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use mylla_core::{
+        id::Hash,
         member::{Member, MemberSet, Role},
         op::{DeviceKey, Genesis},
     };
@@ -1668,6 +1676,37 @@ mod tests {
         assert_eq!(ops(&folder).await, 3);
         assert!(mount.status().borrow().blocked.is_empty());
         mount.close().await;
+        node.close().await;
+    }
+
+    /// A file has no size limit, and a sparse one of a few blocks can be larger than the disk. Such
+    /// a version is not written, not even in part, and says why. It is tried again later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_does_not_fit_on_the_disk_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        fs::create_dir(&root).unwrap();
+        let (node, folder) = folder(dir.path()).await;
+        let content = Content {
+            size: 1 << 60,
+            exec: false,
+            tree: Hash::of(b"the chunks"),
+            root: Hash::of(b"the file"),
+        };
+        let step = Step {
+            path: RelPath::parse("images/disk.img").unwrap(),
+            spelling: "images/disk.img".to_owned(),
+            before: None,
+            after: Some((Vec::new(), content)),
+        };
+        let dir = Arc::new(Dir::open(&root).unwrap());
+        let problem = prepare(&folder, &dir, step).await.err();
+        assert!(matches!(problem, Some(Problem::NoRoom(_))), "{problem:?}");
+        assert_eq!(
+            fs::read_dir(&root).unwrap().count(),
+            0,
+            "not even its directory"
+        );
         node.close().await;
     }
 

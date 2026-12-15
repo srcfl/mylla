@@ -3,6 +3,7 @@
 //! Every folder has its own store, so a hash seen in one folder opens nothing in another
 //! (decision D10). No `iroh_blobs` type leaves this module, so the store can be replaced (D19).
 
+mod disk;
 mod iroh;
 mod mem;
 mod transfer;
@@ -26,7 +27,12 @@ use tokio::{
 };
 
 pub(crate) use self::transfer::request_and_listen;
-pub use self::{iroh::IrohStore, mem::MemStore, transfer::request};
+pub use self::{
+    disk::{Disk, NoRoom},
+    iroh::IrohStore,
+    mem::MemStore,
+    transfer::request,
+};
 
 /// What to import: an open file or bytes from the API.
 pub type Source = Box<dyn Read + Send>;
@@ -43,6 +49,8 @@ pub enum StoreError {
     Content(#[from] ContentError),
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[error(transparent)]
+    NoRoom(#[from] NoRoom),
     #[error("the content store failed: {0}")]
     Backend(String),
     #[error("a transfer failed: {0}")]
@@ -67,6 +75,11 @@ pub trait ContentStore: Send + Sync + 'static {
 
     /// The number of bytes that the store takes up.
     async fn size(&self) -> Result<u64>;
+
+    /// The room on the disk that the store is on. `None` for one in memory.
+    async fn disk(&self) -> Result<Option<Disk>> {
+        Ok(None)
+    }
 
     /// Answers one [`request`]. Whether the peer may have the blob is for the caller to check.
     async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()>;

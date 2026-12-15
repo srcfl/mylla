@@ -6,7 +6,7 @@ A live, attributed shared folder for agents and people. Working name; an extensi
 
 ## How it works (from the spec)
 
-- **Content:** files are split with FastCDC (min 16 KiB, avg 64 KiB, max 256 KiB). Each chunk is addressed by its BLAKE3 hash and stored as an iroh-blobs blob. The ids of a file's chunks form a small content-defined tree, so a file has no size limit. Only changed chunks and the few tree nodes above them are sent, and they can be fetched from any peer that has them (BitTorrent-style multi-source, verified streaming).
+- **Content:** files are split with FastCDC (min 16 KiB, avg 64 KiB, max 256 KiB). Each chunk is addressed by its BLAKE3 hash and stored as an iroh-blobs blob. The ids of a file's chunks form a small content-defined tree, so a file has no size limit. A version that does not fit on a device's disk, with 1% of the disk to spare, is neither fetched nor written there until it does. Only changed chunks and the few tree nodes above them are sent, and they can be fetched from any peer that has them (BitTorrent-style multi-source, verified streaming).
 - **Metadata:** every change is a signed op in the writer's own append-only, hash-chained log (Ed25519 device key). `parents` link versions into a per-path DAG, so concurrent writes stay visible.
 - **Conflicts:** concurrent text edits get a deterministic line-based 3-way merge. Anything that cannot merge becomes a `name.conflict-<agent>-<ts>.ext` copy. Nothing is silently dropped.
 - **Transport:** Rust with iroh 1.0 (QUIC, hole punching, relay fallback), protocol ALPN `mylla/1` (a member that speaks the older `mylla/0` is told to update).

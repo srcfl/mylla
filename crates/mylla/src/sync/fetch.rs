@@ -399,12 +399,30 @@ pub(super) async fn fetch<T>(
     content: &Content,
     repair: bool,
     priority: Priority,
+    ready: watch::Receiver<T>,
+    sources: impl Fn(&T) -> Vec<Arc<dyn Source>>,
+) -> Result<Fetched> {
+    fetch_in_windows(
+        store, coming, content, repair, priority, ready, sources, WINDOW,
+    )
+    .await
+}
+
+/// The same, with windows of another size. Tests use small ones.
+#[expect(clippy::too_many_arguments, reason = "those of `fetch`, and one more")]
+async fn fetch_in_windows<T>(
+    store: &dyn ContentStore,
+    coming: &Coming,
+    content: &Content,
+    repair: bool,
+    priority: Priority,
     mut ready: watch::Receiver<T>,
     sources: impl Fn(&T) -> Vec<Arc<dyn Source>>,
+    window: usize,
 ) -> Result<Fetched> {
     let (mut walk, mut result) = (Walk::new(content)?, Fetched::Nothing);
     loop {
-        let mut parts = next_missing(store, &mut walk, WINDOW, repair).await?;
+        let mut parts = next_missing(store, &mut walk, window, repair).await?;
         if parts.is_empty() {
             return Ok(Fetched::All);
         }
@@ -897,10 +915,12 @@ mod tests {
             let other = &others[n * 2 / chunks.len()];
             other.has(std::slice::from_ref(chunk)).await;
         }
-        for repair in [false, true] {
+        // With windows of 8, the tree and the chunks take many: the fetch goes on after each, and
+        // within one asks the other device for what the first did not have.
+        for (window, repair) in [(WINDOW, false), (WINDOW, true), (8, false), (8, true)] {
             let (store, coming) = (MemStore::default(), Coming::default());
             let ready = fixed(&others);
-            let fetched = fetch(
+            let fetched = fetch_in_windows(
                 &store,
                 &coming,
                 &content,
@@ -908,14 +928,15 @@ mod tests {
                 Priority::Small,
                 ready,
                 sources,
+                window,
             );
             let fetched = fetched.await;
-            assert_eq!(fetched.unwrap(), Fetched::All);
+            assert_eq!(fetched.unwrap(), Fetched::All, "{window}");
             assert_eq!(store.read(&content, u64::MAX).await.unwrap(), file);
 
             let (store, coming) = (MemStore::default(), Coming::default());
             let ready = fixed(&others[..1]);
-            let fetched = fetch(
+            let fetched = fetch_in_windows(
                 &store,
                 &coming,
                 &content,
@@ -923,9 +944,14 @@ mod tests {
                 Priority::Small,
                 ready,
                 sources,
+                window,
             );
             let fetched = fetched.await;
-            assert_eq!(fetched.unwrap(), Fetched::Some);
+            assert_eq!(fetched.unwrap(), Fetched::Some, "{window}");
+            // It ends at the first window that brings nothing, after all of the first half.
+            for chunk in &chunks[..chunks.len().div_ceil(2)] {
+                assert!(store.has(Hash::of(chunk)).await.unwrap(), "{window}");
+            }
         }
     }
 

@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,7 +27,7 @@ use iroh::{
 use mylla::{
     config::Config,
     index::{Index, IndexError},
-    store::{self, ContentStore, IrohStore, StoreError, request},
+    store::{self, ContentStore, Disk, IrohStore, StoreError, request},
     sync::{Folder, Node, SyncError},
 };
 use mylla_core::{
@@ -124,6 +124,8 @@ struct Store {
     /// How many milliseconds it takes to send a blob. Without it, as fast as possible.
     pace: AtomicU64,
     line: Mutex<()>,
+    /// Whether its disk looks full.
+    is_full: AtomicBool,
 }
 
 impl Store {
@@ -135,6 +137,7 @@ impl Store {
             came: AtomicU64::new(0),
             pace: AtomicU64::new(0),
             line: Mutex::new(()),
+            is_full: AtomicBool::new(false),
         }
     }
 
@@ -176,6 +179,16 @@ impl ContentStore for Store {
 
     async fn size(&self) -> store::Result<u64> {
         self.inner.size().await
+    }
+
+    async fn disk(&self) -> store::Result<Option<Disk>> {
+        match self.is_full.load(Ordering::Relaxed) {
+            true => Ok(Some(Disk {
+                free: 0,
+                size: 1 << 40,
+            })),
+            false => self.inner.disk().await,
+        }
     }
 
     async fn serve(&self, to: SendStream, from: RecvStream) -> store::Result<()> {
@@ -925,6 +938,35 @@ async fn a_chunk_that_was_damaged_on_disk_is_fetched_again() {
     // It was not only fetched but also repaired.
     a.close().await;
     assert_eq!(b.read("a.bin").await.unwrap(), data);
+}
+
+/// A file has no size limit, so one that does not fit on the disk is not fetched (Q11). Otherwise it
+/// would fill the disk. Once there is room, it comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_does_not_fit_on_the_disk_is_not_fetched() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    b.store.is_full.store(true, Ordering::Relaxed);
+    a.knows(&b);
+    let data = noise("large", 300_000);
+    a.write("large.bin", &data).await.unwrap();
+    until("there", async || b.ops().await == 1).await;
+    let content = b.heads("large.bin").await[0];
+    let error = b.folder.read(&content, u64::MAX).await.unwrap_err();
+    assert!(
+        matches!(error, SyncError::Store(StoreError::NoRoom(_))),
+        "{error}"
+    );
+    // The folder has tried to fetch it in the meantime, more than once.
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(b.store.count().1, 0, "nothing came");
+    assert_eq!(b.read("large.bin").await, None);
+
+    b.store.is_full.store(false, Ordering::Relaxed);
+    until("there", async || b.read("large.bin").await.is_some()).await;
+    assert_eq!(b.read("large.bin").await.unwrap(), data);
+    for device in [a, b] {
+        device.close().await;
+    }
 }
 
 /// The connection stays, and the device says that it has written files. But it never sends one.

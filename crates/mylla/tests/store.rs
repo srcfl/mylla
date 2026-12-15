@@ -560,6 +560,45 @@ async fn a_damaged_node_is_missing() {
     }
 }
 
+/// The same in a real store, where a node is kept in the database rather than in a file of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_was_damaged_on_disk_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = IrohStore::open(dir.path()).await.unwrap();
+    let data = noise("nodes", 3_000_000);
+    let content = import(&store, &data).await.unwrap();
+    let root = nodes(&store, &content).await.remove(0);
+    store.close().await.unwrap();
+
+    // Two of its ids in a row are in no other blob. The database does not check what it holds, and
+    // may have older copies of the page, which do no harm.
+    let path = dir.path().join("blobs.db");
+    let mut db = fs::read(&path).unwrap();
+    let ids = &root[1..65];
+    let places: Vec<_> = (0..db.len() - 64)
+        .filter(|at| &db[*at..at + 64] == ids)
+        .collect();
+    assert!(!places.is_empty(), "the node is in the database");
+    for at in places {
+        db[at + 10] ^= 1;
+    }
+    fs::write(&path, db).unwrap();
+
+    let store = IrohStore::open(dir.path()).await.unwrap();
+    let error = store.get(content.tree, u64::MAX).await.unwrap_err();
+    let is_damaged =
+        matches!(error, StoreError::Content(ContentError::BadBlob(id)) if id == content.tree);
+    assert!(is_damaged, "{error}");
+    assert_eq!(
+        store.missing(&content, usize::MAX).await.unwrap(),
+        [content.tree]
+    );
+    store.put(root).await.unwrap();
+    assert_eq!(store.missing(&content, usize::MAX).await.unwrap(), []);
+    assert_eq!(store.read(&content, u64::MAX).await.unwrap(), data);
+    store.close().await.unwrap();
+}
+
 /// What a `kill -9` would leave behind: a copy of the directory of an open store.
 fn crash(dir: &Path) -> TempDir {
     let crashed = tempfile::tempdir().unwrap();

@@ -26,6 +26,7 @@ use rustix::{
 use tracing::warn;
 
 use super::ignore::Ignore;
+use crate::store::{Disk, NoRoom};
 
 /// What the names of all temporary files start with. No file in a folder can have such a name.
 const TEMP: &str = RelPath::TEMP_PREFIX;
@@ -52,6 +53,9 @@ pub enum Problem {
     OtherForm,
     #[error("something else has its name")]
     InTheWay,
+    /// It is tried again later, and nothing is written until it fits.
+    #[error(transparent)]
+    NoRoom(#[from] NoRoom),
     #[error("may be all that is left of a change that someone made")]
     LeftOver,
     /// Its name may have changed or not, so it is left alone until the next start.
@@ -197,6 +201,11 @@ impl Dir {
     /// file is replaced.
     pub fn can_swap(&self) -> bool {
         self.can_swap
+    }
+
+    /// The room on the disk that the directory is on.
+    pub fn disk(&self) -> io::Result<Disk> {
+        Disk::of(&self.fd)
     }
 
     /// Whether the path still leads here. If not, all files would look as if someone had deleted

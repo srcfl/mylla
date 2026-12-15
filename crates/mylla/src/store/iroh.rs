@@ -14,7 +14,7 @@ use iroh_blobs::{
 use mylla_core::{chunk::ContentError, id::Hash};
 use tokio::{task::spawn_blocking, time::sleep};
 
-use super::{ContentStore, Result, StoreError, transfer};
+use super::{ContentStore, Disk, Result, StoreError, transfer};
 
 /// A content store on disk.
 ///
@@ -118,6 +118,12 @@ impl ContentStore for IrohStore {
         Ok(spawn_blocking(move || disk_usage(&dir))
             .await
             .map_err(io::Error::from)??)
+    }
+
+    async fn disk(&self) -> Result<Option<Disk>> {
+        let dir = self.dir.clone();
+        let disk = spawn_blocking(move || Disk::at(&dir)).await;
+        Ok(Some(disk.map_err(io::Error::from)??))
     }
 
     async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()> {

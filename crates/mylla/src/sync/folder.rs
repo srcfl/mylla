@@ -418,7 +418,8 @@ impl Folder {
     /// Fetches what is missing or damaged of a file. Reads all of it to find out.
     ///
     /// Goes on for as long as anything comes. A device that does not answer holds this up for 10 to
-    /// 20 seconds.
+    /// 20 seconds. A file that does not fit on the disk of the store fails with
+    /// [`NoRoom`](StoreError::NoRoom) at once.
     pub async fn repair(&self, content: &Content) -> Result<(), SyncError> {
         let writers = BTreeSet::new();
         let fetched = self.fetch(content, true, Priority::Asked, &writers);
@@ -442,6 +443,10 @@ impl Folder {
             coming,
             ..
         } = &*self.0;
+        // What does not fit is not fetched. So a record that claims any size costs nothing (Q11).
+        if let Some(disk) = store.disk().await? {
+            disk.fits(content.size)?;
+        }
         let sources = |ready: &BTreeMap<Link, DeviceId>| {
             let devices: BTreeSet<_> = ready.values().copied().collect();
             let found = devices.into_iter().filter_map(|device| {
