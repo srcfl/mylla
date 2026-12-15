@@ -180,9 +180,13 @@ impl<'a, S: ContentStore + ?Sized> Chunks<'a, S> {
     }
 }
 
-/// Goes on with `walk`, and returns the next blobs of the file that are not here: at most `limit`,
-/// in the order of the file, each once. The walk skips a node that is not here, and goes through
-/// what is below it after [`Walk::resume`].
+/// Goes on with `walk`, and returns the next blobs of the file that are not here, in the order of
+/// the file, each once. The walk skips a node that is not here, and goes through what is below it
+/// after [`Walk::resume`].
+///
+/// It stops after `limit` places in the tree where a blob is not here, the same one counted each
+/// time. The walk keeps every node that it skips until it resumes, and a tree can name one node any
+/// number of times (decision D13).
 ///
 /// With `repair`, every chunk is read, so one that was damaged on disk counts as not here. A damaged
 /// node always does.
@@ -192,8 +196,8 @@ pub async fn next_missing<S: ContentStore + ?Sized>(
     limit: usize,
     repair: bool,
 ) -> Result<Vec<Part>> {
-    let (mut missing, mut seen) = (Vec::new(), BTreeSet::new());
-    while missing.len() < limit
+    let (mut missing, mut seen, mut places) = (Vec::new(), BTreeSet::new(), 0);
+    while places < limit
         && let Some(part) = walk.next_part()
     {
         let is_here = match part {
@@ -210,8 +214,11 @@ pub async fn next_missing<S: ContentStore + ?Sized>(
             Part::Chunk(_) if repair => is_good(store, part).await?.is_some(),
             Part::Chunk(id) => store.has(id).await?,
         };
-        if !is_here && seen.insert(part.id()) {
-            missing.push(part);
+        if !is_here {
+            places += 1;
+            if seen.insert(part.id()) {
+                missing.push(part);
+            }
         }
     }
     Ok(missing)

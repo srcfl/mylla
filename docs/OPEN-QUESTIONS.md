@@ -16,7 +16,7 @@ Updated 2026-12-15. The defaults that can be changed are in `crates/mylla/src/co
 | Question | Decision |
 |---|---|
 | Q5: which domain do passkeys belong to (RP ID)? | `localhost`, at port 47913, is accepted for v0 |
-| Q11: how large may a file be? | No limit but `u64` and the disk. The flat chunk list became a tree (PLAN 5.5), so `MAX_FILE` (64 GiB) is gone. Every node that a peer sends is still bounded and checked before use (D13). The protocol went to `mylla/1` for it (PLAN 5.6) |
+| Q11: how large may a file be? | No limit but `u64` and the disk. The flat chunk list became a tree (PLAN 5.5), so `MAX_FILE` (64 GiB) is gone. Every node that a peer sends is still bounded and checked before use, and a fetch holds a bounded part of the tree at a time (D13). The protocol went to `mylla/1` for it (PLAN 5.6). What remains: the work for a file follows the size that its record claims, and a writer can claim any size with a few nodes that name each other over and over. A fetch then looks up every chunk that the tree names, and the export writes all of the size (PLAN section 9) |
 
 ## Open, with the default we build on
 
@@ -83,7 +83,8 @@ Updated 2026-12-15. The defaults that can be changed are in `crates/mylla/src/co
 | §4.1: a file version is `{path, size, mode, chunk_list_hash, file_root}` | No `path`, and only the executable bit of `mode` | The op already has the path. Other permissions mean little on another machine |
 | §4.1: files under 16 KiB are one chunk | An empty file has no chunks, and no tree | There is nothing to store or fetch |
 | §4.1: `chunk_list_hash` is an iroh-blobs HashSeq, a flat list of chunk ids | The record names the root of a tree of chunk ids (`tree`). A node is a level byte and 1 to 32 ids, and nodes end where the ids say (PLAN 5.5) | A flat list made a 1-byte edit in 100 MB cost 39 KB, and had to be held in memory, which capped files at 64 GiB |
-| §4.2: ALPN `mylla/0` | `mylla/1`. A device that speaks only `mylla/0` is told to update (PLAN 5.6) | The record of a file names a tree now. Nothing from before the first release is moved over |
+| §4.2: ALPN `mylla/0` | `mylla/1`. A member that speaks only `mylla/0` is told to update, and any other device is refused as before (PLAN 5.6) | The record of a file names a tree now. Nothing from before the first release is moved over |
+| D11 (PLAN section 1): every format has a version number | Nodes of the chunk tree carry none. `Op::VERSION` and `Genesis::VERSION` stay 1, though the third field of `Content` names the root of a tree now, not a HashSeq | The record is encoded the same, 32 bytes. The shape of the tree is a protocol constant, like the chunk sizes, so the ALPN `mylla/1` stands for it, and index format 3 refuses what came before (PLAN 5.5, 5.6). Another shape would be another ALPN |
 | §4.8: old versions lose their content after 90 days, and chunks are garbage collected | Nothing is deleted yet (Q10) | iroh-blobs cannot delete on demand, only on a timer. Not in the phase list |
 | §4.4: three-way merge of UTF-8 text under 2 MiB | Also at most 100,000 lines | It bounds the time of a merge without a clock, which every peer would stop at another point |
 | §4.4: the peer that first observes the fork merges | Each device that can write waits a random 0 to 500 ms, and merges if nobody has by then | No device can know that it saw the fork first. Two that merge anyway make the same version |
@@ -116,7 +117,7 @@ Updated 2026-12-15. The defaults that can be changed are in `crates/mylla/src/co
 | §4.6: peers learn members from the channel | From the channel, which each device reads, and from invitations, which devices pass to each other (`Msg::Records`). Channel bindings themselves are not passed between devices | A device that was paired needs no channel. One that joined with a ticket still does |
 | §4.6: the owner may be removed like any device | The owner in `Genesis` cannot be removed | Its log is the root of the folder. A folder without it would need a new genesis |
 | §5.3: the summary counts lines as `(+12/−3)` | `(+12/-3)`, with a plain hyphen | Plain ASCII is safer in every client |
-| §7: a 1-byte edit in 100 MB costs under 2 KiB of metadata | Met where measured, but not bounded: 0.5 to 1.6 KB of new nodes and an op of about 300 bytes, 1.3 KB on average and 1.9 KB at most over 60 random places (PLAN section 2, T2) | A node holds up to 1 KB, and the change and its neighbours can fall in large ones. The op grows with its path and reason. Smaller nodes would cost a level, and a round trip, more |
+| §7: a 1-byte edit in 100 MB costs under 2 KiB of metadata | Met on average, but not always, and not bounded. Over 200 random places, a 1-byte edit cost 1.07 KB of new nodes on average and 2,027 bytes at most, and the op about 300 bytes: 1.4 KB on average, and 3 of the 200 came to 2 KiB or more, 2.3 KB at most (PLAN section 2, T2) | A node holds up to 1 KB, and the change and its neighbours can fall in large ones. The op grows with its path and reason. Smaller nodes would cost a level, and a round trip, more |
 
 ## Answered during planning
 

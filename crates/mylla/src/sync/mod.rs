@@ -227,6 +227,11 @@ impl Shared {
     async fn serve(self: Arc<Self>, connection: Connection, is_dialed: bool) {
         let device = device(&connection);
         if connection.alpn() != ALPN {
+            // Only a member is told why, and only a member is worth a warning. Anyone else could
+            // fill the log with it.
+            if self.shared_with(device).is_empty() {
+                return connection.close(REFUSED, b"");
+            }
             let alpn = String::from_utf8_lossy(connection.alpn());
             warn!(%device, %alpn, "the device runs an older Mylla, which cannot sync with this one");
             return connection.close(OLD, OLD_REASON);

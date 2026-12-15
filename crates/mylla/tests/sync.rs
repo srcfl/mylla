@@ -754,8 +754,8 @@ async fn a_small_file_arrives_within_a_second() {
     assert!(p50 < Duration::from_secs(1), "{p50:?}");
 }
 
-/// A device with a Mylla from before the protocol changed is told why they cannot sync, when it
-/// connects and when we do.
+/// A member with a Mylla from before the protocol changed is told why they cannot sync, when it
+/// connects and when we do. Any other device is only refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_that_speaks_an_older_protocol_is_told_why() {
     let a = Device::new(0, &[0, 7]).await;
@@ -771,6 +771,13 @@ async fn a_device_that_speaks_an_older_protocol_is_told_why() {
 
     let connection = old.connect(a.node.address(), OLD_ALPNS[0]).await.unwrap();
     assert_eq!(refused(connection.closed().await), expected);
+
+    // A device that is not a member learns nothing, as with the new protocol (D10).
+    let stranger = endpoint(8, &[], QuicTransportConfig::builder()).await;
+    let connection = stranger.connect(a.node.address(), OLD_ALPNS[0]);
+    let connection = connection.await.unwrap();
+    let nothing = (VarInt::from_u32(1), Bytes::new());
+    assert_eq!(refused(connection.closed().await), nothing);
 
     // It is a member, and we know where it is.
     a.node.add_address(old.addr());

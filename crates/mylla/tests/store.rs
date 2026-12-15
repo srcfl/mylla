@@ -6,7 +6,10 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
 };
 
@@ -51,10 +54,10 @@ async fn nodes(store: &dyn ContentStore, content: &Content) -> Vec<Bytes> {
     nodes
 }
 
-/// A node with these chunks.
-fn node(ids: &[Hash]) -> Bytes {
+/// A node of this level, with these ids of the level below. Those of level 0 are chunks.
+fn node(level: u8, ids: &[Hash]) -> Bytes {
     [
-        &[0][..],
+        &[level][..],
         &ids.iter().flat_map(|id| id.0).collect::<Vec<_>>(),
     ]
     .concat()
@@ -248,6 +251,48 @@ async fn a_file_comes_a_few_blobs_at_a_time() {
     assert_eq!(store.read(&content, u64::MAX).await.unwrap(), data);
 }
 
+/// A tree can name one node many times, and a writer can make one that names a single missing node
+/// 32 times on every level. A fetch holds each place where it went past such a node until the next
+/// window, so every place counts toward the window. Otherwise each level would hold 32 times as
+/// many places as the one above (decision D13).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_named_many_times_counts_as_often_as_it_is_named() {
+    const LIMIT: usize = 64;
+    const LEVELS: u8 = 6;
+    let (writer, store) = (MemStore::default(), Damaged::default());
+    let mut below = writer.put(noise("one", MIN_CHUNK).into()).await.unwrap();
+    for level in 0..=LEVELS {
+        below = writer.put(node(level, &[below; 32])).await.unwrap();
+    }
+    let content = Content {
+        size: u64::MAX,
+        exec: false,
+        tree: below,
+        root: Hash::of(b"file"),
+    };
+    let mut walk = Walk::new(&content).unwrap();
+    // A level at a time, and then the chunk.
+    for round in 0..LEVELS + 2 {
+        let before = store.looks();
+        let window = next_missing(&store, &mut walk, LIMIT, false).await.unwrap();
+        let looks = store.looks() - before;
+        assert_eq!(window.len(), 1, "round {round}: {window:?}");
+        // The places where the blob is missing, and the nodes that it went through to them.
+        assert!(looks <= LIMIT + LIMIT / 16, "round {round}: {looks} looks");
+        for part in window {
+            let blob = writer.get(part.id(), part.max_len()).await.unwrap();
+            store.put(blob.unwrap()).await.unwrap();
+        }
+        walk.resume();
+    }
+    // All 8 blobs are here now. The walk would go on through 32^7 chunks: its work follows the size
+    // that the record claims (docs/PLAN.md section 9).
+    assert_eq!(
+        store.store.size().await.unwrap(),
+        MIN_CHUNK as u64 + 7 * MAX_NODE as u64
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn repeated_chunks_are_missing_once() {
     let writer = MemStore::default();
@@ -282,7 +327,7 @@ async fn the_start_of_a_file() {
         let content = Content {
             size: (first.len() + second.len()) as u64,
             exec: false,
-            tree: store.put(node(&[id, missing])).await.unwrap(),
+            tree: store.put(node(0, &[id, missing])).await.unwrap(),
             root: Hash::of(&[first.clone(), second].concat()),
         };
         let start = store.read_start(&content, 1000).await.unwrap();
@@ -311,7 +356,7 @@ async fn limits_are_kept() {
             .unwrap();
         let named = Content {
             size: MAX_CHUNK as u64 + 1,
-            tree: store.put(node(&[large])).await.unwrap(),
+            tree: store.put(node(0, &[large])).await.unwrap(),
             ..content
         };
         let as_root = Content {
@@ -329,7 +374,7 @@ async fn limits_are_kept() {
         // More chunks than a file of this size can have.
         let content = Content {
             size: 1,
-            tree: store.put(node(&[large, large])).await.unwrap(),
+            tree: store.put(node(0, &[large, large])).await.unwrap(),
             ..content
         };
         let refused = store.missing(&content, usize::MAX).await;
@@ -453,10 +498,18 @@ async fn a_repaired_blob_can_be_read_at_once() {
 }
 
 /// Reads the blobs that it is told as damaged, as `IrohStore` does, until they are stored again.
+/// Counts how often it is asked for a blob, or whether it has one.
 #[derive(Default)]
 struct Damaged {
     store: MemStore,
     damaged: Mutex<BTreeSet<Hash>>,
+    looks: AtomicUsize,
+}
+
+impl Damaged {
+    fn looks(&self) -> usize {
+        self.looks.load(Ordering::Relaxed)
+    }
 }
 
 #[async_trait]
@@ -467,6 +520,7 @@ impl ContentStore for Damaged {
         Ok(id)
     }
     async fn get(&self, id: Hash, max: u64) -> Result<Option<Bytes>> {
+        self.looks.fetch_add(1, Ordering::Relaxed);
         let is_damaged = self.damaged.lock().unwrap().contains(&id);
         match is_damaged {
             true => Err(ContentError::BadBlob(id).into()),
@@ -474,6 +528,7 @@ impl ContentStore for Damaged {
         }
     }
     async fn has(&self, id: Hash) -> Result<bool> {
+        self.looks.fetch_add(1, Ordering::Relaxed);
         self.store.has(id).await
     }
     async fn flush(&self) -> Result<()> {

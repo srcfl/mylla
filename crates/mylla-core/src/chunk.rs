@@ -10,8 +10,8 @@
 //! Where a node ends follows the ids, as chunk boundaries follow the bytes: after an id whose first
 //! byte is a multiple of four, once the node has [`MIN_ENTRIES`]. So a changed chunk changes the
 //! nodes on its way to the root and seldom one more, and a chunk more or less does not move the
-//! nodes after it. The record of a file names the root. Nothing holds more than one node per level,
-//! so a file has no size limit but `u64` and the disk.
+//! nodes after it. The record of a file names the root. Splitting holds one node per level, and a
+//! walk not much more, so a file has no size limit but `u64` and the disk.
 
 use std::io::{self, Read};
 
@@ -200,11 +200,14 @@ fn done<E>(
 }
 
 /// Goes through the tree of a file, from the start of the file to its end, and checks each node
-/// before it uses it. It holds one node per level, never the whole tree.
+/// before it uses it. It holds one node per level, never the whole tree, and the id of each node
+/// that it went past until it comes back to them.
 ///
 /// [`next_part`](Self::next_part) names the next node that it needs, or the next chunk. The caller
 /// hands it that node with [`enter`](Self::enter), or goes on without it and what is below it with
-/// [`skip`](Self::skip).
+/// [`skip`](Self::skip). A tree can name the same node any number of times, so the caller limits how
+/// often it skips before it [`resume`](Self::resume)s (decision D13). With at most `n` skips each
+/// time, the walk holds at most about `n` ids per level.
 pub struct Walk {
     /// What is left to go through, the next last.
     todo: Vec<Todo>,
@@ -805,6 +808,48 @@ mod tests {
         assert_eq!(parts, chunks);
         // One round for each level.
         assert!((2..=4).contains(&rounds), "{rounds} rounds");
+    }
+
+    /// A tree that names one node 32 times on every level, as a writer could make it. Skipping a
+    /// window of places at a time, a walk holds about a window per level, and never the 32^n places
+    /// of a level.
+    #[test]
+    fn a_walk_past_a_node_named_many_times_holds_a_window_per_level() {
+        const WINDOW: usize = 64;
+        const LEVELS: u8 = 6;
+        let (mut blobs, mut below) = (Blobs::new(), Hash::of(b"chunk"));
+        for level in 0..=LEVELS {
+            let node = node(level, &[below; 32]);
+            below = Hash::of(&node);
+            blobs.insert(below, node);
+        }
+        let content = Content {
+            size: u64::MAX,
+            exec: false,
+            tree: below,
+            root: Hash::of(b"file"),
+        };
+        let (mut walk, mut here, mut most) = (Walk::new(&content).unwrap(), BTreeSet::new(), 0);
+        for _ in 0..=LEVELS {
+            let (mut skips, mut missing) = (0, BTreeSet::new());
+            while skips < WINDOW
+                && let Some(Part::Node(id)) = walk.next_part()
+            {
+                match here.contains(&id) {
+                    true => walk.enter(blobs[&id].clone()).unwrap(),
+                    false => {
+                        walk.skip();
+                        skips += 1;
+                        missing.insert(id);
+                    }
+                }
+            }
+            assert_eq!(missing.len(), 1);
+            here.extend(missing);
+            walk.resume();
+            most = most.max(walk.todo.len());
+        }
+        assert!(most <= (WINDOW + 2) * LEVELS as usize, "{most}");
     }
 
     proptest! {

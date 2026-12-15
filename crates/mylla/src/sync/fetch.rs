@@ -29,8 +29,10 @@ use crate::store::{ContentStore, Result, StoreError, next_missing, request_and_l
 /// How many blobs to ask one device for at a time, for one file. Most are 64 KiB, so this is enough
 /// for a fast line with a long way to go.
 const PARALLEL: usize = 16;
-/// How many blobs of a file to look for and fetch at a time: 64 MiB of chunks, give or take. So a
-/// file of any size takes a bounded part of memory.
+/// How many blobs of a file to look for and fetch at a time, at most: 64 MiB of chunks, give or take.
+/// A window ends after this many places in the tree where a blob is missing, the same blob counted
+/// each time (`next_missing`). So a file of any size, and a tree that names one node many times,
+/// takes a bounded part of memory.
 const WINDOW: usize = 1024;
 /// The same over all files and folders, for each priority: at first, at least and at most.
 ///
