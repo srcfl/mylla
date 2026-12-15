@@ -369,6 +369,24 @@ impl DeviceKey {
         signed.sig = self.0.sign(signed.id().as_ref()).to_bytes();
         signed
     }
+
+    /// Signs something that is not an op, such as a binding of this device to a folder. `context`
+    /// names the kind of record and its format, so that no signature can pass for another kind.
+    pub fn sign_record(&self, context: &str, record: &[u8]) -> [u8; 64] {
+        self.0
+            .sign(Hash::of_record(context, record).as_ref())
+            .to_bytes()
+    }
+}
+
+impl DeviceId {
+    /// Whether this device signed the record with [`DeviceKey::sign_record`].
+    pub fn has_signed(&self, context: &str, record: &[u8], sig: &[u8; 64]) -> bool {
+        let id = Hash::of_record(context, record);
+        VerifyingKey::from_bytes(&self.0)
+            .and_then(|key| key.verify_strict(id.as_ref(), &Signature::from(*sig)))
+            .is_ok()
+    }
 }
 
 /// Leaves out the secret.

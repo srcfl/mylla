@@ -1,0 +1,197 @@
+//! The local agent API: JSON over HTTP on a unix socket, and the same as MCP tools (spec §5.2).
+//!
+//! Only this user can reach the socket: it is in the home directory of the daemon, which only this
+//! user may open. So the API has no keys of its own.
+
+mod client;
+pub mod mcp;
+pub mod types;
+
+use std::{
+    convert::Infallible,
+    io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Query, State},
+    http::StatusCode,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use futures_util::Stream;
+use serde::Deserialize;
+use tokio::net::{UnixListener, UnixStream};
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use tokio_util::sync::CancellationToken;
+
+pub use self::client::{Client, ClientError};
+use self::types::{
+    BlameRequest, DiffRequest, ErrorBody, ErrorReply, JoinRequest, ReadRequest, RestoreRequest,
+    ShareRequest, Target, WriteRequest,
+};
+use crate::daemon::{ApiError, Daemon};
+
+/// A request body may hold a file of up to 64 MiB in base64.
+const MAX_BODY: usize = 96 * 1024 * 1024;
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match self.code {
+            "invalid" | "secret_in_text" => StatusCode::BAD_REQUEST,
+            "not_found" => StatusCode::NOT_FOUND,
+            "conflict" => StatusCode::CONFLICT,
+            "forbidden" => StatusCode::FORBIDDEN,
+            "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let body = ErrorReply {
+            error: ErrorBody {
+                code: self.code.into(),
+                message: self.message,
+            },
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+type Reply<T> = Result<Json<T>, ApiError>;
+
+/// The routes, under `/v0`.
+pub fn router(daemon: Daemon) -> Router {
+    Router::new()
+        .route("/v0/status", get(status))
+        .route("/v0/share", post(share))
+        .route("/v0/join", post(join))
+        .route("/v0/list", post(list))
+        .route("/v0/read", post(read))
+        .route("/v0/write", post(write))
+        .route("/v0/restore", post(restore))
+        .route("/v0/log", post(log))
+        .route("/v0/why", post(why))
+        .route("/v0/diff", post(diff))
+        .route("/v0/blame", post(blame))
+        .route("/v0/watch", get(watch))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(daemon)
+}
+
+/// Answers on the socket until `cancel`. A socket that is left from a daemon that is gone is
+/// replaced; one that answers is not.
+pub async fn serve(daemon: Daemon, socket: &Path, cancel: CancellationToken) -> io::Result<()> {
+    if UnixStream::connect(socket).await.is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("a daemon answers at {} already", socket.display()),
+        ));
+    }
+    match std::fs::remove_file(socket) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let listener = UnixListener::bind(socket)?;
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+    let _remove = Remove(socket.to_owned());
+    axum::serve(listener, router(daemon))
+        .with_graceful_shutdown(cancel.cancelled_owned())
+        .await
+}
+
+/// Removes the socket when the server stops.
+struct Remove(PathBuf);
+
+impl Drop for Remove {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn status(State(daemon): State<Daemon>) -> Reply<types::Status> {
+    Ok(Json(daemon.status().await?))
+}
+
+async fn share(
+    State(daemon): State<Daemon>,
+    Json(r): Json<ShareRequest>,
+) -> Reply<types::ShareReply> {
+    Ok(Json(daemon.share(Path::new(&r.path), r.channel).await?))
+}
+
+async fn join(State(daemon): State<Daemon>, Json(r): Json<JoinRequest>) -> Reply<types::JoinReply> {
+    let path = r.path.as_deref().map(Path::new);
+    Ok(Json(daemon.join(&r.ticket, path).await?))
+}
+
+#[derive(Deserialize)]
+struct ListRequest {
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    prefix: String,
+}
+
+async fn list(State(daemon): State<Daemon>, Json(r): Json<ListRequest>) -> Reply<types::ListReply> {
+    Ok(Json(daemon.list(r.folder, &r.prefix).await?))
+}
+
+async fn read(State(daemon): State<Daemon>, Json(r): Json<ReadRequest>) -> Reply<types::ReadReply> {
+    Ok(Json(daemon.read(r).await?))
+}
+
+async fn write(
+    State(daemon): State<Daemon>,
+    Json(r): Json<WriteRequest>,
+) -> Reply<types::WriteReply> {
+    Ok(Json(daemon.write(r).await?))
+}
+
+async fn restore(
+    State(daemon): State<Daemon>,
+    Json(r): Json<RestoreRequest>,
+) -> Reply<types::WriteReply> {
+    Ok(Json(daemon.restore(r).await?))
+}
+
+async fn log(State(daemon): State<Daemon>, Json(r): Json<Target>) -> Reply<types::LogReply> {
+    Ok(Json(daemon.log(r).await?))
+}
+
+async fn why(State(daemon): State<Daemon>, Json(r): Json<Target>) -> Reply<types::LogEntry> {
+    Ok(Json(daemon.why(r).await?))
+}
+
+async fn diff(State(daemon): State<Daemon>, Json(r): Json<DiffRequest>) -> Reply<types::DiffReply> {
+    Ok(Json(daemon.diff(r).await?))
+}
+
+async fn blame(
+    State(daemon): State<Daemon>,
+    Json(r): Json<BlameRequest>,
+) -> Reply<types::BlameReply> {
+    Ok(Json(daemon.blame(r).await?))
+}
+
+#[derive(Deserialize)]
+struct WatchQuery {
+    folder: Option<String>,
+}
+
+/// New ops of a folder as server-sent events, one `op` event each.
+async fn watch(
+    State(daemon): State<Daemon>,
+    Query(query): Query<WatchQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let ops = daemon.watch(query.folder)?;
+    let events = ReceiverStream::new(ops).map(|entry| {
+        let event = Event::default().event("op");
+        Ok(event
+            .json_data(entry)
+            .unwrap_or_else(|_| Event::default().comment("?")))
+    });
+    Ok(Sse::new(events).keep_alive(KeepAlive::default()))
+}

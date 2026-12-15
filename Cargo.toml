@@ -17,14 +17,18 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 mylla-core = { path = "crates/mylla-core" }
 
+anyhow = "=1.0.105"
 async-trait = "=0.1.92"
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
 blake3 = "=1.8.9"
 bytes = { version = "=1.12.2", features = ["serde"] }
 # Its table of letter cases, and the tables of unicode-normalization, are part of the protocol.
 caseless = "=0.2.2"
+clap = { version = "=4.6.10", features = ["derive", "env"] }
 data-encoding = "=2.11.1"
 ed25519-dalek = "=3.0.0"
 fastcdc = "=5.0.0"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 ignore = "=0.4.35"
 iroh = "=1.7.0"
 iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
@@ -34,16 +38,24 @@ proptest = "=1.12.0"
 rand = "=0.10.5"
 # The database of iroh-blobs. Tests change its record of a crash.
 redb = "=4.6.0"
+# The Myllra API, and the local API over its socket. TLS with the crypto that iroh uses, so that
+# aws-lc is not built.
+reqwest = { version = "=0.13.5", default-features = false, features = ["json", "query", "rustls-no-provider"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"] }
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
 rustix = { version = "=1.1.6", features = ["fs"] }
 serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 # How it compares lines is part of the protocol: all peers have to merge alike.
 similar = "=3.3.0"
 tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 tokio = "=1.54.2"
+tokio-stream = { version = "=0.1.19", features = ["sync"] }
 tokio-util = "=0.7.20"
+toml = "=1.2.3"
 tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
 unicode-normalization = "=0.1.26"
 
 # Chunking and hashing are far too slow without optimisation, also in tests.

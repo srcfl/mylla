@@ -8,6 +8,7 @@ pub mod chunk;
 pub mod engine;
 pub mod files;
 pub mod fork;
+pub mod history;
 pub mod id;
 pub mod member;
 pub mod merge;

@@ -793,7 +793,9 @@ impl FolderState {
     }
 
     /// The version that an op left at the last path that it changed. For a move, that is the new one.
-    pub(crate) fn made(&self, id: &OpId) -> VersionId {
+    ///
+    /// Panics if the op is not here.
+    pub fn made(&self, id: &OpId) -> VersionId {
         *self.ops[id].made.last().expect("every op makes a version")
     }
 

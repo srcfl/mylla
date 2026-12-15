@@ -15,21 +15,114 @@ A live, attributed shared folder for agents and people. Working name; an extensi
 
 ## Status
 
-v0 is being built by Claude Code on Fredrik's Mac mini. See [docs/SPEC.md](docs/SPEC.md) for the full spec and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults taken on questions that are still open. Since 2026-12-14 the license is decided: AGPL-3.0, and the repo is public. Native passkeys (WebAuthn) in Mylla itself are wanted as a first-class part of v0, with Myllra/Google sign-in as an alternative.
+v0 is being built by Claude Code. See [docs/SPEC.md](docs/SPEC.md) for the full spec and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults taken on questions that are still open. Since 2026-12-14 the license is decided: AGPL-3.0, and the repo is public. Native passkeys (WebAuthn) in Mylla itself are wanted as a first-class part of v0, with Myllra/Google sign-in as an alternative.
 
 ## Build and test
 
 You need a stable Rust toolchain, 1.91 or later.
 
 ```sh
+cargo build                    # the `mylla` command is target/debug/mylla
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The tests use no network outside the machine. A few that take longer or need the internet only run when asked for, with `cargo test -- --ignored`.
+The tests use no network outside the machine and no Myllra server. A few that take longer or need the internet only run when asked for, with `cargo test -- --ignored`. On a machine with little memory, `cargo test -j 2` keeps the build small.
 
-There is no `mylla` command yet. So far, there is chunking, the content store, the signed op log with its version history, the index that brings a folder back after a restart, sync: devices that are members of a folder get each other's ops and content, live and after they were apart, and files: a folder lives in a directory, where saved files become versions and versions from others appear, with merges and conflict copies when two changed the same file. There is no way yet to start it outside of the tests. See [docs/PLAN.md](docs/PLAN.md) for the phases.
+## Try it: two daemons on one machine
+
+One binary is both the daemon and the command that talks to it. Each daemon has a home directory with its key, its folders and the socket of its API (`~/.local/share/mylla` unless `--home` or `MYLLA_HOME` says otherwise). Here, two daemons, `alice` and `bob`, stand for two laptops. Instead of a Myllra server, their channels are files in a shared directory (`myllra = "file://..."`). That is for trying Mylla only: anyone who can write in that directory can post as anyone.
+
+```sh
+cargo build
+export PATH="$PWD/target/debug:$PATH"
+demo="$PWD/target/demo"
+mkdir -p "$demo/channels" "$demo/alice" "$demo/bob"
+for name in alice bob; do
+  cat > "$demo/$name/config.toml" <<EOF
+agent = "$name-claude"
+person = "$name"
+relay = "off"
+lookup = "off"
+listen = "127.0.0.1:0"
+myllra = "file://$demo/channels"
+EOF
+done
+mylla --home "$demo/alice" daemon 2> "$demo/alice.log" &
+mylla --home "$demo/bob" daemon 2> "$demo/bob.log" &
+sleep 1
+
+# Alice shares a directory and binds it to the channel `demo`.
+mkdir -p "$demo/notes" && echo "first line" > "$demo/notes/plan.md"
+mylla --home "$demo/alice" share "$demo/notes" --channel demo
+#   Shared notes. Others join it with:
+#
+#     mylla join mylla:...
+
+# Bob joins with that ticket. Both daemons read the channel, see each other's binding and connect.
+# They read it every 5 s (`poll_secs` in the config), so that takes up to 5 s.
+mylla --home "$demo/bob" join mylla:... "$demo/bob-notes"
+sleep 6; cat "$demo/bob-notes/plan.md"
+
+# Bob edits the file in his directory. Alice has it within a second, with who wrote it.
+echo "second line" >> "$demo/bob-notes/plan.md"
+sleep 1
+mylla --home "$demo/alice" log "$demo/notes/plan.md"
+mylla --home "$demo/alice" blame "$demo/notes/plan.md"
+mylla --home "$demo/alice" diff "$demo/notes/plan.md"
+mylla --home "$demo/alice" restore "$demo/notes/plan.md@v1" --why "too early"
+mylla --home "$demo/bob" status        # in sync or not, members, direct or relayed, conflicts
+cat "$demo/channels/demo.jsonl"        # the bindings, the ticket and a summary of the changes
+
+kill %1 %2
+```
+
+`cargo test -p mylla --test cli` runs the same steps and checks the output.
+
+With a real Myllra server, leave out `myllra`, `relay`, `lookup` and `listen`, and set `MYLLRA_URL` and `MYLLRA_TOKEN`, or log in with the Myllra command line, whose config Mylla reads but never writes. The daemon asks Myllra who it is (`GET /api/v1/me`), and posts and reads messages in the bound channel. It never prints the token.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `mylla daemon [--seed]` | Runs the daemon. A seed keeps folders without directories |
+| `mylla share <dir> [--channel <ch>]` | Shares a directory and prints a `mylla:` ticket. With a channel, the ticket and this device's binding are posted there, and the channel's bindings decide who is a member |
+| `mylla join <ticket> [<dir>]` | Joins a folder. With `-`, the ticket is read from standard input, so it need not be on a command line |
+| `mylla status` | Per folder: in sync or not, and why not; members, connected directly or through a relay; conflict copies; files that are skipped, held or refused |
+| `mylla list [<prefix>]` | The files, with conflict copies |
+| `mylla log <path>` | Every version: who (agent and person), which session, exact or best effort, why |
+| `mylla why <path>` | The last change and its reason |
+| `mylla blame <path> [<version>]` | Each line with the agent and version that wrote it |
+| `mylla diff <path> [<from>] [<to>]` | A unified diff, by default of the last change |
+| `mylla restore <path>@<version> [--why ...]` | Makes an old version current, as a new version |
+| `mylla mcp` | The agent API as MCP tools on standard input and output |
+
+A path is a path on disk, or a path in the folder with `--folder <name>`. A version is `v1`, `v2` and so on, as `log` numbers them, or the start of an id. With `--json`, the output is for scripts. File names, reasons and agent names from others are escaped, so they cannot move the cursor or fake a line.
+
+## Agent API
+
+The daemon answers JSON over HTTP on the unix socket `api.sock` in its home, with mode 0600:
+
+```sh
+sock=~/.local/share/mylla/api.sock
+json='content-type: application/json'
+curl -s --unix-socket $sock http://mylla/v0/status
+curl -s --unix-socket $sock -H "$json" http://mylla/v0/read -d '{"path": "plan.md", "session": "s1"}'
+curl -s --unix-socket $sock -H "$json" http://mylla/v0/write \
+  -d '{"path": "plan.md", "content": "...", "why": "add the deadline", "ref": "412", "session": "s1"}'
+curl -sN --unix-socket $sock http://mylla/v0/watch      # server-sent events, one per change
+```
+
+`POST /v0/` with `read`, `write`, `list`, `log`, `why`, `diff`, `blame`, `restore`, `share` or `join`, and `GET /v0/status` and `/v0/watch`. A write builds on what its session read last, or on the versions in `base`, so a change that came in meanwhile is merged rather than overwritten. The answer says `written`, `merged` or `conflict`, and names any conflict copy. `"content": null` deletes. Text that looks like a token or a private key is refused with `secret_in_text`, unless `"force": true`. Every write records the agent, its person, the session and the client exactly.
+
+For an MCP client, add the server `mylla mcp`. It has the tools `status`, `list`, `read`, `write`, `delete`, `log`, `why`, `diff`, `blame`, `restore` and `watch`, and takes the session from `--session` or `MYLLRA_SESSION`.
+
+## What works, and what does not yet
+
+Chunking, the content store, the signed op log with its history, sync between members, live and after time apart, folders in directories with merges and conflict copies, the daemon, the commands above, the agent API and MCP, tickets, and folders bound to a Myllra channel: its `mylla:bind` messages make devices members, and the daemon posts a summary of the changes there, at most every 30 s per folder.
+
+Not yet: passkeys and `mylla pair`, `mylla git export`, `purge`, leases, and removing a member with a command (a signed `mylla:unbind` message in the channel does it). See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults and deviations.
 
 ## License
 

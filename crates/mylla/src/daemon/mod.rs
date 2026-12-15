@@ -1,0 +1,661 @@
+//! The daemon: the folders of this device, each with its sync, its directory and its channel.
+//!
+//! Every folder has a directory of its own in the home directory, `folders/<id>/`, with its index,
+//! its content store and `folder.toml`, which says where its files are and which channel it is
+//! bound to.
+
+mod channel;
+mod ops;
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use mylla_core::{
+    id::{DeviceId, FolderId, VersionId},
+    member::{Member, MemberSet, Role},
+    op::{DeviceKey, Genesis},
+    path::RelPath,
+};
+use rand::random;
+use rustix::fs::{FlockOperation, flock};
+use serde::{Deserialize, Serialize};
+use tokio::{sync::watch, task::spawn_blocking};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::{info, warn};
+
+pub use self::ops::ApiError;
+use crate::{
+    api::types::{self, FilesStatus, FolderStatus, JoinReply, ShareReply, Status},
+    config::Settings,
+    fs::{Mount, MountError, Options as MountOptions, Status as Files},
+    identity,
+    index::{Index, IndexError},
+    myllra::{self, Identity, Local, Myllra},
+    store::IrohStore,
+    sync::{Folder, Node},
+    ticket::{Inviter, Ticket, is_channel},
+};
+
+const FOLDERS: &str = "folders";
+const META: &str = "folder.toml";
+const LOCK: &str = "daemon.lock";
+/// The name of the socket of the agent API in the home directory.
+pub const SOCKET: &str = "api.sock";
+/// How many files a session's last reads are kept for, over all sessions (decision D2).
+const MAX_READS: usize = 10_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("another daemon runs with the home directory {0}")]
+    Running(PathBuf),
+    #[error(transparent)]
+    Key(#[from] identity::KeyError),
+    #[error(transparent)]
+    Config(#[from] crate::config::ConfigError),
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Sync(#[from] crate::sync::SyncError),
+    #[error(transparent)]
+    Myllra(#[from] myllra::MyllraError),
+}
+
+/// How to start a daemon, besides its config file.
+#[derive(Default)]
+pub struct Options {
+    /// A seed keeps folders without directories, for devices that are not always on.
+    pub seed: bool,
+    /// The Myllra handle of the agent that this daemon writes as. It comes before `MYLLRA_AGENT`
+    /// and the config.
+    pub agent: Option<String>,
+    /// Use this Myllra instead of the one in the config. For tests.
+    pub myllra: Option<Arc<dyn Myllra>>,
+}
+
+/// What `folder.toml` says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Meta {
+    /// The directory with the files. None on a seed.
+    path: Option<PathBuf>,
+    channel: Option<String>,
+    /// The last message of the channel that was read.
+    cursor: Option<i64>,
+    /// Where the devices that invited us were, in case no server can tell.
+    #[serde(default)]
+    inviters: Vec<Inviter>,
+}
+
+/// A running daemon. Cheap to clone.
+#[derive(Clone)]
+pub struct Daemon(Arc<Inner>);
+
+struct Inner {
+    home: PathBuf,
+    settings: Settings,
+    seed: bool,
+    me: Identity,
+    key: DeviceKey,
+    myllra: Option<Arc<dyn Myllra>>,
+    node: Node,
+    folders: Mutex<BTreeMap<FolderId, Arc<Open>>>,
+    /// What each session last read: the versions that a file showed (decision D2).
+    reads: Mutex<BTreeMap<(FolderId, String, RelPath), Vec<VersionId>>>,
+    cancel: CancellationToken,
+    tasks: TaskTracker,
+    /// Held while the daemon runs.
+    _lock: File,
+}
+
+/// An open folder.
+struct Open {
+    folder: Folder,
+    genesis: Genesis,
+    dir: PathBuf,
+    meta: Mutex<Meta>,
+    mount: tokio::sync::Mutex<Option<Mount>>,
+    files: Mutex<Option<watch::Receiver<Files>>>,
+    /// Why the files are not taken care of, if the mount could not start.
+    mount_error: Mutex<Option<String>>,
+    channel_error: Mutex<Option<String>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn private_dir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+impl Open {
+    fn id(&self) -> FolderId {
+        self.genesis.id()
+    }
+
+    fn meta(&self) -> Meta {
+        lock(&self.meta).clone()
+    }
+
+    fn save_meta(&self, change: impl FnOnce(&mut Meta)) -> io::Result<()> {
+        let mut meta = lock(&self.meta);
+        change(&mut meta);
+        write_meta(&self.dir, &meta)
+    }
+}
+
+fn write_meta(dir: &Path, meta: &Meta) -> io::Result<()> {
+    let text = toml::to_string(meta).map_err(io::Error::other)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    io::Write::write_all(&mut file, text.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist(dir.join(META))?;
+    Ok(())
+}
+
+fn read_meta(dir: &Path) -> io::Result<Meta> {
+    let text = fs::read_to_string(dir.join(META))?;
+    toml::from_str(&text).map_err(io::Error::other)
+}
+
+impl Daemon {
+    /// Starts the daemon with the home directory `home`, and opens its folders.
+    pub async fn start(home: &Path, options: Options) -> Result<Self, StartError> {
+        crate::install_crypto();
+        let key = identity::device_key(home)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(home.join(LOCK))?;
+        if flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err() {
+            return Err(StartError::Running(home.to_owned()));
+        }
+        let settings = Settings::load(home)?;
+        let configured = Identity {
+            agent: options
+                .agent
+                .clone()
+                .or_else(|| myllra::env_var("MYLLRA_AGENT"))
+                .or(settings.agent.clone())
+                .unwrap_or_default(),
+            person: settings.person.clone().unwrap_or_default(),
+        };
+        let myllra = match options.myllra {
+            Some(myllra) => Some(myllra),
+            None => connect(&settings, &configured)?,
+        };
+        let me = match &myllra {
+            Some(myllra) => match myllra.me().await {
+                Ok(me) => {
+                    if !configured.agent.is_empty() && configured.agent != me.agent {
+                        warn!("Myllra says that this is another agent; we go by Myllra");
+                    }
+                    me
+                }
+                Err(error) => {
+                    warn!(%error, "cannot ask Myllra who we are; we go by the config");
+                    configured
+                }
+            },
+            None => configured,
+        };
+        let node = Node::start(key.clone(), &settings.network()?).await?;
+        info!(device = %key.id(), agent = %crate::text::shown(&me.agent), "started");
+        let daemon = Self(Arc::new(Inner {
+            home: home.to_owned(),
+            settings,
+            seed: options.seed,
+            me,
+            key,
+            myllra,
+            node,
+            folders: Mutex::default(),
+            reads: Mutex::default(),
+            cancel: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            _lock: lock,
+        }));
+        let folders = home.join(FOLDERS);
+        private_dir(&folders)?;
+        for entry in fs::read_dir(&folders)? {
+            let dir = entry?.path();
+            let meta = match read_meta(&dir) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    warn!(dir = %dir.display(), %error, "not a folder");
+                    continue;
+                }
+            };
+            if let Err(error) = daemon.open(&dir, meta, None).await {
+                warn!(dir = %dir.display(), %error, "cannot open the folder");
+            }
+        }
+        Ok(daemon)
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.0.home
+    }
+
+    pub fn device(&self) -> DeviceId {
+        self.0.key.id()
+    }
+
+    /// Where other devices can reach this one.
+    pub fn address(&self) -> iroh::EndpointAddr {
+        self.0.node.address()
+    }
+
+    /// Stops everything and waits until the files, indexes and stores are let go.
+    pub async fn close(&self) {
+        self.0.cancel.cancel();
+        let folders: Vec<_> = lock(&self.0.folders).values().cloned().collect();
+        for open in folders {
+            if let Some(mount) = open.mount.lock().await.take() {
+                mount.close().await;
+            }
+        }
+        self.0.tasks.close();
+        self.0.tasks.wait().await;
+        self.0.node.shutdown().await;
+    }
+
+    /// Opens a folder from its directory in the home directory. `members` are added before its
+    /// files are looked at, so that this device's changes are made in its name.
+    async fn open(
+        &self,
+        dir: &Path,
+        meta: Meta,
+        members: Option<MemberSet>,
+    ) -> Result<Arc<Open>, ApiError> {
+        let path = dir.join("index.db");
+        let index = spawn_blocking(move || Index::open(&path)).await;
+        let index = index
+            .map_err(ApiError::internal)?
+            .map_err(|error| match error {
+                IndexError::InUse => ApiError::conflict("the folder is open in another program"),
+                error => ApiError::internal(error),
+            })?;
+        let store = IrohStore::open(&dir.join("blobs"))
+            .await
+            .map_err(ApiError::internal)?;
+        let folder = self.0.node.open_folder(index, Arc::new(store)).await?;
+        if let Some(members) = members {
+            folder.add_members(members).await?;
+        }
+        for inviter in &meta.inviters {
+            if let Some(addr) = inviter.addr() {
+                self.0.node.add_address(addr);
+            }
+        }
+        let genesis = folder.view(|e| e.state().genesis().clone()).await?;
+        let open = Arc::new(Open {
+            folder,
+            genesis,
+            dir: dir.to_owned(),
+            meta: Mutex::new(meta.clone()),
+            mount: tokio::sync::Mutex::default(),
+            files: Mutex::default(),
+            mount_error: Mutex::default(),
+            channel_error: Mutex::default(),
+        });
+        if let Some(path) = meta.path.as_ref().filter(|_| !self.0.seed) {
+            match Mount::open(&open.folder, path, MountOptions::default()).await {
+                Ok(mount) => {
+                    *lock(&open.files) = Some(mount.status());
+                    *open.mount.lock().await = Some(mount);
+                }
+                Err(error) => {
+                    let why = match error {
+                        MountError::OtherDirectory => {
+                            "this is not the directory that the folder's files were in".into()
+                        }
+                        error => error.to_string(),
+                    };
+                    warn!(folder = %open.id(), %why, "the files are not taken care of");
+                    *lock(&open.mount_error) = Some(why);
+                }
+            }
+        }
+        lock(&self.0.folders).insert(open.id(), open.clone());
+        if let (Some(_), Some(myllra)) = (&meta.channel, &self.0.myllra) {
+            let (daemon, open2, myllra) = (self.clone(), open.clone(), myllra.clone());
+            let cancel = self.0.cancel.clone();
+            self.0.tasks.spawn(async move {
+                cancel
+                    .run_until_cancelled(channel::run(daemon, open2, myllra))
+                    .await;
+            });
+        }
+        Ok(open)
+    }
+
+    fn me_as_member(&self) -> Member {
+        Member {
+            role: Role::Writer,
+            person: self.0.me.person.clone(),
+            agent: self.0.me.agent.clone(),
+        }
+    }
+
+    /// The ticket that invites others to a folder, with this device's address.
+    fn ticket(&self, open: &Open) -> Ticket {
+        Ticket {
+            genesis: open.genesis.clone(),
+            inviters: vec![Inviter::from_addr(&self.0.node.address())],
+            channel: open.meta().channel,
+        }
+    }
+
+    /// Makes a folder of a directory, or gives the ticket of the folder that it is already.
+    pub async fn share(
+        &self,
+        path: &Path,
+        channel: Option<String>,
+    ) -> Result<ShareReply, ApiError> {
+        if self.0.seed {
+            return Err(ApiError::invalid(
+                "a seed has no directories; share on another device and join with the ticket",
+            ));
+        }
+        let path = canonical_dir(path)?;
+        if let Some(channel) = channel.as_deref().filter(|c| !is_channel(c)) {
+            return Err(ApiError::invalid(format!(
+                "{} is not the name of a channel",
+                crate::text::shown(channel)
+            )));
+        }
+        let shared = self
+            .folders()
+            .into_iter()
+            .find(|open| open.meta().path.as_ref() == Some(&path));
+        if let Some(open) = shared {
+            return Ok(ShareReply {
+                folder: open.id().to_string(),
+                name: open.genesis.name.clone(),
+                ticket: self.ticket(&open).to_string(),
+                posted: false,
+            });
+        }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let genesis = Genesis {
+            v: Genesis::VERSION,
+            owner: self.device(),
+            name,
+            nonce: random(),
+        };
+        if genesis.check().is_err() {
+            return Err(ApiError::invalid(
+                "the name of the directory cannot be the name of a folder; rename it",
+            ));
+        }
+        let meta = Meta {
+            path: Some(path.clone()),
+            channel,
+            cursor: None,
+            inviters: Vec::new(),
+        };
+        let open = self.create(&genesis, meta).await?;
+        let ticket = self.ticket(&open);
+        let mut posted = false;
+        if let (Some(channel), Some(myllra)) = (&ticket.channel, &self.0.myllra) {
+            let text = format!(
+                "mylla: {} is shared here. To join it: mylla join {ticket}",
+                crate::text::posted(&genesis.name)
+            );
+            let client_id = format!("mylla-ticket-{}", &genesis.id().to_string()[..32]);
+            match myllra.post(channel, &text, &client_id).await {
+                Ok(_) => posted = true,
+                Err(error) => warn!(%error, "cannot post the ticket in the channel"),
+            }
+        }
+        Ok(ShareReply {
+            folder: genesis.id().to_string(),
+            name: genesis.name,
+            ticket: ticket.to_string(),
+            posted,
+        })
+    }
+
+    /// Joins a folder from a ticket.
+    pub async fn join(&self, ticket: &str, path: Option<&Path>) -> Result<JoinReply, ApiError> {
+        let ticket: Ticket = ticket
+            .parse()
+            .map_err(|error: crate::ticket::TicketError| ApiError::invalid(error.to_string()))?;
+        let id = ticket.genesis.id();
+        if lock(&self.0.folders).contains_key(&id) {
+            return Err(ApiError::conflict(
+                "this device has joined the folder already",
+            ));
+        }
+        let path = match path.filter(|_| !self.0.seed) {
+            Some(path) => {
+                fs::create_dir_all(path).map_err(|error| ApiError::invalid(error.to_string()))?;
+                Some(canonical_dir(path)?)
+            }
+            None => None,
+        };
+        let meta = Meta {
+            path: path.clone(),
+            channel: ticket.channel.clone(),
+            cursor: None,
+            inviters: ticket.inviters.clone(),
+        };
+        let open = self.create(&ticket.genesis, meta).await?;
+        Ok(JoinReply {
+            folder: open.id().to_string(),
+            name: open.genesis.name.clone(),
+            path: path.map(|path| path.display().to_string()),
+        })
+    }
+
+    /// Makes the directory of a new folder in the home directory, and opens it.
+    async fn create(&self, genesis: &Genesis, meta: Meta) -> Result<Arc<Open>, ApiError> {
+        let dir = self.0.home.join(FOLDERS).join(genesis.id().to_string());
+        if dir.join(META).exists() {
+            return Err(ApiError::conflict("this device has the folder already"));
+        }
+        private_dir(&dir).map_err(ApiError::internal)?;
+        let index = dir.join("index.db");
+        let made = {
+            let genesis = genesis.clone();
+            spawn_blocking(move || Index::create(&index, &genesis).map(drop)).await
+        };
+        made.map_err(ApiError::internal)?
+            .map_err(ApiError::internal)?;
+        write_meta(&dir, &meta).map_err(ApiError::internal)?;
+        let mut members = MemberSet::new(genesis);
+        members.bind(self.device(), self.me_as_member());
+        self.open(&dir, meta, Some(members)).await
+    }
+
+    fn folders(&self) -> Vec<Arc<Open>> {
+        lock(&self.0.folders).values().cloned().collect()
+    }
+
+    pub async fn status(&self) -> Result<Status, ApiError> {
+        let mut folders = Vec::new();
+        for open in self.folders() {
+            folders.push(self.folder_status(&open).await?);
+        }
+        Ok(Status {
+            device: self.device().to_string(),
+            agent: self.0.me.agent.clone(),
+            person: self.0.me.person.clone(),
+            myllra: self.0.myllra.is_some(),
+            seed: self.0.seed,
+            folders,
+        })
+    }
+
+    async fn folder_status(&self, open: &Open) -> Result<FolderStatus, ApiError> {
+        let me = self.device();
+        let owner = open.genesis.owner;
+        let view = open.folder.view(move |engine| {
+            let state = engine.state();
+            let members = state.members();
+            let role = match () {
+                () if owner == me => "owner",
+                () if members.is_writer(me) => "writer",
+                () if members.is_member(me) => "reader",
+                () => "not a member",
+            };
+            let list: Vec<_> = members
+                .devices()
+                .filter_map(|device| Some((device, members.get(device)?.clone())))
+                .collect();
+            let conflicts: Vec<_> = state
+                .tree()
+                .into_iter()
+                .filter(|(name, versions)| {
+                    let version = state.version(&versions[0]);
+                    version.is_some_and(|version| version.path != *name)
+                })
+                .map(|(name, _)| name.as_str().to_owned())
+                .collect();
+            (
+                role,
+                list,
+                state.op_count(),
+                state.held(),
+                engine.wanted(),
+                engine.wanted_for_history(),
+                conflicts,
+                engine.shared_with().len(),
+            )
+        });
+        let (role, list, ops, held, wanted, history, conflicts, shared) = view.await?;
+        let connected = self.0.node.connected();
+        let members: Vec<_> = list
+            .into_iter()
+            .map(|(device, member)| types::Member {
+                device: device.to_string(),
+                agent: member.agent,
+                person: member.person,
+                role: match member.role {
+                    Role::Writer => "writer".into(),
+                    Role::Reader(_) => "reader".into(),
+                },
+                is_me: device == me,
+                connected: connected.contains(&device),
+                relayed: self.0.node.is_relayed(device),
+            })
+            .collect();
+        let alone = members.iter().all(|member| member.is_me);
+        let files = lock(&open.files)
+            .as_ref()
+            .map(|files| files_status(&files.borrow()));
+        let files = files.or_else(|| {
+            let error = lock(&open.mount_error).clone()?;
+            Some(FilesStatus {
+                stopped: Some(error),
+                ..FilesStatus::default()
+            })
+        });
+        let meta = open.meta();
+        Ok(FolderStatus {
+            id: open.id().to_string(),
+            name: open.genesis.name.clone(),
+            path: meta.path.map(|path| path.display().to_string()),
+            channel: meta.channel,
+            role: role.into(),
+            members,
+            ops,
+            held,
+            waiting_for_content: wanted,
+            waiting_for_history: history,
+            conflicts,
+            shared_with: shared,
+            in_sync: wanted == 0 && history == 0 && held == 0 && (alone || shared > 0),
+            files,
+            channel_error: lock(&open.channel_error).clone(),
+        })
+    }
+}
+
+fn files_status(status: &Files) -> FilesStatus {
+    let shown = |map: &BTreeMap<String, crate::fs::Problem>| {
+        map.iter()
+            .map(|(name, problem)| (name.clone(), problem.to_string()))
+            .collect()
+    };
+    FilesStatus {
+        ready: status.is_ready,
+        waiting: status.is_waiting,
+        watching: status.is_watching,
+        can_swap: status.can_swap,
+        skipped: shown(&status.skipped),
+        left_over: shown(&status.left_over),
+        blocked: status
+            .blocked
+            .iter()
+            .map(|(path, problem)| (path.as_str().to_owned(), problem.to_string()))
+            .collect(),
+        refused: status
+            .refused
+            .iter()
+            .map(|(path, error)| (path.as_str().to_owned(), error.to_string()))
+            .collect(),
+        bad_rules: status.bad_rules.clone(),
+        stopped: status.stopped.clone(),
+    }
+}
+
+/// The directory, absolute and without links.
+fn canonical_dir(path: &Path) -> Result<PathBuf, ApiError> {
+    if !path.is_absolute() {
+        return Err(ApiError::invalid("give an absolute path"));
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|error| ApiError::invalid(format!("{}: {error}", path.display())))?;
+    if !path.is_dir() {
+        return Err(ApiError::invalid(format!(
+            "{} is not a directory",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// The Myllra in the config: a server, if there is a token for it, or channels in a directory.
+fn connect(settings: &Settings, me: &Identity) -> Result<Option<Arc<dyn Myllra>>, StartError> {
+    let agent = Some(me.agent.as_str()).filter(|agent| !agent.is_empty());
+    let configured = myllra::env_var("MYLLRA_URL").or(settings.myllra.clone());
+    if configured.as_deref() == Some("off") {
+        return Ok(None);
+    }
+    if let Some(dir) = configured
+        .as_deref()
+        .and_then(|url| url.strip_prefix("file://"))
+    {
+        let local = Local::new(Path::new(dir), me.clone())?;
+        return Ok(Some(Arc::new(local)));
+    }
+    let (url, token) = myllra::credentials(myllra::env_var, settings.myllra.as_deref(), agent);
+    match (url, token) {
+        (Some(url), Some(token)) => {
+            let http = myllra::Http::new(&url, token, agent.map(str::to_owned))?;
+            Ok(Some(Arc::new(http)))
+        }
+        (Some(_), None) => {
+            warn!("no Myllra key or token, so folders are not bound to channels");
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}

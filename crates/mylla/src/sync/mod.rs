@@ -162,9 +162,23 @@ impl Node {
         Ok(folder)
     }
 
+    /// Whether the connection to a device goes through a relay. `None` if there is none, or if no
+    /// path has been chosen yet.
+    pub fn is_relayed(&self, device: DeviceId) -> Option<bool> {
+        let connection = self.0.context.peers.get(device)?;
+        let paths = connection.paths();
+        let selected = paths.iter().find(|path| path.is_selected());
+        selected.map(|path| path.is_relay())
+    }
+
     /// Ends all connections and closes all folders. After this, their indexes and stores can be
     /// opened again.
     pub async fn close(self) {
+        self.shutdown().await;
+    }
+
+    /// The same as [`close`](Self::close), for an owner that cannot give the node away.
+    pub async fn shutdown(&self) {
         let Context { cancel, tasks, .. } = &self.0.context;
         cancel.cancel();
         self.0.endpoint.close().await;

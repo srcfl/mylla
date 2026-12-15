@@ -1,0 +1,605 @@
+//! The command line: `mylla daemon` and the commands that ask it for something (spec §5.2).
+//!
+//! Everything that comes from people or other devices is escaped before it is printed
+//! (decision D13).
+
+use std::{
+    io::{self, IsTerminal, Read},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use serde::Serialize;
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+use crate::{
+    api::{
+        self, Client,
+        mcp::Mcp,
+        types::{
+            BlameRequest, Caller, DiffRequest, FolderStatus, JoinRequest, LogEntry, Outcome,
+            RestoreRequest, ShareRequest, Target,
+        },
+    },
+    config,
+    daemon::{Daemon, Options, SOCKET},
+    text::shown,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "mylla",
+    version,
+    about = "A live, attributed shared folder for agents and people"
+)]
+pub struct Cli {
+    /// The daemon's home directory. Without it: $MYLLA_HOME, $XDG_DATA_HOME/mylla or
+    /// ~/.local/share/mylla.
+    #[arg(long, global = true)]
+    home: Option<PathBuf>,
+    /// Print the answer as JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Runs the daemon, which keeps the folders in sync and answers the other commands.
+    Daemon {
+        /// Keep folders without directories, for devices that are not always on.
+        #[arg(long)]
+        seed: bool,
+        /// The Myllra handle of the agent that this daemon writes as. Without it, $MYLLRA_AGENT,
+        /// the config, or who Myllra says that the key belongs to.
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Shares a directory as a folder, and prints the ticket that others join with.
+    Share {
+        dir: PathBuf,
+        /// The Myllra channel whose members are the folder's members.
+        #[arg(long)]
+        channel: Option<String>,
+    },
+    /// Joins a folder with a ticket (`-` reads it from standard input).
+    Join {
+        ticket: String,
+        /// Where the files go. Without it, a directory with the folder's name here.
+        dir: Option<PathBuf>,
+    },
+    /// The folders: in sync or not, members, conflicts and files that are skipped.
+    Status,
+    /// The files of a folder.
+    List {
+        /// Only files whose path starts with this.
+        prefix: Option<String>,
+        #[arg(long)]
+        folder: Option<String>,
+    },
+    /// The history of a file: who wrote each version, in which session, and why.
+    Log {
+        path: String,
+        #[arg(long)]
+        folder: Option<String>,
+    },
+    /// Each line of a file with the agent and version that wrote it.
+    Blame {
+        path: String,
+        /// Which version, such as v3. Without it, the current one.
+        version: Option<String>,
+        #[arg(long)]
+        folder: Option<String>,
+    },
+    /// What changed: between two versions, from one to now, or the last change.
+    Diff {
+        path: String,
+        from: Option<String>,
+        to: Option<String>,
+        #[arg(long)]
+        folder: Option<String>,
+    },
+    /// Makes an old version the current one, as a new version: `mylla restore notes.md@v3`.
+    Restore {
+        target: String,
+        #[arg(long)]
+        why: Option<String>,
+        #[arg(long)]
+        folder: Option<String>,
+    },
+    /// Who changed a file last, and why.
+    Why {
+        path: String,
+        #[arg(long)]
+        folder: Option<String>,
+    },
+    /// Serves the agent API as MCP tools on standard input and output.
+    Mcp {
+        /// The agent's session, for calls that name none.
+        #[arg(long, env = "MYLLRA_SESSION")]
+        session: Option<String>,
+    },
+}
+
+pub fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    match runtime.block_on(run(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("mylla: {}", shown(&format!("{error:#}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
+    let home = match cli.home {
+        Some(home) => home,
+        None => config::home(crate::myllra::env_var)?,
+    };
+    let client = || Client::new(&home.join(SOCKET));
+    let print = Print { json: cli.json };
+    let cli_caller = || Caller {
+        session: Some("cli".into()),
+        client: Some("cli".into()),
+    };
+    match cli.command {
+        Command::Daemon { seed, agent } => daemon(&home, seed, agent).await,
+        Command::Mcp { session } => Mcp::new(client()?, session).run().await,
+        Command::Share { dir, channel } => {
+            let path = absolute(&dir)?.display().to_string();
+            let reply = client()?.share(&ShareRequest { path, channel }).await?;
+            print.out(&reply, || {
+                let mut text = format!(
+                    "Shared {}. Others join it with:\n\n  mylla join {}\n",
+                    shown(&reply.name),
+                    reply.ticket
+                );
+                if reply.posted {
+                    text.push_str("\nThe ticket is posted in the channel too.\n");
+                }
+                text
+            })
+        }
+        Command::Join { ticket, dir } => {
+            let ticket = match ticket.as_str() {
+                "-" => read_ticket()?,
+                _ => ticket,
+            };
+            let parsed: crate::ticket::Ticket = ticket.parse()?;
+            let dir = match dir {
+                Some(dir) => dir,
+                None => PathBuf::from(&parsed.genesis.name),
+            };
+            let path = Some(absolute(&dir)?.display().to_string());
+            let reply = client()?.join(&JoinRequest { ticket, path }).await?;
+            print.out(&reply, || {
+                let place = reply.path.as_deref().map_or_else(
+                    || " (without a directory)".to_owned(),
+                    |path| format!(" in {}", shown(path)),
+                );
+                format!(
+                    "Joined {}{place}. Its files come once a member has let this device in.\n",
+                    shown(&reply.name)
+                )
+            })
+        }
+        Command::Status => {
+            let status = client()?.status().await?;
+            print.out(&status, || {
+                let mut text = format!(
+                    "Device {} as {} ({}){}\n",
+                    short(&status.device),
+                    name(&status.agent),
+                    name(&status.person),
+                    if status.seed { ", seed" } else { "" }
+                );
+                if status.folders.is_empty() {
+                    text.push_str("No folders yet. Share one with `mylla share <dir>`.\n");
+                }
+                for folder in &status.folders {
+                    text.push_str(&folder_status(folder));
+                }
+                text
+            })
+        }
+        Command::List { prefix, folder } => {
+            let reply = client()?
+                .list(folder.as_deref(), prefix.as_deref().unwrap_or(""))
+                .await?;
+            print.out(&reply, || {
+                let mut text = String::new();
+                for file in &reply.files {
+                    text.push_str(&format!("{:>10}  {}", file.size, shown(&file.path)));
+                    if let Some(of) = &file.conflict_of {
+                        text.push_str(&format!("  (conflict copy of {})", shown(of)));
+                    }
+                    text.push('\n');
+                }
+                text
+            })
+        }
+        Command::Log { path, folder } => {
+            let reply = client()?.log(&target(folder, &path)?).await?;
+            print.out(&reply, || {
+                let mut text = String::new();
+                for entry in &reply.entries {
+                    text.push_str(&log_line(entry));
+                }
+                text
+            })
+        }
+        Command::Why { path, folder } => {
+            let entry = client()?.why(&target(folder, &path)?).await?;
+            print.out(&entry, || log_line(&entry))
+        }
+        Command::Blame {
+            path,
+            version,
+            folder,
+        } => {
+            let request = BlameRequest {
+                target: target(folder, &path)?,
+                version,
+            };
+            let reply = client()?.blame(&request).await?;
+            print.out(&reply, || {
+                let width = reply.lines.iter().map(|l| name(&l.agent).len()).max();
+                let width = width.unwrap_or(0);
+                let mut text = String::new();
+                for line in &reply.lines {
+                    text.push_str(&format!(
+                        "{:>4} {:width$} | {}\n",
+                        line.n,
+                        name(&line.agent),
+                        content(&line.text)
+                    ));
+                }
+                text
+            })
+        }
+        Command::Diff {
+            path,
+            from,
+            to,
+            folder,
+        } => {
+            let request = DiffRequest {
+                target: target(folder, &path)?,
+                from,
+                to,
+            };
+            let reply = client()?.diff(&request).await?;
+            print.out(&reply, || match &reply.diff {
+                Some(diff) => diff.lines().map(|l| content(l) + "\n").collect(),
+                None => "The versions are not text, or too large to compare.\n".into(),
+            })
+        }
+        Command::Restore {
+            target: text,
+            why,
+            folder,
+        } => {
+            let Some((path, version)) = text.rsplit_once('@') else {
+                bail!("say which version: mylla restore <path>@<version>, such as notes.md@v3");
+            };
+            let request = RestoreRequest {
+                target: target(folder, path)?,
+                caller: cli_caller(),
+                version: version.into(),
+                why,
+            };
+            let reply = client()?.restore(&request).await?;
+            print.out(&reply, || {
+                let outcome = match reply.outcome {
+                    Outcome::Written => "it is the current version",
+                    Outcome::Merged => "merged with a change made at the same time",
+                    Outcome::Conflict => "a change made at the same time is kept as a copy",
+                    Outcome::Pending => "it is not in the files yet",
+                };
+                let mut text = format!(
+                    "Restored {} from {}: {outcome}.\n",
+                    shown(&reply.path),
+                    shown(version)
+                );
+                for copy in &reply.conflict_copies {
+                    text.push_str(&format!("  conflict copy: {}\n", shown(copy)));
+                }
+                text
+            })
+        }
+    }
+}
+
+struct Print {
+    json: bool,
+}
+
+impl Print {
+    fn out<T: Serialize>(&self, value: &T, text: impl FnOnce() -> String) -> anyhow::Result<()> {
+        match self.json {
+            true => println!("{}", serde_json::to_string_pretty(value)?),
+            false => print!("{}", text()),
+        }
+        Ok(())
+    }
+}
+
+async fn daemon(home: &Path, seed: bool, agent: Option<String>) -> anyhow::Result<()> {
+    let filter =
+        EnvFilter::try_from_env("MYLLA_LOG").unwrap_or_else(|_| EnvFilter::new("warn,mylla=info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
+        .init();
+    let options = Options {
+        seed,
+        agent,
+        ..Options::default()
+    };
+    let daemon = Daemon::start(home, options).await?;
+    let socket = home.join(SOCKET);
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("signals");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        stop.cancel();
+    });
+    tracing::info!(socket = %socket.display(), "listening");
+    let served = api::serve(daemon.clone(), &socket, cancel).await;
+    daemon.close().await;
+    served.with_context(|| format!("cannot answer at {}", socket.display()))
+}
+
+fn read_ticket() -> anyhow::Result<String> {
+    if io::stdin().is_terminal() {
+        eprint!("Ticket: ");
+    }
+    let mut ticket = String::new();
+    io::stdin().take(8192).read_to_string(&mut ticket)?;
+    Ok(ticket.trim().to_owned())
+}
+
+/// An absolute path, with links resolved as far as the path exists. The rest may be a file that
+/// was deleted.
+fn absolute(path: &Path) -> anyhow::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut existing = path.as_path();
+    let mut rest = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(mut found) => {
+                found.extend(rest.iter().rev());
+                return Ok(found);
+            }
+            Err(_) => match (existing.parent(), existing.file_name()) {
+                (Some(parent), Some(name)) => {
+                    rest.push(name.to_owned());
+                    existing = parent;
+                }
+                _ => return Ok(path),
+            },
+        }
+    }
+}
+
+fn target(folder: Option<String>, path: &str) -> anyhow::Result<Target> {
+    let path = match folder {
+        Some(_) => path.to_owned(),
+        None => absolute(Path::new(path))?.display().to_string(),
+    };
+    Ok(Target { folder, path })
+}
+
+fn short(id: &str) -> &str {
+    &id[..id.len().min(12)]
+}
+
+fn name(handle: &str) -> String {
+    match handle {
+        "" => "?".into(),
+        handle => shown(handle).into_owned(),
+    }
+}
+
+/// A line of a file. Tabs stay; what a terminal would act on is escaped.
+fn content(line: &str) -> String {
+    line.split('\t')
+        .map(|part| shown(part).into_owned())
+        .collect::<Vec<_>>()
+        .join("\t")
+}
+
+fn log_line(entry: &LogEntry) -> String {
+    let n = entry.n.as_deref().unwrap_or("");
+    let mut text = format!(
+        "{n:>4}  {}  {:<7}  {} ({})",
+        time(entry.wall_ms),
+        entry.kind,
+        name(&entry.agent),
+        name(&entry.person),
+    );
+    if let Some(session) = &entry.session {
+        text.push_str(&format!(" session {}", shown(session)));
+    }
+    text.push_str(&format!("  {}", entry.precision));
+    if !entry.verified {
+        text.push_str(", unverified");
+    }
+    if !entry.counts {
+        text.push_str(", does not count");
+    }
+    if let Some(from) = &entry.from {
+        text.push_str(&format!("  from {}", shown(from)));
+    }
+    if let Some(why) = &entry.why {
+        text.push_str(&format!("  \"{}\"", shown(why)));
+    }
+    if let Some(reference) = &entry.reference {
+        text.push_str(&format!("  ref {}", shown(reference)));
+    }
+    text.push_str(&format!("  op {}\n", short(&entry.op)));
+    text
+}
+
+fn folder_status(folder: &FolderStatus) -> String {
+    let mut text = format!("\n{}  ", shown(&folder.name));
+    if folder.in_sync {
+        text.push_str("in sync");
+    } else {
+        let mut why = Vec::new();
+        if folder.waiting_for_content > 0 {
+            why.push(format!("{} files on their way", folder.waiting_for_content));
+        }
+        if folder.waiting_for_history > 0 {
+            why.push(format!(
+                "{} old versions on their way",
+                folder.waiting_for_history
+            ));
+        }
+        if folder.held > 0 {
+            why.push(format!(
+                "{} changes wait for their writer's binding",
+                folder.held
+            ));
+        }
+        if folder.shared_with == 0 && folder.members.iter().any(|m| !m.is_me) {
+            why.push("no other device has all changes from here yet".into());
+        }
+        text.push_str(&format!("NOT in sync: {}", why.join(", ")));
+    }
+    text.push_str(&format!(
+        "\n  id {}  {}  {} ops",
+        short(&folder.id),
+        folder.role,
+        folder.ops
+    ));
+    if let Some(path) = &folder.path {
+        text.push_str(&format!("  in {}", shown(path)));
+    }
+    if let Some(channel) = &folder.channel {
+        text.push_str(&format!("  channel {}", shown(channel)));
+    }
+    text.push('\n');
+    for member in &folder.members {
+        let how = match (member.is_me, member.connected, member.relayed) {
+            (true, _, _) => "this device",
+            (_, false, _) => "not connected",
+            (_, true, Some(true)) => "connected through a relay",
+            (_, true, Some(false)) => "connected directly",
+            (_, true, None) => "connected",
+        };
+        text.push_str(&format!(
+            "  {} ({}) {} {}, {how}\n",
+            name(&member.agent),
+            name(&member.person),
+            member.role,
+            short(&member.device)
+        ));
+    }
+    if !folder.conflicts.is_empty() {
+        text.push_str(&format!("  {} conflict copies:\n", folder.conflicts.len()));
+        for copy in &folder.conflicts {
+            text.push_str(&format!("    {}\n", shown(copy)));
+        }
+    }
+    if let Some(error) = &folder.channel_error {
+        text.push_str(&format!("  channel: {}\n", shown(error)));
+    }
+    if let Some(files) = &folder.files {
+        if let Some(stopped) = &files.stopped {
+            text.push_str(&format!(
+                "  files are NOT taken care of: {}\n",
+                shown(stopped)
+            ));
+        } else if !files.ready {
+            let what = match files.waiting {
+                true => "waiting for the folder's history before looking at the files",
+                false => "looking at the files",
+            };
+            text.push_str(&format!("  {what}\n"));
+        }
+        if !files.watching {
+            text.push_str(
+                "  the system does not report changes, so all files are looked at often\n",
+            );
+        }
+        let lists = [
+            ("skipped", &files.skipped),
+            ("left over", &files.left_over),
+            ("blocked", &files.blocked),
+            ("refused", &files.refused),
+        ];
+        for (what, list) in lists {
+            for (path, why) in list {
+                text.push_str(&format!("  {what}: {}: {}\n", shown(path), shown(why)));
+            }
+        }
+        for rule in &files.bad_rules {
+            text.push_str(&format!("  .myllaignore: {}\n", shown(rule)));
+        }
+    }
+    text
+}
+
+/// UTC, to the second.
+fn time(wall_ms: i64) -> String {
+    let secs = wall_ms.div_euclid(1000);
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_utc() {
+        assert_eq!(time(0), "1970-01-01 00:00:00Z");
+        assert_eq!(time(1_765_800_000_000), "2025-12-15 12:00:00Z");
+        assert_eq!(time(951_782_400_000), "2000-02-29 00:00:00Z");
+        assert_eq!(time(-1000), "1969-12-31 23:59:59Z");
+    }
+
+    #[test]
+    fn a_line_cannot_drive_the_terminal_but_keeps_its_tabs() {
+        assert_eq!(content("a\tb\x1b[2J"), "a\tb\\u{1b}[2J");
+    }
+
+    #[test]
+    fn a_path_that_is_gone_is_still_absolute() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("a/b.md");
+        let found = absolute(&gone).unwrap();
+        assert_eq!(found, dir.path().canonicalize().unwrap().join("a/b.md"));
+    }
+}

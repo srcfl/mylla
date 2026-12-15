@@ -2,12 +2,122 @@
 //! (docs/OPEN-QUESTIONS.md).
 
 use std::{
+    fs, io,
     net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
 };
 
 use iroh::{RelayUrl, RelayUrlParseError};
+use serde::Deserialize;
+
+/// The name of the config file in the home directory of a daemon.
+pub const FILE: &str = "config.toml";
+/// How often a daemon reads the channels of its folders.
+const POLL: Duration = Duration::from_secs(5);
+/// The shortest time between two summaries of one folder in its channel (spec §5.3).
+const SUMMARY: Duration = Duration::from_secs(30);
+
+/// The config file of a daemon, `config.toml` in its home directory. Everything has a default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    /// The Myllra handle of the agent that this daemon writes as. `MYLLRA_AGENT` comes first. With
+    /// a Myllra server, it says who we are.
+    pub agent: Option<String>,
+    /// The handle of the person who owns the agent.
+    pub person: Option<String>,
+    /// `default`, `off` or the URL of a relay.
+    pub relay: Option<String>,
+    /// `n0`, `off` or the URL of a pkarr server.
+    pub lookup: Option<String>,
+    /// Where to listen, such as `127.0.0.1:0`. All interfaces if not set.
+    pub listen: Option<SocketAddr>,
+    /// The Myllra server, such as `https://myllra.example.com`. `MYLLRA_URL` comes first. With
+    /// `file:///some/dir`, channels are files in that directory, for tests and for trying Mylla on
+    /// one machine: anyone who can write there can post as anyone. With `off`, none, even if the
+    /// Myllra command line has a key.
+    pub myllra: Option<String>,
+    /// How often to read the channels of the folders, in seconds.
+    pub poll_secs: Option<u64>,
+    /// The shortest time between two summaries of one folder, in seconds.
+    pub summary_secs: Option<u64>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {0}: {1}")]
+    Io(PathBuf, #[source] io::Error),
+    #[error("{0}: {1}")]
+    Invalid(PathBuf, String),
+    #[error("{0} is not `default`, `off` or a URL")]
+    Address(String),
+    #[error("there is no home directory; set MYLLA_HOME")]
+    NoHome,
+}
+
+impl Settings {
+    /// Reads `config.toml` in `home`, if there is one.
+    pub fn load(home: &Path) -> Result<Self, ConfigError> {
+        let path = home.join(FILE);
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                toml::from_str(&text).map_err(|error| ConfigError::Invalid(path, error.to_string()))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(ConfigError::Io(path, error)),
+        }
+    }
+
+    /// How to reach other devices.
+    pub fn network(&self) -> Result<Config, ConfigError> {
+        fn parse(text: &Option<String>) -> Option<&str> {
+            text.as_deref().map(str::trim)
+        }
+        let relay = match parse(&self.relay) {
+            None => Relay::default(),
+            Some(text) => text
+                .parse()
+                .map_err(|_| ConfigError::Address(text.into()))?,
+        };
+        let lookup = match parse(&self.lookup) {
+            None => Lookup::default(),
+            Some(text) => text
+                .parse()
+                .map_err(|_| ConfigError::Address(text.into()))?,
+        };
+        Ok(Config {
+            relay,
+            lookup,
+            bind: self.listen,
+        })
+    }
+
+    pub fn poll(&self) -> Duration {
+        self.poll_secs
+            .map_or(POLL, Duration::from_secs)
+            .max(Duration::from_millis(100))
+    }
+
+    pub fn summary_every(&self) -> Duration {
+        self.summary_secs.map_or(SUMMARY, Duration::from_secs)
+    }
+}
+
+/// The home directory of the daemon: `MYLLA_HOME`, else `$XDG_DATA_HOME/mylla`, else
+/// `~/.local/share/mylla` (spec §5.2).
+pub fn home(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, ConfigError> {
+    let set = |name| var(name).filter(|value: &String| !value.is_empty());
+    if let Some(home) = set("MYLLA_HOME") {
+        return Ok(home.into());
+    }
+    if let Some(data) = set("XDG_DATA_HOME") {
+        return Ok(Path::new(&data).join("mylla"));
+    }
+    let home = set("HOME").ok_or(ConfigError::NoHome)?;
+    Ok(Path::new(&home).join(".local/share/mylla"))
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
@@ -88,6 +198,51 @@ impl FromStr for Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_config_file_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Settings::load(dir.path()).unwrap(), Settings::default());
+        let text = "agent = \"a-claude\"\nrelay = \"off\"\nlookup = \"off\"\n\
+                    listen = \"127.0.0.1:0\"\npoll_secs = 1\n";
+        fs::write(dir.path().join(FILE), text).unwrap();
+        let settings = Settings::load(dir.path()).unwrap();
+        assert_eq!(settings.agent.as_deref(), Some("a-claude"));
+        assert_eq!(settings.network().unwrap(), Config::local());
+        assert_eq!(settings.poll(), Duration::from_secs(1));
+        assert_eq!(settings.summary_every(), SUMMARY);
+
+        fs::write(dir.path().join(FILE), "agnet = \"x\"\n").unwrap();
+        assert!(matches!(
+            Settings::load(dir.path()),
+            Err(ConfigError::Invalid(..))
+        ));
+        let bad = Settings {
+            relay: Some("nowhere".into()),
+            ..Settings::default()
+        };
+        assert!(matches!(bad.network(), Err(ConfigError::Address(_))));
+    }
+
+    #[test]
+    fn the_home_directory_follows_the_environment() {
+        let get = |vars: &[(&str, &str)]| {
+            let vars = vars.to_vec();
+            home(move |name| {
+                let found = vars.iter().find(|(k, _)| *k == name);
+                found.map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(
+            get(&[("HOME", "/h")]).unwrap(),
+            Path::new("/h/.local/share/mylla")
+        );
+        let xdg = [("HOME", "/h"), ("XDG_DATA_HOME", "/d")];
+        assert_eq!(get(&xdg).unwrap(), Path::new("/d/mylla"));
+        let mine = [("HOME", "/h"), ("MYLLA_HOME", "/m")];
+        assert_eq!(get(&mine).unwrap(), Path::new("/m"));
+        assert!(matches!(get(&[]), Err(ConfigError::NoHome)));
+    }
 
     #[test]
     fn relays_and_lookups_are_read_from_text() {

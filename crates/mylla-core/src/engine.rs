@@ -220,6 +220,14 @@ impl<S: OpStore> Engine<S> {
         self.has_heard_from_all() && self.peers.values().all(|peer| peer.ahead.is_empty())
     }
 
+    /// The connected devices that have been sent every op that this device has, and have taken
+    /// them. Their content may still be on its way.
+    pub fn shared_with(&self) -> BTreeSet<DeviceId> {
+        let peers = self.peers.values();
+        let done = peers.filter(|peer| peer.ready && peer.todo.is_empty() && peer.unacked == 0);
+        done.map(|peer| peer.device).collect()
+    }
+
     /// How many streams to peers there are.
     pub fn links(&self) -> usize {
         self.peers.len()
