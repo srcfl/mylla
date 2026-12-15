@@ -392,7 +392,8 @@ impl<S: OpStore> Engine<S> {
                 entry.is_some_and(|it| it.is_current(*stamp) && it.spelling == *spelling);
             let path = entry.map_or(path, |entry| entry.path.clone());
             missing.remove(&path);
-            if !is_known {
+            // A refused change may have been taken back. Then only a read can tell.
+            if !is_known || self.refused.contains_key(&path) {
                 suspects.read.insert(path, spelling.clone());
             }
         }

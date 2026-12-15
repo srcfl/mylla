@@ -576,6 +576,32 @@ mod changes {
         assert_eq!(kinds(&a.look()), [&put("c.md", "3")]);
     }
 
+    /// A refused change that someone takes back leaves a file as we know it, which no look reads. It
+    /// is not refused any more, so it gets the folder's changes again. Found by the simulation.
+    #[test]
+    fn are_refused_no_more_when_they_are_taken_back() {
+        let mut members = writers(2);
+        members.bind(key(1).id(), member(1, Role::Reader(None)));
+        let mut a = Machine::new(0, &members);
+        let mut b = Machine::new(1, &members);
+        a.dir.write("a.md", "1");
+        a.look();
+        sync(&mut a, &mut b);
+        b.apply();
+        assert!(b.dir.rename("a.md", "x.md"));
+        let (_, refused) = b.try_look(&[""]);
+        assert_eq!(refused.len(), 2);
+        assert!(b.dir.rename("x.md", "a.md"));
+        let (_, refused) = b.try_look(&[""]);
+        assert_eq!(refused, BTreeMap::new());
+        assert_eq!(*b.engine.refused(), BTreeMap::new());
+        a.dir.write("a.md", "2");
+        a.look();
+        sync(&mut a, &mut b);
+        b.apply();
+        assert_eq!(b.texts(), [("a.md", "2")]);
+    }
+
     /// The file can be in a newer version than the folder's: an old backup of the index, or a file
     /// that was copied from another device.
     #[test]
