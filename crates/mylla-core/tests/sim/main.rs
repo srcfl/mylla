@@ -136,7 +136,8 @@ fn without_exec(content: &Content) -> Content {
     }
 }
 
-/// One peer has a Mac, and one has a disk that knows no executable files.
+/// One peer has a Mac, and one has a disk that knows no executable files. On half of the runs, all
+/// of its files look executable, as on FAT.
 fn file_system(n: u32) -> FileSystem {
     FileSystem {
         ignores_case: n == 1,
@@ -185,12 +186,14 @@ impl World {
         let members = writers(PEERS as u32);
         let peer = |n| {
             let disk = Disk::new(&members);
+            let mut dir = Dir::new(file_system(n));
+            dir.all_exec = seed % 2 == 1;
             Peer {
                 n,
                 engine: start(disk.clone(), key(n), file_system(n)),
                 blobs: BTreeSet::new(),
                 backup: (disk, BTreeSet::new()),
-                dir: Dir::new(file_system(n)),
+                dir,
                 side: false,
                 wall: NOON,
                 told: BTreeMap::new(),
@@ -1300,7 +1303,7 @@ impl World {
         let expected = tree.iter().map(|(name, ids)| {
             let content = version(ids).content.unwrap();
             let content = Content {
-                exec: content.exec && dir.file_system.keeps_exec,
+                exec: dir.shown_exec(content.exec),
                 ..content
             };
             (name.clone(), (ids.clone(), content))

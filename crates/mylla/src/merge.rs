@@ -29,8 +29,8 @@ const RETRY: Duration = Duration::from_millis(500);
 /// The wait after the content store has failed, as when the disk is full.
 const RETRY_STORE: Duration = Duration::from_secs(30);
 
-/// Goes on until the folder is closed.
-pub async fn run(folder: Folder) {
+/// Goes on until the folder is closed. Every open folder has one.
+pub(crate) async fn run(folder: Folder) {
     let merge = async {
         loop {
             let Err(error) = merge_all(&folder).await;

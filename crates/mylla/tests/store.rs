@@ -212,6 +212,37 @@ async fn repeated_chunks_are_missing_once() {
     );
 }
 
+/// Only the start is read, as of the rules about what to ignore.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_of_a_file() {
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let data = noise("start", 1_000_000);
+        let content = import(&**store, &data).await.unwrap();
+        for max in [0, 1, 65_536, 999_999, 1_000_000, u64::MAX] {
+            let start = store.read_start(&content, max).await.unwrap();
+            let len = data.len().min(usize::try_from(max).unwrap());
+            assert_eq!(start, data[..len], "{max}");
+        }
+
+        // Nothing after it has to be here.
+        let [first, second] = ["first", "second"].map(|seed| noise(seed, MIN_CHUNK * 2));
+        let id = store.put(first.clone().into()).await.unwrap();
+        let missing = Hash::of(&second);
+        let list = [id.0, missing.0].concat();
+        let content = Content {
+            size: (first.len() + second.len()) as u64,
+            exec: false,
+            chunks: store.put(list.into()).await.unwrap(),
+            root: Hash::of(&[first.clone(), second].concat()),
+        };
+        let start = store.read_start(&content, 1000).await.unwrap();
+        assert_eq!(start, first[..1000]);
+        let error = store.read_start(&content, first.len() as u64 + 1).await;
+        assert!(matches!(error, Err(StoreError::Missing(id)) if id == missing));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn limits_are_kept() {
     let (_dir, stores) = stores().await;

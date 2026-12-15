@@ -12,9 +12,9 @@ use std::{
 
 use mylla::{
     config::Config,
-    fs::{Mount, MountError, Options, Problem, Status},
+    fs::{MAX_RULES, Mount, MountError, Options, Problem, Status},
     index::{Index, IndexError},
-    store::IrohStore,
+    store::{ContentStore, IrohStore},
     sync::{Folder, Node},
 };
 use mylla_core::{
@@ -304,12 +304,14 @@ async fn both_change_files_while_offline_and_then_meet() {
             .copied()
             .collect()
     );
-    let merges = a
-        .ops()
-        .await
-        .into_iter()
-        .filter(|op| matches!(op.kind, OpKind::Merge { .. }));
-    assert_eq!(merges.count(), 1, "one of them merged");
+    // Both may merge at the same moment. Then they make the same version.
+    let merges = a.ops().await.into_iter().filter_map(|op| match op.kind {
+        OpKind::Merge { path, content } => Some((path, content)),
+        _ => None,
+    });
+    let merges: Vec<_> = merges.collect();
+    assert!(!merges.is_empty(), "one of them merged");
+    assert!(merges.iter().all(|merge| *merge == merges[0]), "{merges:?}");
 
     // Someone settles a conflict by deleting the copy.
     fs::remove_file(b.at(copy)).unwrap();
@@ -455,6 +457,85 @@ async fn secrets_and_what_the_rules_say_stay_here() {
     b.close().await;
 }
 
+/// Only the first 64 KiB of the rules count, also for a device that has them from others.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_start_of_the_rules_counts() {
+    let mut a = Device::new(0, &[0, 1]).await;
+    a.mount().await;
+    let rules = format!("drafts/\n#{}\nnotes.md\n", "-".repeat(MAX_RULES as usize));
+    a.write(".myllaignore", &rules);
+    a.write("drafts/a.md", "not yet");
+    a.write("notes.md", "for everyone");
+    until("written", async || a.ops().await.len() == 2).await;
+
+    let mut b = Device::new(1, &[0, 1]).await;
+    b.write("drafts/b.md", "not yet either");
+    a.knows(&b);
+    b.knows(&a);
+    b.mount().await;
+    until("there", async || b.read("notes.md").is_some()).await;
+    assert_eq!(b.status().bad_rules, Vec::<String>::new());
+    b.write("later.md", "later");
+    until("there", async || a.read("later.md").is_some()).await;
+    let names: BTreeSet<_> = b.ops().await.iter().flat_map(paths).collect();
+    let expected = [".myllaignore", "later.md", "notes.md"];
+    assert_eq!(names, expected.map(String::from).into());
+    a.close().await;
+    b.close().await;
+}
+
+/// Someone has made a directory with the name of the rules. Then there are none.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_that_are_not_a_file() {
+    let (a, b) = Device::pair().await;
+    a.write(".myllaignore/a.md", "a");
+    a.write("notes.md", "notes");
+    until("there", async || b.read(".myllaignore/a.md").is_some()).await;
+    until("there", async || b.read("notes.md").is_some()).await;
+    b.write("later.md", "later");
+    until("there", async || a.read("later.md").is_some()).await;
+    for device in [&a, &b] {
+        let problem = ".myllaignore is not a file";
+        until("shown", async || device.status().bad_rules == [problem]).await;
+    }
+    a.close().await;
+    b.close().await;
+}
+
+/// A device that joins with files of its own waits for the folder's rules, also while nobody is there
+/// to give them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_joins_alone_waits_for_the_rules() {
+    let mut a = Device::new(0, &[0, 1]).await;
+    a.mount().await;
+    a.write(".myllaignore", "drafts/\n");
+    a.write("notes.md", "for everyone");
+    until("written", async || a.ops().await.len() == 2).await;
+
+    let mut b = Device::new(1, &[0, 1]).await;
+    b.write("drafts/b.md", "not yet");
+    b.write("mine.md", "mine");
+    let mount = Mount::open(&b.folder, &b.files(), Options::default()).await;
+    b.mount = Some(mount.unwrap());
+    // Longer than a first write waits for others here.
+    sleep(Duration::from_secs(4)).await;
+    let status = b.status();
+    assert!(status.is_waiting && !status.is_ready, "{status:?}");
+    assert_eq!(b.ops().await.len(), 0);
+
+    a.knows(&b);
+    b.knows(&a);
+    until("ready", async || b.status().is_ready).await;
+    until("there", async || a.read("mine.md").is_some()).await;
+    assert!(!b.status().is_waiting);
+    let names: BTreeSet<_> = b.ops().await.iter().flat_map(paths).collect();
+    let expected = [".myllaignore", "mine.md", "notes.md"];
+    assert_eq!(names, expected.map(String::from).into());
+    assert!(a.read("drafts/b.md").is_none());
+    a.close().await;
+    b.close().await;
+}
+
 /// Nothing outside of the folder's directory is read or written (decision D12).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_link_leads_nowhere() {
@@ -541,6 +622,8 @@ async fn a_file_that_is_too_large_stays_here() {
     until("written", async || a.ops().await.len() == 1).await;
     let skipped = a.status().skipped;
     assert_eq!(skipped.get("huge.bin"), Some(&Problem::TooLarge(MAX_FILE)));
+    // Before anything of it was stored.
+    assert!(a.store.size().await.unwrap() < 1024 * 1024);
     a.close().await;
 }
 

@@ -80,7 +80,10 @@ impl DiskEntry {
 pub struct FileSystem {
     /// Whether `notes.md` and `Notes.md` are the same file, as on most Macs.
     pub ignores_case: bool,
-    /// Whether a file can be executable. If not, the folder's own files stay what they are.
+    /// Whether a file can be executable. If not, what a file shows of it means nothing: some file
+    /// systems show every file as executable, as FAT does on Linux and macOS, and others none. The
+    /// folder's files stay what they are, and a new file is as executable as the version at its
+    /// path, if there is one.
     pub keeps_exec: bool,
 }
 
@@ -114,7 +117,8 @@ pub struct Files {
     /// By the name of the temporary file. Either step 3 may have been taken or not, or the temporary
     /// file has not been removed yet.
     pub swaps: BTreeMap<String, Swap>,
-    /// The inode of the folder's directory, once all files in it have been looked at.
+    /// What identifies the folder's directory, such as its inode, once all files in it have been
+    /// looked at.
     pub root: Option<u64>,
 }
 
@@ -479,19 +483,37 @@ impl<S: OpStore> Engine<S> {
         self.state.version(versions.first()?)?.content
     }
 
-    /// The content of a file that was `before`. It is as executable as the folder says, unless someone
-    /// has changed that since we looked.
-    fn read_as(&self, before: Option<&DiskEntry>, file: &Found) -> Content {
-        let same = before.filter(|before| before.stamp.exec == file.stamp.exec);
+    /// The content of a file at `name` that was `before`. It is as executable as the folder says,
+    /// unless someone has changed that since we looked.
+    fn read_as(&self, name: &RelPath, before: Option<&DiskEntry>, file: &Found) -> Content {
+        let keeps_exec = self.file_system.keeps_exec;
+        let same = before.filter(|before| !keeps_exec || before.stamp.exec == file.stamp.exec);
         let known = same.and_then(|before| self.content_of(&before.versions));
+        let exec = match known {
+            Some(known) => known.exec,
+            None if keeps_exec => file.stamp.exec,
+            None => {
+                let heads = self.state.heads(name);
+                let last = heads.iter().find_map(|head| head.content);
+                last.is_some_and(|content| content.exec)
+            }
+        };
         Content {
-            exec: known.map_or(file.stamp.exec, |known| known.exec),
+            exec,
             ..file.content
         }
     }
 
     fn is_unchanged(&self, before: &DiskEntry, file: &Found) -> bool {
-        self.content_of(&before.versions) == Some(self.read_as(Some(before), file))
+        self.content_of(&before.versions) == Some(self.read_as(&before.path, Some(before), file))
+    }
+
+    /// Whether a file on disk has this content, as far as the file system can show it.
+    fn shows(&self, file: Content, content: Content) -> bool {
+        match self.file_system.keeps_exec {
+            true => file == content,
+            false => blobs(&file) == blobs(&content),
+        }
     }
 
     /// The path in the folder that a file belongs to. For a conflict copy, that is not its name.
@@ -543,7 +565,7 @@ impl<S: OpStore> Engine<S> {
             let path = before.as_ref().map(|before| self.path_of(before));
             let kind = OpKind::Put {
                 path: path.unwrap_or_else(|| name.clone()),
-                content: self.read_as(before.as_ref(), &file),
+                content: self.read_as(&name, before.as_ref(), &file),
             };
             if let Some(id) = self.write_over(work, &name, &copies, kind, &base) {
                 let entry = file.entry(&name, vec![id]);
@@ -607,7 +629,7 @@ impl<S: OpStore> Engine<S> {
             let kind = OpKind::Move {
                 from: from.clone(),
                 to: to.clone(),
-                content: self.read_as(Some(entry), file),
+                content: self.read_as(&to, Some(entry), file),
             };
             // If it replaces too many versions, then it is a new file and one that is gone.
             if let Ok(id) = self.write_one(work, kind, base) {
@@ -724,8 +746,8 @@ impl<S: OpStore> Engine<S> {
         })
     }
 
-    /// Says that all files in the directory with this inode have been looked at. Until then, they
-    /// are compared with the history of the folder.
+    /// Says that all files in the directory that this identifies have been looked at. Until then,
+    /// they are compared with the history of the folder.
     pub fn looked_at_all(&mut self, root: u64) -> Result<(), S::Error> {
         self.files.root = Some(root);
         let change = FilesChange {
@@ -785,7 +807,8 @@ impl<S: OpStore> Engine<S> {
             // executable.
             let is_right = before.is_some_and(|before| {
                 let is_exec = before.stamp.exec == content.exec || !self.file_system.keeps_exec;
-                is_exec && self.content_of(&before.versions) == Some(content)
+                let known = self.content_of(&before.versions);
+                is_exec && known.is_some_and(|known| self.shows(known, content))
             });
             match before {
                 Some(before) if is_right && before.versions == *versions => {}
@@ -933,7 +956,7 @@ impl<S: OpStore> Engine<S> {
                 Ok(()) => {
                     let kind = OpKind::Put {
                         path: self.path_of(before),
-                        content: self.read_as(Some(before), file),
+                        content: self.read_as(&swap.path, Some(before), file),
                     };
                     let id = self.write_over(work, &swap.path, &[], kind, &before.versions);
                     id.map(|id| vec![id])
@@ -968,12 +991,9 @@ impl<S: OpStore> Engine<S> {
         let Some(swap) = self.files.swaps.get(name).cloned() else {
             return Ok(Outcome::default());
         };
-        let after = self.content_of(&swap.after).map(|content| Content {
-            exec: content.exec && self.file_system.keeps_exec,
-            ..content
-        });
+        let after = self.content_of(&swap.after);
         let has_swapped = match temp {
-            Some(temp) => after != Some(temp.content),
+            Some(temp) => !after.is_some_and(|after| self.shows(temp.content, after)),
             // It was given the real name. With another file there before, it would still exist.
             None => swap.before.is_none() && is_there,
         };

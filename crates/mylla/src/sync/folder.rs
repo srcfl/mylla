@@ -36,6 +36,7 @@ use super::{
 };
 use crate::{
     index::{Index, IndexError},
+    merge,
     store::{ContentStore, StoreError},
 };
 
@@ -149,6 +150,8 @@ impl Folder {
             context: context.clone(),
         };
         context.tasks.spawn_blocking(move || driver.run(inbox));
+        // Also when nobody keeps the files in a directory.
+        context.tasks.spawn(merge::run(folder.clone()));
         Ok(folder)
     }
 
@@ -211,11 +214,6 @@ impl Folder {
     /// Returns when the folder is closed.
     pub(crate) async fn closed(&self) {
         self.0.cancel.cancelled().await;
-    }
-
-    /// When the first write no longer waits for what other devices have.
-    pub(crate) fn write_at(&self) -> Instant {
-        self.0.write_at
     }
 
     /// Only one at a time can take care of the files on disk.
@@ -298,12 +296,30 @@ impl Folder {
     /// Returns a whole file, if it is not larger than `max`. What is missing or damaged is fetched
     /// from the connected devices.
     pub async fn read(&self, content: &Content, max: u64) -> Result<Bytes, SyncError> {
-        match self.0.store.read(content, max).await {
+        self.read_some(content, max, true).await
+    }
+
+    /// The same, but a larger file is cut off after `max` bytes.
+    pub async fn read_start(&self, content: &Content, max: u64) -> Result<Bytes, SyncError> {
+        self.read_some(content, max, false).await
+    }
+
+    async fn read_some(
+        &self,
+        content: &Content,
+        max: u64,
+        whole: bool,
+    ) -> Result<Bytes, SyncError> {
+        let read = async || match whole {
+            true => self.0.store.read(content, max).await,
+            false => self.0.store.read_start(content, max).await,
+        };
+        match read().await {
             Err(StoreError::Missing(_) | StoreError::Content(_)) => {}
             file => return Ok(file?),
         }
         self.repair(content).await?;
-        Ok(self.0.store.read(content, max).await?)
+        Ok(read().await?)
     }
 
     /// Fetches what is missing or damaged of a file. Reads all of it to find out.

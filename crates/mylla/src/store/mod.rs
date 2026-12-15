@@ -159,6 +159,31 @@ pub trait ContentStore: Send + Sync + 'static {
         self.export(content, &mut file).await?;
         Ok(file.into())
     }
+
+    /// Returns the first `max` bytes of the file, or all of it if it is not larger. Only what is
+    /// returned is read and checked.
+    async fn read_start(&self, content: &Content, max: u64) -> Result<Bytes> {
+        if content.size <= max {
+            return self.read(content, max).await;
+        }
+        let (mut verifier, mut start) = (Verifier::new(content), Vec::new());
+        for &id in chunk_list(self, content).await?.ids() {
+            if start.len() as u64 >= max {
+                break;
+            }
+            let chunk = self
+                .get(id, MAX_CHUNK as u64)
+                .await?
+                .ok_or(StoreError::Missing(id))?;
+            verifier.chunk(id, &chunk)?;
+            start.extend_from_slice(&chunk);
+        }
+        if (start.len() as u64) < max {
+            return Err(ContentError::BadFile.into());
+        }
+        start.truncate(usize::try_from(max).unwrap_or(usize::MAX));
+        Ok(start.into())
+    }
 }
 
 async fn chunk_list<S: ContentStore + ?Sized>(store: &S, content: &Content) -> Result<ChunkList> {

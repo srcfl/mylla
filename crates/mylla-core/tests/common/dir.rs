@@ -44,6 +44,8 @@ impl File {
 pub struct Dir {
     pub files: BTreeMap<String, File>,
     pub file_system: FileSystem,
+    /// If files cannot be executable, whether all of them look as if they were, as on FAT.
+    pub all_exec: bool,
     pub now_ns: i64,
     inodes: u64,
 }
@@ -53,8 +55,17 @@ impl Dir {
         Self {
             files: BTreeMap::new(),
             file_system,
+            all_exec: false,
             now_ns: NOON * 1_000_000 + 1,
             inodes: 0,
+        }
+    }
+
+    /// Whether a file that should be executable or not looks so.
+    pub fn shown_exec(&self, exec: bool) -> bool {
+        match self.file_system.keeps_exec {
+            true => exec,
+            false => self.all_exec,
         }
     }
 
@@ -118,7 +129,7 @@ impl Dir {
         self.inodes += 1;
         let file = File {
             text: text.to_owned(),
-            exec: exec && self.file_system.keeps_exec,
+            exec: self.shown_exec(exec),
             inode: self.inodes,
             mtime_ns: self.now_ns,
         };
@@ -172,7 +183,8 @@ impl Dir {
 
     pub fn set_exec(&mut self, name: &str, exec: bool) {
         let spelling = self.spelling(name).unwrap();
-        self.files.get_mut(&spelling).unwrap().exec = exec && self.file_system.keeps_exec;
+        let exec = self.shown_exec(exec);
+        self.files.get_mut(&spelling).unwrap().exec = exec;
     }
 
     /// Makes a file as old as if the daemon had started much later.

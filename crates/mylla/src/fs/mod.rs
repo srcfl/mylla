@@ -45,7 +45,6 @@ use self::{
 };
 use crate::{
     index::{Index, IndexError},
-    merge,
     store::StoreError,
     sync::{CATCH_UP, Folder, Now, SyncError},
 };
@@ -106,6 +105,10 @@ pub struct Options {
 pub struct Status {
     /// Whether all files have been looked at since the start.
     pub is_ready: bool,
+    /// Whether it waits for the folder's ops before it looks at its files for the first time. Some
+    /// of them may be in the folder's history, or what its rules keep out. Another device has to be
+    /// there to give them.
+    pub is_waiting: bool,
     /// What is in the directory and not in the folder, and why. Nothing here is touched.
     pub skipped: BTreeMap<String, Problem>,
     /// Temporary files that stay because nobody else may have what is in them, and why.
@@ -139,11 +142,11 @@ impl Mount {
         let path = path.to_owned();
         let dir = spawn_blocking(move || Dir::open(&path)).await;
         let dir = Arc::new(dir.map_err(io::Error::from)??);
-        let (inode, file_system) = (dir.inode(), dir.file_system());
+        let (id, file_system) = (dir.id(), dir.file_system());
         let is_same = folder.change(move |engine, _| {
             engine.mount(file_system);
             let files = engine.files();
-            let is_other = files.root.is_some_and(|root| root != inode);
+            let is_other = files.root.is_some_and(|root| root != id);
             // Nobody knows which directory it was if the first look at it did not come to its end.
             let is_unsure = files.root.is_none() && !files.is_empty();
             if is_unsure || is_other && options.has_moved {
@@ -346,7 +349,6 @@ enum Done {
 impl Worker {
     async fn run(mut self, lock: OwnedMutexGuard<()>, cancel: CancellationToken) {
         let folder = self.folder.clone();
-        let merges = tokio::spawn(merge::run(folder.clone()));
         let start = async {
             self.recover().await?;
             self.wait_for_ops().await
@@ -360,7 +362,6 @@ impl Worker {
             Ok(()) => self.work(&cancel).await,
             error => error,
         };
-        merges.abort();
         self.jobs.shutdown().await;
         let stopped = match result {
             Ok(()) | Err(Stop::Sync(SyncError::Closed)) => "closed".to_owned(),
@@ -438,6 +439,14 @@ impl Worker {
     async fn recover(&mut self) -> Result<(), Stop> {
         let swaps = self.folder.view(|engine| engine.files().swaps.clone());
         for (temp, swap) in swaps.await? {
+            let (dir, cut_off) = (self.dir.clone(), swap.clone());
+            match spawn_blocking(move || dir.finish_exchange(&cut_off)).await? {
+                Err(error) if !dir::is_absent(&error) => {
+                    self.leave(&temp, error.into());
+                    continue;
+                }
+                _ => {}
+            }
             let file = match self.dir.stamp(&temp) {
                 Ok(None) => None,
                 Ok(Some(_)) => match read(&self.folder, &self.dir, &temp).await {
@@ -472,24 +481,39 @@ impl Worker {
         Ok(())
     }
 
-    /// If there are files in the directory of a new device, they may be in the folder's history.
+    /// If there are files in the directory of a new device, they may be in the folder's history, and
+    /// the folder's rules may keep some of them out. So it waits for the folder's ops: for as long
+    /// as no other device is there, and then for up to [`JOIN_WAIT`].
     async fn wait_for_ops(&self) -> Result<(), Stop> {
+        let dir = self.dir.clone();
+        let is_empty = spawn_blocking(move || dir.is_empty()).await?;
+        // If we cannot tell, there may be files.
+        if is_empty.unwrap_or(false) {
+            return Ok(());
+        }
         let mut changes = self.folder.changes();
+        let mut deadline = None;
         loop {
             changes.mark_unchanged();
             let state = |engine: &Engine<_>| {
                 let is_new = engine.files().root.is_none();
-                (!is_new || engine.is_caught_up(), engine.ready().is_empty())
+                (!is_new || engine.is_caught_up(), !engine.ready().is_empty())
             };
-            let (is_caught_up, is_alone) = self.folder.view(state).await?;
-            let deadline = match is_alone {
-                true => self.folder.write_at(),
-                false => self.folder.write_at() + JOIN_WAIT,
-            };
-            if is_caught_up || Instant::now() >= deadline {
+            let (is_caught_up, has_others) = self.folder.view(state).await?;
+            if has_others {
+                deadline.get_or_insert(Instant::now() + JOIN_WAIT);
+            }
+            let is_over = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+            let is_waiting = !is_caught_up && !is_over;
+            self.status
+                .send_if_modified(|status| show(&mut status.is_waiting, is_waiting));
+            if is_caught_up || is_over {
                 return Ok(());
             }
-            let _ = timeout_at(deadline, changes.changed()).await;
+            match deadline {
+                Some(deadline) => drop(timeout_at(deadline, changes.changed()).await),
+                None => changes.changed().await.map_err(|_| SyncError::Closed)?,
+            }
         }
     }
 
@@ -498,7 +522,11 @@ impl Worker {
         self.check_dir().await?;
         let mut places = self.places.take();
         if places.contains("") || places.contains(RULES) {
-            let Some(rules) = self.read_rules().await? else {
+            let (rules, problem) = self.read_rules().await?;
+            let Some(rules) = rules else {
+                let problem = problem.into_iter().collect();
+                self.status
+                    .send_if_modified(|status| show(&mut status.bad_rules, problem));
                 places.insert(RULES.to_owned());
                 let retry = places.into_iter();
                 retry.for_each(|place| self.places.add_later(place, FIRST_RETRY));
@@ -508,11 +536,13 @@ impl Worker {
                 self.ignore = Arc::new(Ignore::new(&rules));
                 self.places.set_ignore(self.ignore.clone());
                 self.rules = rules;
-                let errors = self.ignore.errors.clone();
-                self.status.send_modify(|status| status.bad_rules = errors);
                 self.needs_plan = true;
                 places.insert(String::new());
             }
+            let errors = problem.into_iter().chain(self.ignore.errors.clone());
+            let errors = errors.collect();
+            self.status
+                .send_if_modified(|status| show(&mut status.bad_rules, errors));
         }
         if places.contains("") {
             places = [String::new()].into();
@@ -533,9 +563,9 @@ impl Worker {
         }
     }
 
-    /// Returns `None` if they cannot be had now. To go on without them could make files public that
-    /// someone wants to keep to themselves.
-    async fn read_rules(&self) -> Result<Option<String>, Stop> {
+    /// Returns the rules, or `None` if they cannot be had now: to go on without them could make
+    /// files public that someone wants to keep to themselves. And what is wrong with them.
+    async fn read_rules(&self) -> Result<(Option<String>, Option<String>), Stop> {
         let dir = self.dir.clone();
         let read = move || {
             let mut rules = Vec::new();
@@ -543,34 +573,40 @@ impl Worker {
             file.take(MAX_RULES).read_to_end(&mut rules)?;
             Ok::<_, io::Error>(rules)
         };
-        let rules = match spawn_blocking(read).await? {
-            Ok(rules) => Ok(rules),
+        let (rules, problem) = match spawn_blocking(read).await? {
+            Ok(rules) => (Ok(rules), None),
             // The folder may have rules that are not on disk yet.
-            Err(error) if dir::is_absent(&error) => self.shared_rules().await?,
-            Err(error) => Err(error.to_string()),
-        };
-        match rules {
-            Ok(rules) => Ok(Some(String::from_utf8_lossy(&rules).into_owned())),
-            Err(error) => {
-                let error = vec![format!("cannot read {RULES}: {error}")];
-                self.status.send_modify(|status| status.bad_rules = error);
-                Ok(None)
+            Err(error) if dir::is_absent(&error) => (self.shared_rules(false).await?, None),
+            // Something else has the name, such as a directory. The folder may still have rules.
+            Err(error) if error.kind() == ErrorKind::InvalidInput => {
+                let problem = format!("{RULES} is not a file");
+                (self.shared_rules(false).await?, Some(problem))
             }
-        }
+            // Then the folder's rules are the best that we have.
+            Err(error) => {
+                let problem = format!("cannot read {RULES}: {error}");
+                (self.shared_rules(true).await?, Some(problem))
+            }
+        };
+        Ok(match rules {
+            Ok(rules) => (Some(String::from_utf8_lossy(&rules).into_owned()), problem),
+            Err(error) => (None, Some(format!("cannot get {RULES}: {error}"))),
+        })
     }
 
-    async fn shared_rules(&self) -> Result<Result<Vec<u8>, String>, Stop> {
-        let find = |engine: &Engine<_>| {
+    /// The rules that the folder has. Unless `always`, there are none if this device has had the
+    /// file: then someone has just removed it.
+    async fn shared_rules(&self, always: bool) -> Result<Result<Vec<u8>, String>, Stop> {
+        let find = move |engine: &Engine<_>| {
             let path = RelPath::parse(RULES).expect("it is a good name");
-            // Without it there, someone has just removed the file.
-            let is_new = !engine.files().entries.contains_key(&path);
+            let is_new = always || !engine.files().entries.contains_key(&path);
             let tree = is_new.then(|| engine.state().tree())?;
             engine.state().version(&tree.get(&path)?[0])?.content
         };
         let Some(content) = self.folder.view(find).await? else {
             return Ok(Ok(Vec::new()));
         };
-        Ok(match self.folder.read(&content, MAX_RULES).await {
+        Ok(match self.folder.read_start(&content, MAX_RULES).await {
             Ok(rules) => Ok(rules.into()),
             Err(SyncError::Closed) => return Err(SyncError::Closed.into()),
             Err(error) => Err(error.to_string()),
@@ -695,8 +731,8 @@ impl Worker {
             return Ok(());
         }
         self.is_complete = true;
-        let inode = self.dir.inode();
-        let mark = move |engine: &mut Engine<_>, _| Ok((engine.looked_at_all(inode)?, Vec::new()));
+        let id = self.dir.id();
+        let mark = move |engine: &mut Engine<_>, _| Ok((engine.looked_at_all(id)?, Vec::new()));
         Ok(self.folder.change(mark).await?)
     }
 
@@ -1080,6 +1116,13 @@ impl Worker {
     }
 }
 
+/// Replaces what is shown, and returns whether that has changed.
+fn show<T: PartialEq>(shown: &mut T, now: T) -> bool {
+    let has_changed = *shown != now;
+    *shown = now;
+    has_changed
+}
+
 fn is_under(name: &str, place: &str) -> bool {
     let rest = name.strip_prefix(place);
     rest.is_some_and(|rest| place.is_empty() || rest.is_empty() || rest.starts_with('/'))
@@ -1285,7 +1328,7 @@ async fn export(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{fs, path::PathBuf};
 
     use mylla_core::{
         member::{Member, MemberSet, Role},
@@ -1334,9 +1377,20 @@ mod tests {
             .unwrap()
     }
 
+    /// Swaps two files in one step.
+    fn exchange(a: &Path, b: &Path) {
+        let (cwd, flags) = (rustix::fs::CWD, rustix::fs::RenameFlags::EXCHANGE);
+        rustix::fs::renameat_with(cwd, a, cwd, b, flags).unwrap();
+    }
+
     /// Writes a new version of `a.md` and swaps it in by hand, as far as `will_swap` and the swap
     /// itself, and then the program ends. Returns the name of the temporary file.
-    async fn crash_after_a_swap(folder: &Folder, root: &Path, text: &'static str) -> String {
+    async fn crash_after_a_swap(
+        folder: &Folder,
+        root: &Path,
+        text: &'static str,
+        swap: impl FnOnce(&Path, &Path),
+    ) -> String {
         let text = text.as_bytes();
         let content = folder.store().import(Box::new(text), false).await.unwrap();
         let path = RelPath::parse("a.md").unwrap();
@@ -1362,7 +1416,7 @@ mod tests {
         }
         let temp = ".mylla~crash".to_owned();
         fs::write(root.join(&temp), text).unwrap();
-        let swap = {
+        let will_swap = {
             let temp = temp.clone();
             folder.change(move |engine, _| {
                 let room = Room { small: 1, large: 1 };
@@ -1370,16 +1424,8 @@ mod tests {
                 Ok((engine.will_swap(vec![step.swap(temp)])?, Vec::new()))
             })
         };
-        assert_eq!(swap.await.unwrap().len(), 1);
-        let (a, b) = (root.join("a.md"), root.join(&temp));
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &a,
-            rustix::fs::CWD,
-            &b,
-            rustix::fs::RenameFlags::EXCHANGE,
-        )
-        .unwrap();
+        assert_eq!(will_swap.await.unwrap().len(), 1);
+        swap(&root.join("a.md"), &root.join(&temp));
         temp
     }
 
@@ -1401,7 +1447,7 @@ mod tests {
         }
         mount.close().await;
 
-        let temp = crash_after_a_swap(&folder, &root, "two\n").await;
+        let temp = crash_after_a_swap(&folder, &root, "two\n", exchange).await;
         assert_eq!(ops(&folder).await, 2);
         let mount = Mount::open(&folder, &root, Options::default())
             .await
@@ -1415,7 +1461,7 @@ mod tests {
 
         // Someone saved the old file at the last moment.
         mount.close().await;
-        let temp = crash_after_a_swap(&folder, &root, "one\ntwo\n").await;
+        let temp = crash_after_a_swap(&folder, &root, "one\ntwo\n", exchange).await;
         fs::write(root.join(&temp), "two\nthree\n").unwrap();
         let mount = Mount::open(&folder, &root, Options::default())
             .await
@@ -1427,7 +1473,31 @@ mod tests {
         })
         .await;
         assert_eq!(ops(&folder).await, 5);
+
+        // Where files cannot swap names in one step, it takes three. The first one or two were
+        // taken.
         mount.close().await;
+        let texts = ["three\n", "four\n"];
+        for (steps, text) in [1, 2].into_iter().zip(texts) {
+            let swap = |a: &Path, temp: &Path| {
+                let out = PathBuf::from(format!("{}-out", temp.display()));
+                fs::rename(a, &out).unwrap();
+                if steps == 2 {
+                    fs::rename(temp, a).unwrap();
+                }
+            };
+            crash_after_a_swap(&folder, &root, text, swap).await;
+            let mount = Mount::open(&folder, &root, Options::default())
+                .await
+                .unwrap();
+            let read = || fs::read_to_string(root.join("a.md")).ok();
+            until("written", || read().as_deref() == Some(text)).await;
+            until("removed", || fs::read_dir(&root).unwrap().count() == 1).await;
+            // Nobody has deleted the file, or written it again.
+            assert_eq!(ops(&folder).await, 5 + steps);
+            assert_eq!(read().as_deref(), Some(text));
+            mount.close().await;
+        }
         node.close().await;
     }
 }

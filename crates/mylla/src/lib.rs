@@ -6,6 +6,6 @@ pub mod config;
 pub mod fs;
 pub mod identity;
 pub mod index;
-pub mod merge;
+mod merge;
 pub mod store;
 pub mod sync;

@@ -193,6 +193,7 @@ impl Machine {
     fn restart(&mut self) {
         let disk = self.engine.store().clone();
         self.engine = Engine::new(disk.load(), disk.files.clone(), disk, key(self.n));
+        self.engine.mount(self.dir.file_system);
         for content in self.blobs.keys() {
             let Ok(_) = self.engine.step(0, Event::Tick);
             let Ok(_) = self.engine.step(0, Event::Fetched(*content, Fetched::All));
@@ -259,10 +260,44 @@ fn sync(a: &mut Machine, b: &mut Machine) {
     }
 }
 
+/// What a disk can do: one that keeps the executable bit, one that shows no file as executable, and
+/// one that shows all of them so, as FAT does.
+const DISKS: [(FileSystem, bool); 3] = [
+    (
+        FileSystem {
+            ignores_case: false,
+            keeps_exec: true,
+        },
+        false,
+    ),
+    (NO_EXEC, false),
+    (NO_EXEC, true),
+];
+
+const NO_EXEC: FileSystem = FileSystem {
+    ignores_case: false,
+    keeps_exec: false,
+};
+
+impl Machine {
+    /// Puts its files on another kind of disk.
+    fn on(&mut self, (file_system, all_exec): (FileSystem, bool)) {
+        self.dir.file_system = file_system;
+        self.dir.all_exec = all_exec;
+        self.engine.mount(file_system);
+    }
+}
+
 /// Two devices with the same file.
 fn two_with(name: &str, text: &str) -> [Machine; 2] {
+    two_on(DISKS[0], name, text)
+}
+
+/// The same, where the first one has its files on this kind of disk.
+fn two_on(disk: (FileSystem, bool), name: &str, text: &str) -> [Machine; 2] {
     let members = writers(2);
     let [mut a, mut b] = [0, 1].map(|n| Machine::new(n, &members));
+    a.on(disk);
     a.dir.write(name, text);
     a.look();
     b.looked();
@@ -360,6 +395,45 @@ mod changes {
         a.apply();
         assert_eq!(a.texts(), [("run.sh", "echo 2")]);
         assert!(a.dir.get("run.sh").unwrap().exec);
+    }
+
+    /// On a disk that keeps no executable bit, what a file shows of it means nothing. Many show all
+    /// files as executable.
+    #[test]
+    fn of_the_executable_bit_where_there_is_none() {
+        for disk @ (_, all_exec) in DISKS[1..].iter().copied() {
+            // A new file is not executable.
+            let [mut a, mut b] = two_on(disk, "notes.md", "text");
+            assert!(!b.dir.get("notes.md").unwrap().exec, "{all_exec}");
+            b.dir.create("run.sh", "echo", true);
+            b.look();
+            sync(&mut a, &mut b);
+            a.apply();
+            assert_eq!(a.look(), []);
+
+            // One that is stays so, whether it is saved in place or as a new file.
+            a.dir.write("run.sh", "echo 2");
+            a.look();
+            a.dir.replace("run.sh", "echo 3");
+            a.look();
+            a.dir.write("notes.md", "more text");
+            a.look();
+            sync(&mut a, &mut b);
+            b.apply();
+            assert_eq!(b.texts(), [("notes.md", "more text"), ("run.sh", "echo 3")]);
+            let shown = |name| b.dir.get(name).unwrap().exec;
+            assert!(shown("run.sh") && !shown("notes.md"), "{all_exec}");
+
+            // One that someone made at the same time is as executable as the one that is there.
+            b.dir.create("new.sh", "echo", true);
+            b.look();
+            sync(&mut a, &mut b);
+            a.dir.create("new.sh", "echo 4", false);
+            let ops = a.look();
+            let is_exec =
+                matches!(&ops[..], [Op { kind: OpKind::Put { content, .. }, .. }] if content.exec);
+            assert!(is_exec, "{all_exec}: {ops:?}");
+        }
     }
 
     #[test]
@@ -771,10 +845,14 @@ mod steps {
     #[test]
     fn a_crash_at_any_point() {
         // A new file, a changed one, one that goes, and one that becomes executable.
-        for what in ["new", "changed", "gone", "executable"] {
+        let cases = ["new", "changed", "gone", "executable"].into_iter();
+        let cases = cases.flat_map(|what| DISKS.map(|disk| (what, disk)));
+        // Where there is no executable bit, nothing changes on disk.
+        let cases = cases.filter(|(what, (disk, _))| disk.keeps_exec || *what != "executable");
+        for (what, disk) in cases {
             for point in 0..5 {
                 for saves in [false, true] {
-                    let [mut a, mut b] = two_with("a.md", "1\n2\n3\n");
+                    let [mut a, mut b] = two_on(disk, "a.md", "1\n2\n3\n");
                     match what {
                         "new" => drop(b.dir.write("b.md", "new")),
                         "changed" => drop(b.dir.write("a.md", "1\n2\nthree\n")),
@@ -811,8 +889,12 @@ mod steps {
                     }
                     a.restart();
                     a.look();
-                    let made = a.ops_since(ops).len();
-                    assert_eq!(made, saved, "{what}, {point}, {saves}");
+                    let made = a.ops_since(ops);
+                    assert_eq!(
+                        made.len(),
+                        saved,
+                        "{what}, {point}, {saves}, {disk:?}: {made:?}"
+                    );
                     a.settle();
                     let texts: BTreeMap<_, _> = a.texts().into_iter().collect();
                     let expected = match (what, saves) {
@@ -827,7 +909,7 @@ mod steps {
                         (_, false) => "1\n2\n3\n",
                     };
                     let has_it = texts.values().any(|text| *text == expected);
-                    assert!(has_it, "{what}, {point}, {saves}: {texts:?}");
+                    assert!(has_it, "{what}, {point}, {saves}, {disk:?}: {texts:?}");
                 }
             }
         }

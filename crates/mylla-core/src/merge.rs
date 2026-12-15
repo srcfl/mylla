@@ -84,8 +84,10 @@ impl<'a> Text<'a> {
             return None;
         }
         let text = str::from_utf8(file).ok()?;
-        let count = file.iter().filter(|byte| matches!(byte, b'\n' | b'\r'));
-        if count.count() > MAX_LINES {
+        // As lines are split: `\r\n` ends one, and so do `\r` and `\n` on their own.
+        let count = |end| file.iter().filter(|byte| **byte == end).count();
+        let pairs = file.windows(2).filter(|pair| pair == b"\r\n").count();
+        if count(b'\n') + count(b'\r') - pairs > MAX_LINES {
             return None;
         }
         let is_open = !text.is_empty() && !text.ends_with('\n');
@@ -268,6 +270,13 @@ mod tests {
         assert!(merge("a.md", &lines, &lines, start).is_some());
         for more in [format!("{lines}\n"), format!("{lines}\r")] {
             assert!(merge("a.md", &lines, &more, start).is_none());
+        }
+        // On Windows, a line ends in two characters.
+        let lines = "\r\n".repeat(MAX_LINES);
+        assert!(merge("a.md", &lines, &lines, start).is_some());
+        for more in ["\n", "\r", "\r\n", "\n\r"] {
+            let more = format!("{lines}{more}");
+            assert!(merge("a.md", &lines, &more, start).is_none(), "{more:?}");
         }
     }
 

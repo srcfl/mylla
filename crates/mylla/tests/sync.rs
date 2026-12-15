@@ -570,6 +570,36 @@ async fn after_a_partition_both_sides_have_everything() {
     synced(&[&a, &b, &c], 6).await;
 }
 
+/// Two versions that were made at the same time become one. Nobody has to keep the files in a
+/// directory for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_made_at_the_same_time_are_merged() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    a.knows(&b);
+    a.write("notes.md", b"one\ntwo\nthree\n").await.unwrap();
+    synced(&[&a, &b], 1).await;
+    let dir = b.close().await;
+    a.write("notes.md", b"ONE\ntwo\nthree\n").await.unwrap();
+    let b = Device::open(1, dir).await;
+    b.write("notes.md", b"one\ntwo\nTHREE\n").await.unwrap();
+    b.knows(&a);
+    let merged = b"ONE\ntwo\nTHREE\n".to_vec();
+    until("merged", async || {
+        let (heads, read) = (b.heads("notes.md").await, b.read("notes.md").await);
+        heads.len() == 1 && read.as_ref() == Some(&merged)
+    })
+    .await;
+    until("merged", async || {
+        a.read("notes.md").await.as_ref() == Some(&merged)
+    })
+    .await;
+    let ops = a.all_ops().await.into_iter().map(|op| op.read().unwrap());
+    assert!(
+        ops.into_iter()
+            .any(|op| matches!(op.kind, OpKind::Merge { .. }))
+    );
+}
+
 /// Puts back an index as it was before.
 fn restore(dir: &TempDir, index: Vec<u8>) {
     for file in fs::read_dir(dir.path()).unwrap().map(Result::unwrap) {

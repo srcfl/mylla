@@ -12,6 +12,7 @@ use std::{
 
 use mylla_core::{
     files::{FileSystem, Listing, Stamp, Swap},
+    id::Hash,
     path::RelPath,
     state::DraftError,
 };
@@ -22,6 +23,7 @@ use rustix::{
     },
     io::Errno,
 };
+use tracing::warn;
 
 use super::ignore::Ignore;
 
@@ -29,6 +31,8 @@ use super::ignore::Ignore;
 const TEMP: &str = RelPath::TEMP_PREFIX;
 /// One that has not been written to its end. If it is still there after a crash, it is worth nothing.
 const UNFINISHED: &str = ".mylla~new-";
+/// What the name of a file has at its end while it is between two names, see [`Dir::exchange`].
+const OUT: &str = "-out";
 
 /// How much older than it is a file that we wrote is made to look. Then a later change always gives
 /// it another time, also on a file system whose clock has steps.
@@ -118,7 +122,7 @@ pub fn is_unfinished(temp: &str) -> bool {
 pub struct Dir {
     fd: OwnedFd,
     path: PathBuf,
-    inode: u64,
+    id: u64,
     file_system: FileSystem,
     can_swap: bool,
 }
@@ -133,11 +137,11 @@ impl Dir {
     pub fn open(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
         let fd = open(&path, DIR, Mode::empty())?;
-        let inode = fstat(&fd)?.st_ino;
+        let id = identify(&fd)?;
         let mut dir = Self {
             fd,
             path,
-            inode,
+            id,
             file_system: FileSystem::default(),
             can_swap: true,
         };
@@ -149,8 +153,9 @@ impl Dir {
         &self.path
     }
 
-    pub fn inode(&self) -> u64 {
-        self.inode
+    /// What tells this directory apart from others that its path may lead to another time.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn file_system(&self) -> FileSystem {
@@ -169,6 +174,27 @@ impl Dir {
         let here = fstat(&self.fd).map(|it| (it.st_dev, it.st_ino));
         let there = stat(&self.path).map(|it| (it.st_dev, it.st_ino));
         here.is_ok() && here.ok() == there.ok()
+    }
+
+    /// Whether there is nothing in the directory but temporary files and what is always ignored.
+    pub fn is_empty(&self) -> io::Result<bool> {
+        let ignore = Ignore::default();
+        for entry in rustix::fs::Dir::read_from(&self.fd)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let bytes = name.to_bytes();
+            if matches!(bytes, b"." | b"..") || bytes.starts_with(TEMP.as_bytes()) {
+                continue;
+            }
+            let is_dir = matches!(Self::kind(&self.fd, name), Ok(Kind::Dir));
+            let is_ignored = name
+                .to_str()
+                .is_ok_and(|name| ignore.is_ignored(name, is_dir));
+            if !is_ignored {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Finds out what the file system can do.
@@ -407,6 +433,12 @@ impl Dir {
 
     /// Gives two files each other's names, or takes or gives one if there is only one file. Fails
     /// with [`AlreadyExists`](ErrorKind::AlreadyExists) if something else is there now.
+    ///
+    /// An error means that the names have not changed. Once they have, it returns `Ok`, even if the
+    /// directory could not be synced. A crash may then undo the swap, which [`Engine::recover`]
+    /// sorts out.
+    ///
+    /// [`Engine::recover`]: mylla_core::engine::Engine::recover
     pub fn swap(&self, swap: &Swap) -> io::Result<()> {
         let (dir, name) = self.parent(&swap.spelling, false)?;
         let (_, temp) = swap.temp.rsplit_once('/').unwrap_or(("", &swap.temp));
@@ -417,35 +449,68 @@ impl Dir {
         {
             return Err(ErrorKind::AlreadyExists.into());
         }
+        // What if a directory took the name a moment ago? If we cannot tell, it has not.
+        let is_taken = || matches!(self.stamp(&swap.temp), Ok(None));
         match (&swap.before, swap.after.is_empty()) {
             (Some(_), false) => {
                 self.exchange(&dir, temp, name)?;
-                // What if a directory took the name a moment ago?
-                if self.stamp(&swap.temp)?.is_none() {
+                if is_taken() {
                     self.exchange(&dir, temp, name)?;
                     return Err(ErrorKind::AlreadyExists.into());
                 }
             }
             (Some(_), true) => {
                 rename_new(&dir, name, temp)?;
-                if self.stamp(&swap.temp)?.is_none() {
+                if is_taken() {
                     rename_new(&dir, temp, name)?;
                     return Err(ErrorKind::AlreadyExists.into());
                 }
             }
             (None, _) => rename_new(&dir, temp, name)?,
         }
-        File::from(dir).sync_all()
+        if let Err(error) = File::from(dir).sync_all() {
+            warn!(%error, "cannot sync a directory, so a crash may undo a change of names");
+        }
+        Ok(())
     }
 
+    /// Swaps the names of two files in the same directory. Where the file system cannot do that in
+    /// one step, it takes three, and the name is free for a moment. After a crash in between,
+    /// [`finish_exchange`](Self::finish_exchange) puts things in order.
     fn exchange(&self, dir: &OwnedFd, a: &str, b: &str) -> io::Result<()> {
         if self.can_swap {
             return Ok(renameat_with(dir, a, dir, b, RenameFlags::EXCHANGE)?);
         }
-        let other = format!("{a}-out");
-        rename_new(dir, b, &other)?;
-        rename_new(dir, a, b)?;
-        rename_new(dir, &other, a)
+        let out = format!("{a}{OUT}");
+        rename_new(dir, b, &out)?;
+        if let Err(error) = rename_new(dir, a, b) {
+            // Unless someone has taken the name, it is as it was. Otherwise, the file waits for the
+            // next start, which removes it if its content is known.
+            let _ = rename_new(dir, &out, b);
+            return Err(error);
+        }
+        if let Err(error) = rename_new(dir, &out, a) {
+            warn!(%error, "cannot give a replaced file its temporary name");
+        }
+        Ok(())
+    }
+
+    /// Finishes a swap of names in three steps that a crash has cut off, or undoes it. Afterwards,
+    /// the files are where they were before the swap or after it.
+    pub fn finish_exchange(&self, swap: &Swap) -> io::Result<()> {
+        let (dir, name) = self.parent(&swap.spelling, false)?;
+        let (_, temp) = swap.temp.rsplit_once('/').unwrap_or(("", &swap.temp));
+        let out = format!("{temp}{OUT}");
+        if let Err(Errno::NOENT) = statat(&dir, &out, AtFlags::SYMLINK_NOFOLLOW) {
+            return Ok(());
+        }
+        // After the first step, the old file goes back. After the second, it takes the temporary
+        // name.
+        match rename_new(&dir, &out, name) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => rename_new(&dir, &out, temp)?,
+            result => result?,
+        }
+        File::from(dir).sync_all()
     }
 
     /// Removes a temporary file.
@@ -479,6 +544,41 @@ const DIR: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
+
+/// What tells a directory apart from others that its path may lead to another time, such as another
+/// disk that is mounted there. Its inode does, unless it is the top of a file system, where they all
+/// have the same one. There, it is when the directory was made, which stays the same when the system
+/// gives the disk another number. If the file system does not know that, it is that number.
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "the types are not the same on every system"
+)]
+fn identify(fd: &OwnedFd) -> io::Result<u64> {
+    let here = fstat(fd)?;
+    let parent = statat(fd, "..", AtFlags::empty())?;
+    if parent.st_dev == here.st_dev && parent.st_ino != here.st_ino {
+        return Ok(identity(here.st_ino as u64, None));
+    }
+    let born = || {
+        let created = File::from(fd.try_clone()?).metadata()?.created()?;
+        let since = created
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?;
+        io::Result::Ok(since.as_nanos())
+    };
+    let born = born().ok().filter(|born| *born != 0);
+    let top = born.unwrap_or(u128::from(here.st_dev as u64));
+    Ok(identity(here.st_ino as u64, Some(top)))
+}
+
+/// The inode alone, or together with what tells the top of one file system from another.
+fn identity(inode: u64, top: Option<u128>) -> u64 {
+    let Some(top) = top else {
+        return inode;
+    };
+    let hash = Hash::of(&[&inode.to_le_bytes()[..], &top.to_le_bytes()].concat());
+    u64::from_le_bytes(hash.0[..8].try_into().expect("a hash is longer"))
+}
 
 /// Whether this is one part of a path, and leads nowhere else.
 fn is_part(name: &str) -> bool {
@@ -573,7 +673,7 @@ mod tests {
         io::Write,
         os::unix::{
             ffi::OsStrExt,
-            fs::{PermissionsExt, symlink},
+            fs::{MetadataExt, PermissionsExt, symlink},
         },
     };
 
@@ -668,6 +768,63 @@ mod tests {
         dir.swap(&swap(&temp, "b.md", before, true)).unwrap();
         assert_eq!(fs::read_to_string(root.path().join("b.md")).unwrap(), "two");
         assert_eq!(fs::read_to_string(root.path().join(&temp)).unwrap(), "one");
+    }
+
+    /// The process ends between two of the three steps.
+    #[test]
+    fn three_steps_that_a_crash_cut_off_are_put_in_order() {
+        for steps in 0..4 {
+            let (root, mut dir) = open();
+            dir.can_swap = false;
+            let at = |name: &str| root.path().join(name);
+            let (temp, _) = write(&dir, "a/b.md", "old", false);
+            dir.swap(&swap(&temp, "a/b.md", None, true)).unwrap();
+            let before = dir.stamp("a/b.md").unwrap();
+            let (temp, _) = write(&dir, "a/b.md", "new", false);
+            let swap = swap(&temp, "a/b.md", before, true);
+            let out = format!("{temp}{OUT}");
+            let renames = [("a/b.md", &*out), (&*temp, "a/b.md"), (&*out, &*temp)];
+            for (from, to) in &renames[..steps] {
+                fs::rename(at(from), at(to)).unwrap();
+            }
+            dir.finish_exchange(&swap).unwrap();
+            let expected = match steps {
+                0 | 1 => ["old", "new"],
+                _ => ["new", "old"],
+            };
+            let found = ["a/b.md", &*temp].map(|name| fs::read_to_string(at(name)).unwrap());
+            assert_eq!(found, expected, "{steps}");
+            assert!(!at(&out).exists());
+        }
+    }
+
+    #[test]
+    fn a_directory_is_told_apart_from_others() {
+        let (root, dir) = open();
+        let inode = fs::metadata(root.path()).unwrap().ino();
+        assert_eq!(dir.id(), inode);
+        assert_eq!(Dir::open(root.path()).unwrap().id(), inode);
+        // The top of a file system has the same inode as the top of any other one of its kind.
+        let top = open_top("/");
+        assert_eq!(identify(&top).unwrap(), identify(&top).unwrap());
+        assert_ne!(identify(&top).unwrap(), fs::metadata("/").unwrap().ino());
+        assert_ne!(identity(2, Some(1)), identity(2, Some(2)));
+    }
+
+    fn open_top(path: &str) -> OwnedFd {
+        rustix::fs::open(path, DIR, Mode::empty()).unwrap()
+    }
+
+    #[test]
+    fn an_empty_directory_may_have_what_is_always_ignored() {
+        let (root, dir) = open();
+        assert!(dir.is_empty().unwrap());
+        fs::write(root.path().join(".DS_Store"), "").unwrap();
+        fs::create_dir(root.path().join("node_modules")).unwrap();
+        fs::write(root.path().join(".mylla~1"), "").unwrap();
+        assert!(dir.is_empty().unwrap());
+        fs::create_dir(root.path().join("notes")).unwrap();
+        assert!(!dir.is_empty().unwrap());
     }
 
     /// Someone has saved it, or put something else there, since we looked.

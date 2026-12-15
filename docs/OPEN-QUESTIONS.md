@@ -1,6 +1,6 @@
 # Open questions, defaults and deviations
 
-Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs` or the config file, unless the table says otherwise.
+Updated 2026-12-15. The defaults that can be changed are in `crates/mylla/src/config.rs` or the config file. Where the table names another place, the default is a constant there.
 
 ## Decided by Fredrik (2026-12-14)
 
@@ -34,7 +34,7 @@ Updated 2026-12-14. Every default can be changed in `crates/mylla/src/config.rs`
 | Q12 | How long does the first write after a start wait for members that are not connected? | Up to 10 s, or 2 s without a relay and lookup (`Config::first_write_wait`) | A member that is switched off delays the first write of every start by this much. With a shorter wait, a device that went back to a backup forks its log more often, and then needs a new key |
 | Q13 | Can a folder's `.myllaignore` let `.env*`, `*.pem` or `.git` in? | No. Any member can write the rules, and one careless line would publish everyone's secrets. A file that has to sync needs another name | `ALWAYS` in `crates/mylla/src/fs/ignore.rs` |
 | Q14 | Do the folder's ignore rules apply to every device? | Yes. `.myllaignore` syncs like any other file, and the defaults `node_modules/`, `.DS_Store` and `target/` can be undone there. A list for one device alone does not exist yet | A local list would go in the config |
-| Q15 | How quickly do files react? | A burst of changes settles for 100 ms (at most 400 ms), all files are looked at every 10 minutes, an old file waits 1 s before it goes, conflict copies wait up to 10 s for a merge, and a device that joins with files waits up to 60 s for the folder's ops | Constants at the top of `crates/mylla/src/fs/mod.rs`, not config yet |
+| Q15 | How quickly do files react? | A burst of changes settles for 100 ms (at most 400 ms), all files are looked at every 10 minutes, an old file waits 1 s before it goes, a device waits 0 to 500 ms before it merges, conflict copies wait up to 10 s for a merge, and a device that joins with files waits for the folder's ops for as long as no other device is there, and then up to 60 s | Constants, not config yet: `SETTLE` and `MAX_SETTLE` in `crates/mylla/src/fs/watch.rs`, `MAX_WAIT` in `crates/mylla/src/merge.rs`, and the rest at the top of `crates/mylla/src/fs/mod.rs` |
 
 ## Deviations from the spec
 
