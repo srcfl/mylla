@@ -756,6 +756,45 @@ async fn after_a_small_edit_only_the_changed_chunks_come() {
     assert_eq!(b.read("a.bin").await.unwrap(), data);
 }
 
+/// Spec §7: what versions of a file have in common comes once, also when they are fetched at the
+/// same time. The file was saved a few times while the other device was away.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_versions_of_a_file_have_in_common_comes_once() {
+    const VERSIONS: usize = 5;
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    let mut data = noise("versions", 10_000_000);
+    let mut blobs = BTreeMap::new();
+    for i in 0..VERSIONS {
+        data.insert(i * 2_000_000, b'x');
+        a.write("a.bin", &data).await.unwrap();
+        let content = a.heads("a.bin").await[0];
+        let list = a
+            .store
+            .get(content.chunks, u64::MAX)
+            .await
+            .unwrap()
+            .unwrap();
+        for id in list.chunks(32).map(|id| Hash(id.try_into().unwrap())) {
+            blobs.insert(id, a.store.get(id, u64::MAX).await.unwrap().unwrap().len());
+        }
+        blobs.insert(content.chunks, list.len());
+    }
+    a.knows(&b);
+    synced(&[&a, &b], VERSIONS).await;
+    until("all here", async || {
+        let wanted = b.folder.view(|engine| engine.wanted_for_history());
+        wanted.await.unwrap() == 0
+    })
+    .await;
+    let unique = blobs.values().sum::<usize>() as u64;
+    let came = b.store.count().1;
+    println!("{came} bytes came, {unique} are different");
+    // The newest version waits for a blob that an older one is getting for 1 s at most, and then
+    // asks for it as well. On a busy machine, a few of them can come twice.
+    assert!(came < unique + 16 * MAX_CHUNK as u64, "{came} of {unique}");
+    assert_eq!(b.read("a.bin").await.unwrap(), data);
+}
+
 /// Spec §4.2: ops first, then small files, then the rest.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_files_do_not_hold_up_a_small_one() {

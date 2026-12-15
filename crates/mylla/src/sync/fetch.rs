@@ -1,7 +1,7 @@
 //! Gets the blobs of a file from every device that can help, all at once.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -20,6 +20,7 @@ use tokio::{
     task::{AbortHandle, JoinSet},
     time::{Instant, sleep, sleep_until},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::{peers::Peers, wire};
@@ -291,6 +292,91 @@ fn failed(error: impl ToString) -> StoreError {
     StoreError::Transfer(error.to_string())
 }
 
+/// The blobs that the fetches of one folder are getting. One fetch asks for a blob at a time, and
+/// the others that need it wait for that. So versions of a file, files with the same chunks, and
+/// readers of a file that is on its way get each blob once (spec §7).
+///
+/// A device sends what is less urgent after all else, maybe much later. So a fetch waits for one
+/// that is less urgent only until the blob has been on its way for [`PATIENCE`]. Then it takes the
+/// blob over, and the other one stops asking and waits for it instead.
+#[derive(Default)]
+pub(super) struct Coming(Mutex<BTreeMap<Hash, Claimed>>);
+
+struct Claimed {
+    priority: Priority,
+    since: Instant,
+    until: Until,
+    taken: CancellationToken,
+}
+
+/// Changes when a fetch no longer asks for a blob.
+type Until = watch::Receiver<()>;
+
+/// What to wait for, and when to take the blob over if it has not come by then.
+type Wait = (Until, Option<Instant>);
+
+/// A fetch is asking for a blob. Others wait until this is dropped.
+struct Claim<'a> {
+    coming: &'a Coming,
+    id: Hash,
+    done: watch::Sender<()>,
+    /// Cancelled when a more urgent fetch takes it over.
+    taken: CancellationToken,
+}
+
+impl Coming {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<Hash, Claimed>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Claims a blob, or returns what to wait for if another fetch has it.
+    fn claim(&self, id: Hash, priority: Priority) -> std::result::Result<Claim<'_>, Wait> {
+        let mut coming = self.lock();
+        if let Some(claimed) = coming.get(&id) {
+            let late = (claimed.priority < priority).then_some(claimed.since + PATIENCE);
+            if late.is_none_or(|late| late > Instant::now()) {
+                return Err((claimed.until.clone(), late));
+            }
+            claimed.taken.cancel();
+        }
+        let (done, until) = watch::channel(());
+        let taken = CancellationToken::new();
+        let claimed = Claimed {
+            priority,
+            since: Instant::now(),
+            until,
+            taken: taken.clone(),
+        };
+        coming.insert(id, claimed);
+        Ok(Claim {
+            coming: self,
+            id,
+            done,
+            taken,
+        })
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        let mut coming = self.coming.lock();
+        let is_ours = |claimed: &Claimed| claimed.until.same_channel(&self.done.subscribe());
+        if coming.get(&self.id).is_some_and(is_ours) {
+            coming.remove(&self.id);
+        }
+    }
+}
+
+/// Whether a blob is here and good. Another fetch may have brought it since we looked.
+async fn is_here(store: &dyn ContentStore, id: Hash, max: u64) -> Result<bool> {
+    match store.get(id, max).await {
+        Ok(blob) => Ok(blob.is_some()),
+        // It was damaged, and has to be fetched again.
+        Err(StoreError::Content(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Gets what is missing of a file. With `repair`, also looks for damaged chunks, which means reading
 /// the whole file.
 ///
@@ -300,8 +386,10 @@ fn failed(error: impl ToString) -> StoreError {
 /// Goes on for as long as anything comes, and ends soon after that.
 pub(super) async fn fetch<T>(
     store: &dyn ContentStore,
+    coming: &Coming,
     content: &Content,
     repair: bool,
+    priority: Priority,
     mut ready: watch::Receiver<T>,
     sources: impl Fn(&T) -> Vec<Arc<dyn Source>>,
 ) -> Result<Fetched> {
@@ -313,7 +401,8 @@ pub(super) async fn fetch<T>(
             true => ChunkList::max_len(content)? as u64,
             false => MAX_CHUNK as u64,
         };
-        let rest = get_blobs(store, &ids, max, &mut ready, &sources).await?;
+        let get = get_blobs(store, coming, &ids, max, priority, &mut ready, &sources);
+        let rest = get.await?;
         if rest.len() == ids.len() {
             return Ok(result);
         }
@@ -339,15 +428,19 @@ async fn look(store: &dyn ContentStore, content: &Content, repair: bool) -> Resu
 #[derive(Clone, Copy, Default)]
 struct Job {
     is_here: bool,
+    /// Whether another fetch is asking for it.
+    is_waiting: bool,
     /// A bit for each worker that was asked for it.
     asked: u64,
 }
 
 /// The requests for one blob that are on their way.
-struct Running {
+struct Running<'a> {
     since: Instant,
     /// The number of the worker for each.
     by: Vec<(usize, AbortHandle)>,
+    /// Until none are left, other fetches wait for them.
+    claim: Claim<'a>,
 }
 
 /// Asks one device.
@@ -368,6 +461,10 @@ enum Done {
     Turn(usize, OwnedSemaphorePermit),
     /// How the request by a worker for a job went.
     Blob(usize, usize, Result<Option<Bytes>>),
+    /// Another fetch no longer asks for the blob of a job, or takes too long. It may have it.
+    Claimed(usize),
+    /// A more urgent fetch has taken over a job.
+    Taken(usize),
 }
 
 impl Worker {
@@ -406,17 +503,20 @@ impl Worker {
 /// comes, and returns the blobs that did not.
 ///
 /// A blob is only asked for when it is the turn of a source. So it never waits for a device that is
-/// busy while another one is free.
+/// busy while another one is free. Nor is it asked for while another fetch of the folder does that,
+/// or if it is here by then.
 async fn get_blobs<T>(
     store: &dyn ContentStore,
+    coming: &Coming,
     ids: &[Hash],
     max: u64,
+    priority: Priority,
     ready: &mut watch::Receiver<T>,
     sources: &impl Fn(&T) -> Vec<Arc<dyn Source>>,
 ) -> Result<Vec<Hash>> {
     let mut jobs = vec![Job::default(); ids.len()];
     let (mut workers, mut running) = (Vec::<Worker>::new(), BTreeMap::<usize, Running>::new());
-    let (mut tasks, mut count) = (JoinSet::new(), 0);
+    let (mut tasks, mut count, mut waiting) = (JoinSet::new(), 0, 0);
     let mut has_changed = true;
     loop {
         if std::mem::take(&mut has_changed) {
@@ -435,7 +535,14 @@ async fn get_blobs<T>(
         for (n, worker) in workers.iter_mut().enumerate() {
             let bit = 1 << n;
             while worker.running < PARALLEL && worker.misses < MAX_MISSES {
-                let is_new = |job: usize| !jobs[job].is_here && jobs[job].asked & bit == 0;
+                let is_new = |job: usize| {
+                    let Job {
+                        is_here,
+                        is_waiting,
+                        asked,
+                    } = jobs[job];
+                    !is_here && !is_waiting && asked & bit == 0
+                };
                 let free = worker.pick(|job| is_new(job) && !running.contains_key(&job), ids.len());
                 // Whoever is silent may never answer, so others do its work as well.
                 let stuck = || {
@@ -468,22 +575,58 @@ async fn get_blobs<T>(
                     }
                     break;
                 };
+                let id = ids[job];
+                let requests = match running.entry(job) {
+                    Entry::Occupied(requests) => requests.into_mut(),
+                    Entry::Vacant(requests) => {
+                        let claim = match coming.claim(id, priority) {
+                            Ok(claim) => claim,
+                            Err((mut until, late)) => {
+                                jobs[job].is_waiting = true;
+                                waiting += 1;
+                                let at = late.unwrap_or_else(Instant::now);
+                                tasks.spawn(async move {
+                                    select! {
+                                        // It ends when the sender is dropped.
+                                        _ = until.changed() => {}
+                                        () = sleep_until(at), if late.is_some() => {}
+                                    }
+                                    Done::Claimed(job)
+                                });
+                                worker.turn = Some(turn);
+                                continue;
+                            }
+                        };
+                        if is_here(store, id, max).await? {
+                            jobs[job].is_here = true;
+                            count += 1;
+                            if count == ids.len() {
+                                return Ok(Vec::new());
+                            }
+                            worker.turn = Some(turn);
+                            continue;
+                        }
+                        let (since, by) = (Instant::now(), Vec::new());
+                        requests.insert(Running { since, by, claim })
+                    }
+                };
                 worker.running += 1;
                 jobs[job].asked |= bit;
-                let (source, id) = (worker.source.clone(), ids[job]);
+                let source = worker.source.clone();
                 let request = Request::new(&*source, turn);
-                let request = tasks
-                    .spawn(async move { Done::Blob(n, job, request.run(&*source, id, max).await) });
-                let running = running.entry(job).or_insert_with(|| Running {
-                    since: Instant::now(),
-                    by: Vec::new(),
+                let taken = requests.claim.taken.clone();
+                let request = tasks.spawn(async move {
+                    select! {
+                        blob = request.run(&*source, id, max) => Done::Blob(n, job, blob),
+                        () = taken.cancelled() => Done::Taken(job),
+                    }
                 });
-                running.by.push((n, request));
+                requests.by.push((n, request));
             }
             // Others may have something to do.
             worker.turn = None;
         }
-        if running.is_empty() && !has_to_wait {
+        if running.is_empty() && waiting == 0 && !has_to_wait {
             let rest = ids.iter().zip(&jobs).filter(|(_, job)| !job.is_here);
             return Ok(rest.map(|(id, _)| *id).collect());
         }
@@ -503,6 +646,28 @@ async fn get_blobs<T>(
                 continue;
             }
             Ok(Done::Blob(n, job, blob)) => (n, job, blob),
+            // Whoever had it may not have found it. Then we ask our devices, if we have not yet.
+            Ok(Done::Claimed(job)) => {
+                jobs[job].is_waiting = false;
+                waiting -= 1;
+                again(&mut workers, job, jobs[job].asked);
+                continue;
+            }
+            // So it waits for that fetch, as any other job would. The workers may ask again later.
+            Ok(Done::Taken(job)) => {
+                // Unless it was claimed again since.
+                if let Some(taken) = running.get(&job)
+                    && taken.claim.taken.is_cancelled()
+                {
+                    for (n, request) in running.remove(&job).expect("it is running").by {
+                        request.abort();
+                        workers[n].running -= 1;
+                        jobs[job].asked &= !(1 << n);
+                    }
+                    again(&mut workers, job, jobs[job].asked);
+                }
+                continue;
+            }
             // Another device was faster.
             Err(error) if error.is_cancelled() => continue,
             Err(error) => return Err(failed(error)),
@@ -535,12 +700,17 @@ async fn get_blobs<T>(
                     running.remove(&job);
                 }
                 workers[n].misses += 1;
-                let asked = jobs[job].asked;
-                let others = workers.iter_mut().enumerate();
-                for (_, worker) in others.filter(|(n, _)| asked & (1 << n) == 0) {
-                    worker.again.push_back(job);
-                }
+                again(&mut workers, job, jobs[job].asked);
             }
+        }
+    }
+}
+
+/// Gives a job to the workers that have not asked for it yet.
+fn again(workers: &mut [Worker], job: usize, asked: u64) {
+    for (n, worker) in workers.iter_mut().enumerate() {
+        if asked & (1 << n) == 0 {
+            worker.again.push_back(job);
         }
     }
 }
@@ -557,12 +727,14 @@ mod tests {
     /// A device that has the blobs of `store`, and takes `delay` to answer.
     struct Other {
         store: MemStore,
+        priority: Priority,
         delay: Duration,
         /// If it has a slow line, one blob goes after the other.
         line: Option<tokio::sync::Mutex<()>>,
         requests: Arc<Requests>,
         asked: AtomicUsize,
         sent: AtomicUsize,
+        bytes: AtomicUsize,
     }
 
     #[async_trait]
@@ -572,7 +744,7 @@ mod tests {
         }
 
         fn priority(&self) -> Priority {
-            Priority::Small
+            self.priority
         }
 
         async fn blob(&self, id: Hash, max: u64) -> Result<Option<Bytes>> {
@@ -586,6 +758,8 @@ mod tests {
             let blob = self.store.get(id, max).await?;
             self.sent
                 .fetch_add(usize::from(blob.is_some()), Ordering::Relaxed);
+            let len = blob.as_ref().map_or(0, Bytes::len);
+            self.bytes.fetch_add(len, Ordering::Relaxed);
             Ok(blob)
         }
     }
@@ -594,11 +768,13 @@ mod tests {
         fn new(delay: u64) -> Self {
             Self {
                 store: MemStore::default(),
+                priority: Priority::Small,
                 delay: Duration::from_millis(delay),
                 line: None,
                 requests: Arc::default(),
                 asked: AtomicUsize::new(0),
                 sent: AtomicUsize::new(0),
+                bytes: AtomicUsize::new(0),
             }
         }
 
@@ -644,9 +820,17 @@ mod tests {
 
     /// Returns how many of the blobs came.
     async fn get(ids: &[Hash], others: &[Arc<Other>]) -> (MemStore, usize) {
-        let store = MemStore::default();
+        let (store, coming) = (MemStore::default(), Coming::default());
         let mut ready = fixed(others);
-        let rest = get_blobs(&store, ids, 100, &mut ready, &sources);
+        let rest = get_blobs(
+            &store,
+            &coming,
+            ids,
+            100,
+            Priority::Small,
+            &mut ready,
+            &sources,
+        );
         let rest = rest.await.unwrap();
         for id in ids {
             assert_eq!(store.has(*id).await.unwrap(), !rest.contains(id));
@@ -710,15 +894,99 @@ mod tests {
             other.store.put(chunk).await.unwrap();
         }
         for repair in [false, true] {
-            let store = MemStore::default();
-            let fetched = fetch(&store, &content, repair, fixed(&others), sources).await;
+            let (store, coming) = (MemStore::default(), Coming::default());
+            let ready = fixed(&others);
+            let fetched = fetch(
+                &store,
+                &coming,
+                &content,
+                repair,
+                Priority::Small,
+                ready,
+                sources,
+            );
+            let fetched = fetched.await;
             assert_eq!(fetched.unwrap(), Fetched::All);
             assert_eq!(store.read(&content, u64::MAX).await.unwrap(), file);
 
-            let store = MemStore::default();
-            let fetched = fetch(&store, &content, repair, fixed(&others[..1]), sources).await;
+            let (store, coming) = (MemStore::default(), Coming::default());
+            let ready = fixed(&others[..1]);
+            let fetched = fetch(
+                &store,
+                &coming,
+                &content,
+                repair,
+                Priority::Small,
+                ready,
+                sources,
+            );
+            let fetched = fetched.await;
             assert_eq!(fetched.unwrap(), Fetched::Some);
         }
+    }
+
+    /// Spec §7: what files have in common comes once, also when they are fetched at the same time.
+    /// Here, versions of a file that was edited a few times, and one file that five readers wait for.
+    #[tokio::test(start_paused = true)]
+    async fn what_fetches_have_in_common_comes_once() {
+        let other = Arc::new(Other::new(10));
+        let mut file = vec![0; 4_000_000];
+        blake3::Hasher::new().finalize_xof().fill(&mut file);
+        let mut versions = Vec::new();
+        for i in 0..5 {
+            file.insert(i * 700_000, b'x');
+            let source = Box::new(std::io::Cursor::new(file.clone()));
+            versions.push(other.store.import(source, false).await.unwrap());
+        }
+        for (name, contents) in [
+            ("versions", versions.clone()),
+            ("readers", vec![versions[4]; 5]),
+        ] {
+            other.bytes.store(0, Ordering::Relaxed);
+            let (store, coming) = (MemStore::default(), Coming::default());
+            let fetches = contents.iter().map(|content| {
+                let ready = fixed(std::slice::from_ref(&other));
+                fetch(
+                    &store,
+                    &coming,
+                    content,
+                    false,
+                    Priority::Small,
+                    ready,
+                    sources,
+                )
+            });
+            for fetched in futures_util::future::join_all(fetches).await {
+                assert_eq!(fetched.unwrap(), Fetched::All, "{name}");
+            }
+            let sent = other.bytes.load(Ordering::Relaxed) as u64;
+            assert_eq!(sent, store.size().await.unwrap(), "{name}");
+        }
+    }
+
+    /// The device would send what is less urgent after all else, so what someone waits for does not
+    /// wait for that. Here, it never sends it at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_does_not_wait_for_one_that_is_less_urgent() {
+        let blobs = blobs(40);
+        let mut old = Other::slow(1_000_000, &blobs).await;
+        old.priority = Priority::Old;
+        let mut asked = Other::new(10);
+        asked.priority = Priority::Asked;
+        asked.has(&blobs).await;
+        let (store, coming, ids) = (MemStore::default(), Coming::default(), ids(&blobs));
+        let mut ready = [old, asked].map(|other| fixed(&[Arc::new(other)]));
+        let [old, asked] = ready.each_mut();
+        let old = get_blobs(&store, &coming, &ids, 100, Priority::Old, old, &sources);
+        let asked = async {
+            sleep(PATIENCE / 10).await;
+            let start = Instant::now();
+            let rest = get_blobs(&store, &coming, &ids, 100, Priority::Asked, asked, &sources);
+            assert_eq!(rest.await.unwrap(), []);
+            start.elapsed()
+        };
+        let (_, took) = tokio::join!(old, asked);
+        assert!(took < PATIENCE + PATIENCE / 2, "{took:?}");
     }
 
     /// A laptop that was closed does not say so. Once we know, we do not wait for it again.
@@ -796,9 +1064,17 @@ mod tests {
             let first = Arc::new(Other::slow(delay, &blobs).await);
             let second = Arc::new(Other::slow(5, &blobs).await);
             let (connect, mut ready) = watch::channel(vec![first.clone()]);
-            let store = MemStore::default();
+            let (store, coming) = (MemStore::default(), Coming::default());
             let ids = ids(&blobs);
-            let get = get_blobs(&store, &ids, 100, &mut ready, &sources);
+            let get = get_blobs(
+                &store,
+                &coming,
+                &ids,
+                100,
+                Priority::Small,
+                &mut ready,
+                &sources,
+            );
             let start = Instant::now();
             let meet = async {
                 sleep(Duration::from_secs(2)).await;

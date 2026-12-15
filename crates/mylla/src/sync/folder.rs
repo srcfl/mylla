@@ -138,6 +138,8 @@ struct Shared {
     /// Records that peers sent, until someone checks them.
     found: Inbox,
     found_rx: std::sync::Mutex<Option<Found>>,
+    /// The blobs that fetches are getting, so that each comes once (spec §7).
+    coming: fetch::Coming,
     cancel: CancellationToken,
 }
 
@@ -210,6 +212,7 @@ impl Folder {
             records: watch::Sender::new(Vec::new()),
             found,
             found_rx: std::sync::Mutex::new(Some(found_rx)),
+            coming: fetch::Coming::default(),
             cancel: context.cancel.clone(),
         }));
         let driver = Driver {
@@ -433,7 +436,11 @@ impl Folder {
         writers: &BTreeSet<DeviceId>,
     ) -> Result<Fetched, StoreError> {
         let Shared {
-            id, store, peers, ..
+            id,
+            store,
+            peers,
+            coming,
+            ..
         } = &*self.0;
         let sources = |ready: &BTreeMap<Link, DeviceId>| {
             let devices: BTreeSet<_> = ready.values().copied().collect();
@@ -460,7 +467,7 @@ impl Folder {
             sources.map(|peer| Arc::new(peer) as _).collect()
         };
         let ready = self.0.ready.subscribe();
-        fetch::fetch(&**store, content, repair, ready, sources).await
+        fetch::fetch(&**store, coming, content, repair, priority, ready, sources).await
     }
 
     /// Talks to a device about this folder until the stream ends.
