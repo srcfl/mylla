@@ -789,6 +789,59 @@ mod content {
         assert_eq!(fetches(&mut net).len(), 1);
     }
 
+    /// Device 1 stays, and device 2 comes back every minute `flaps` times. Then all is calm for 4
+    /// hours, and every try brings nothing. Returns how often the content was asked for in the last
+    /// `hours`.
+    fn asks_after_flaps(old: bool, flaps: u64, hours: u64) -> usize {
+        let (mut net, mut writer, _) = wrote("1");
+        if old {
+            let gone = writer.write(delete("a.md"));
+            net.step(0, 0, Event::Msg(Link(2), Msg::Ops(vec![gone])));
+        }
+        let end = flaps * 60_000 + 4 * 3_600_000;
+        let (mut now, mut link, mut flapped) = (0, 2, 0);
+        // When the fetch that is running ends.
+        let mut running = None;
+        let mut asks = Vec::new();
+        loop {
+            let node = net.nodes.get_mut(&0).unwrap();
+            for _ in node.fetches.drain(..).chain(node.old_fetches.drain(..)) {
+                asks.push(now);
+                running = Some(now);
+            }
+            let flap = (flapped < flaps).then_some((flapped + 1) * 60_000);
+            let wake = net.nodes[&0].engine.wake_at();
+            match [running, flap, wake].into_iter().flatten().min() {
+                Some(next) if next <= end => now = next,
+                _ => break,
+            }
+            if running == Some(now) {
+                running = None;
+                net.step(0, now, Event::Fetched(content("1"), Fetched::Nothing));
+            } else if flap == Some(now) {
+                net.step(0, now, Event::Down(Link(link)));
+                link += 1;
+                net.up(0, now, link, 2);
+                flapped += 1;
+            } else {
+                net.step(0, now, Event::Tick);
+            }
+        }
+        let since = end - hours * 3_600_000;
+        asks.into_iter().filter(|at| *at > since).count()
+    }
+
+    /// Otherwise each new peer would add one more, and an idle daemon would do more and more.
+    #[test]
+    fn content_waits_for_one_retry_at_a_time() {
+        for flaps in [0, 1, 10, 50] {
+            let asks = asks_after_flaps(false, flaps, 1);
+            assert_eq!(asks, 120, "every 30 s after {flaps} flaps");
+            let asks = asks_after_flaps(true, flaps, 2);
+            assert_eq!(asks, 2, "every hour after {flaps} flaps");
+        }
+    }
+
     /// It may not share the folder with us, and then it ends the stream.
     #[test]
     fn a_peer_is_asked_once_it_has_answered() {

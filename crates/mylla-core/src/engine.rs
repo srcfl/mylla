@@ -125,7 +125,7 @@ pub struct Engine<S> {
     turns: BTreeMap<Turn, Turns>,
     /// What the caller is fetching, and the turn that each takes.
     running: BTreeMap<Content, Turn>,
-    /// When to ask for content again.
+    /// When to ask for content again. At most one time for each, the one in [`Wanted::retry`].
     retries: BTreeSet<(u64, Content)>,
     effects: Vec<Effect>,
 }
@@ -160,6 +160,8 @@ struct Wanted {
     queued: Option<Turn>,
     /// The wait after the last try.
     wait: u64,
+    /// When it is asked for again, if it does not wait for its turn or a peer.
+    retry: Option<u64>,
 }
 
 /// What waits for each other: the contents by one device with the same priority.
@@ -196,7 +198,7 @@ impl<S: OpStore> Engine<S> {
         // A crash may have cost us some blobs, so look at all of them. This is for the first tick.
         let paths = engine.state.paths.keys().cloned().collect();
         for content in engine.want(paths, engine.state.ops().collect()) {
-            engine.retries.insert((0, content));
+            engine.retry(content, Some(0));
         }
         engine
     }
@@ -308,6 +310,9 @@ impl<S: OpStore> Engine<S> {
                     && at <= now_ms
                 {
                     self.retries.pop_first();
+                    if let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) {
+                        wanted.retry = None;
+                    }
                     self.ask_for(content);
                 }
             }
@@ -347,9 +352,15 @@ impl<S: OpStore> Engine<S> {
 
     /// Notes that some content is in the content store now, if an op has brought it.
     pub(crate) fn imported(&mut self, content: &Content) {
-        if let Some(arrival) = self.contents.get_mut(&blobs(content)) {
-            *arrival = Arrival::Here;
+        let content = blobs(content);
+        if self.contents.contains_key(&content) {
+            self.arrived(content);
         }
+    }
+
+    fn arrived(&mut self, content: Content) {
+        self.retry(content, None);
+        self.contents.insert(content, Arrival::Here);
     }
 
     /// Makes an op, if [`can_write`](Self::can_write) allows it. It still has to be stored.
@@ -432,7 +443,9 @@ impl<S: OpStore> Engine<S> {
                 wanted.push(*content);
             }
         }
+        // This is the next try, so the one that was planned is not.
         for content in wanted {
+            self.retry(content, None);
             self.ask_for(content);
         }
     }
@@ -615,6 +628,7 @@ impl<S: OpStore> Engine<S> {
         let writer = |id| state.op(id).expect("it was applied").writer;
         let writers: BTreeSet<_> = wanted.ops.iter().map(writer).collect();
         let Some(first) = writers.first() else {
+            self.retry(content, None);
             self.contents.remove(&content);
             return None;
         };
@@ -684,8 +698,7 @@ impl<S: OpStore> Engine<S> {
             return;
         };
         if result == Fetched::All {
-            self.contents.insert(content, Arrival::Here);
-            return;
+            return self.arrived(content);
         }
         let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) else {
             return;
@@ -704,8 +717,22 @@ impl<S: OpStore> Engine<S> {
             _ => FIRST_RETRY,
         };
         // Without a peer, there is nothing to do until one comes.
-        if self.peers.values().any(|peer| peer.ready) {
-            self.retries.insert((now_ms + wanted.wait, content));
+        let at = now_ms + wanted.wait;
+        let at = self.peers.values().any(|peer| peer.ready).then_some(at);
+        self.retry(content, at);
+    }
+
+    /// Asks for content again at this time, or never if `None`, and at no other time. Otherwise
+    /// each try would plan one more, and some never stop.
+    fn retry(&mut self, content: Content, at: Option<u64>) {
+        let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) else {
+            return;
+        };
+        if let Some(before) = std::mem::replace(&mut wanted.retry, at) {
+            self.retries.remove(&(before, content));
+        }
+        if let Some(at) = at {
+            self.retries.insert((at, content));
         }
     }
 

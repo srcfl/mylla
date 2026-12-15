@@ -152,7 +152,7 @@ Chunking, the content store, the signed op log with its history, sync between me
 
 Not yet: pairing on a local network without Myllra, `mylla git export`, `purge`, leases, deleting old content (the store only grows), and removing a member with a command (a signed `mylla:unbind` message in the channel does it). Only Linux has run it; macOS is not tested yet. See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults and deviations.
 
-Known problems, not fixed yet (PLAN section 9): fetches that run at the same time can each download the same chunks, so several versions of a large file can cost several times its size on the wire; and retries for content that no connected device has can pile up while devices come and go, so an idle daemon does more and more work until it restarts.
+Known problems, not fixed yet (PLAN section 9): fetches that run at the same time can each download the same chunks, so several versions of a large file can cost several times its size on the wire.
 
 ## License
 
