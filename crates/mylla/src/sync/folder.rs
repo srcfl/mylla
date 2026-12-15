@@ -156,7 +156,7 @@ impl Folder {
     }
 
     /// Stops the engine, which releases the index.
-    pub(super) fn close(&self) {
+    pub fn close(&self) {
         self.0.cancel.cancel();
     }
 

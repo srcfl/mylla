@@ -100,8 +100,11 @@ impl Settings {
             .max(Duration::from_millis(100))
     }
 
+    /// At least a second, so that a folder cannot use up what Myllra lets an agent post.
     pub fn summary_every(&self) -> Duration {
-        self.summary_secs.map_or(SUMMARY, Duration::from_secs)
+        self.summary_secs
+            .map_or(SUMMARY, Duration::from_secs)
+            .max(Duration::from_secs(1))
     }
 }
 
@@ -211,6 +214,13 @@ mod tests {
         assert_eq!(settings.network().unwrap(), Config::local());
         assert_eq!(settings.poll(), Duration::from_secs(1));
         assert_eq!(settings.summary_every(), SUMMARY);
+        let eager = Settings {
+            poll_secs: Some(0),
+            summary_secs: Some(0),
+            ..Settings::default()
+        };
+        assert_eq!(eager.poll(), Duration::from_millis(100));
+        assert_eq!(eager.summary_every(), Duration::from_secs(1));
 
         fs::write(dir.path().join(FILE), "agnet = \"x\"\n").unwrap();
         assert!(matches!(

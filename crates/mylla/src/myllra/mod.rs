@@ -59,6 +59,17 @@ pub enum MyllraError {
     Invalid(String),
 }
 
+impl MyllraError {
+    /// Whether asking again the same thing cannot help: Myllra refuses it as it is.
+    pub fn is_lasting(&self) -> bool {
+        match self {
+            Self::Forbidden | Self::NotFound | Self::SecretInText(_) | Self::Invalid(_) => true,
+            Self::Status(status) => (400..500).contains(status) && ![408, 429].contains(status),
+            Self::Unauthorized | Self::Limited | Self::Network(_) => false,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Myllra: Send + Sync + 'static {
     /// `GET /api/v1/me`.

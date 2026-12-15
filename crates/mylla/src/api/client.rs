@@ -154,14 +154,16 @@ impl Client {
         let mut deadline = Instant::now() + wait;
         let mut events = Vec::new();
         let mut response = response;
-        let mut buffer = String::new();
+        // Bytes, since a character can be cut in two between chunks.
+        let mut buffer = Vec::new();
         while let Ok(chunk) = timeout_at(deadline, response.chunk()).await {
             let Some(chunk) = chunk.map_err(|error| self.failed(error))? else {
                 break;
             };
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(end) = buffer.find("\n\n") {
-                let event: String = buffer.drain(..end + 2).collect();
+            buffer.extend_from_slice(&chunk);
+            while let Some(end) = buffer.windows(2).position(|w| w == b"\n\n") {
+                let event: Vec<u8> = buffer.drain(..end + 2).collect();
+                let event = String::from_utf8_lossy(&event);
                 let data = event.lines().filter_map(|line| line.strip_prefix("data:"));
                 let data: String = data.map(str::trim_start).collect();
                 if let Ok(entry) = serde_json::from_str(&data) {

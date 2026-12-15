@@ -902,6 +902,20 @@ impl FolderState {
         Some(lacking.into_iter().collect())
     }
 
+    /// The entry of one op in the history of the path where it left its last version, as
+    /// [`history`](Self::history) has it, without walking that history.
+    pub fn entry(&self, id: &OpId) -> Option<LogEntry<'_>> {
+        let KnownOp { op, made, .. } = self.ops.get(id)?;
+        let version = self.versions.get(made.last()?)?;
+        Some(LogEntry {
+            id: *id,
+            op,
+            version,
+            verified: self.members.vouches_for(op.writer, &op.author),
+            counts: !self.void.contains(id),
+        })
+    }
+
     /// Everything that happened to a file, latest first. Follows the file back through moves.
     pub fn history(&self, path: &RelPath) -> Vec<LogEntry<'_>> {
         let versions = self.paths.get(path).map(|state| &state.versions);

@@ -110,6 +110,9 @@ enum Command {
         why: Option<String>,
         #[arg(long)]
         folder: Option<String>,
+        /// Restore even if the reason looks like it has a secret in it.
+        #[arg(long)]
+        force: bool,
     },
     /// Who changed a file last, and why.
     Why {
@@ -287,6 +290,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             target: text,
             why,
             folder,
+            force,
         } => {
             let Some((path, version)) = text.rsplit_once('@') else {
                 bail!("say which version: mylla restore <path>@<version>, such as notes.md@v3");
@@ -296,6 +300,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 caller: cli_caller(),
                 version: version.into(),
                 why,
+                // What the file shows when the restore comes is what it replaces.
+                base: None,
+                force,
             };
             let reply = client()?.restore(&request).await?;
             print.out(&reply, || {
@@ -458,8 +465,12 @@ fn log_line(entry: &LogEntry) -> String {
 
 fn folder_status(folder: &FolderStatus) -> String {
     let mut text = format!("\n{}  ", shown(&folder.name));
-    if folder.in_sync {
+    let alone = folder.members.iter().all(|m| m.is_me);
+    if folder.in_sync && alone {
         text.push_str("in sync");
+    } else if folder.in_sync {
+        // Another device has every change, but it may not have fetched all of their content.
+        text.push_str("in sync: another device has every change from here");
     } else {
         let mut why = Vec::new();
         if folder.waiting_for_content > 0 {
@@ -488,6 +499,9 @@ fn folder_status(folder: &FolderStatus) -> String {
         folder.role,
         folder.ops
     ));
+    if let Some(stored) = folder.stored {
+        text.push_str(&format!(", {} stored", bytes(stored)));
+    }
     if let Some(path) = &folder.path {
         text.push_str(&format!("  in {}", shown(path)));
     }
@@ -556,6 +570,21 @@ fn folder_status(folder: &FolderStatus) -> String {
     text
 }
 
+/// A size, as people read it.
+fn bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut size = n as f64 / 1024.0;
+    let mut unit = 0;
+    while size >= 1024.0 && unit + 1 < UNITS.len() {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", UNITS[unit])
+}
+
 /// UTC, to the second.
 fn time(wall_ms: i64) -> String {
     let secs = wall_ms.div_euclid(1000);
@@ -588,6 +617,13 @@ mod tests {
         assert_eq!(time(1_765_800_000_000), "2025-12-15 12:00:00Z");
         assert_eq!(time(951_782_400_000), "2000-02-29 00:00:00Z");
         assert_eq!(time(-1000), "1969-12-31 23:59:59Z");
+    }
+
+    #[test]
+    fn sizes_are_shown_as_people_read_them() {
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(1536), "1.5 KiB");
+        assert_eq!(bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
     }
 
     #[test]

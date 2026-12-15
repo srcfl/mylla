@@ -83,6 +83,49 @@ const LARGE_READERS: usize = 2;
 /// How many versions of the rules are looked at to find those that count.
 const MAX_RULE_VERSIONS: usize = 64;
 
+/// The versions of the rules that the folder has: all of them if there are several, and else the
+/// one there is if `is_needed`. For a deletion, the versions that it replaced. And whether one of
+/// the versions is a deletion.
+fn rule_versions(engine: &Engine<Index>, is_needed: bool) -> (Vec<VersionId>, Vec<Content>, bool) {
+    let path = RelPath::parse(RULES).expect("it is a good name");
+    let state = engine.state();
+    let heads = state.heads(&path);
+    let ids = heads.iter().map(|head| head.id).collect();
+    let is_deleted = heads.iter().any(|head| head.content.is_none());
+    if !is_needed && heads.len() < 2 {
+        return (ids, Vec::new(), is_deleted);
+    }
+    let mut contents = BTreeSet::new();
+    let mut next: Vec<_> = heads.iter().map(|head| head.id).collect();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = next.pop().filter(|_| seen.len() < MAX_RULE_VERSIONS) {
+        let Some(version) = state.version(&id).filter(|_| seen.insert(id)) else {
+            continue;
+        };
+        match version.content {
+            Some(content) => drop(contents.insert(content)),
+            None => next.extend(&version.parents),
+        }
+    }
+    (ids, contents.into_iter().collect(), is_deleted)
+}
+
+/// Whether the folder keeps a file out: what no rule can let in (decision D12), and what the
+/// folder's rules ignore now. For changes that do not come from the directory, such as writes
+/// through the agent API. Fails if the rules cannot be read.
+pub async fn is_ignored(folder: &Folder, path: &RelPath) -> Result<bool, SyncError> {
+    if Ignore::always().is_ignored(path.as_str(), false) {
+        return Ok(true);
+    }
+    let (_, contents, _) = folder.view(|engine| rule_versions(engine, true)).await?;
+    let mut rules = Vec::new();
+    for content in contents {
+        let start = folder.read_start(&content, MAX_RULES).await?;
+        rules.push(rules_in(&start, content.size));
+    }
+    Ok(Ignore::all(&rules).is_ignored(path.as_str(), false))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MountError {
     #[error("cannot use the directory: {0}")]
@@ -624,30 +667,7 @@ impl Worker {
         &mut self,
         is_needed: bool,
     ) -> Result<Result<(Vec<String>, bool), String>, Stop> {
-        let find = move |engine: &Engine<_>| {
-            let path = RelPath::parse(RULES).expect("it is a good name");
-            let state = engine.state();
-            let heads = state.heads(&path);
-            let ids = heads.iter().map(|head| head.id).collect();
-            let is_deleted = heads.iter().any(|head| head.content.is_none());
-            if !is_needed && heads.len() < 2 {
-                return (ids, Vec::new(), is_deleted);
-            }
-            // For a deletion, the versions that it replaced.
-            let mut contents = BTreeSet::new();
-            let mut next: Vec<_> = heads.iter().map(|head| head.id).collect();
-            let mut seen = BTreeSet::new();
-            while let Some(id) = next.pop().filter(|_| seen.len() < MAX_RULE_VERSIONS) {
-                let Some(version) = state.version(&id).filter(|_| seen.insert(id)) else {
-                    continue;
-                };
-                match version.content {
-                    Some(content) => drop(contents.insert(content)),
-                    None => next.extend(&version.parents),
-                }
-            }
-            (ids, contents.into_iter().collect::<Vec<_>>(), is_deleted)
-        };
+        let find = move |engine: &Engine<_>| rule_versions(engine, is_needed);
         let (heads, contents, is_deleted) = self.folder.view(find).await?;
         let mut all = Vec::new();
         for content in contents {

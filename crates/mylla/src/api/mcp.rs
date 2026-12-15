@@ -26,12 +26,16 @@ const MAX_WATCH: u64 = 25;
 pub struct Mcp {
     client: Client,
     /// The session of the agent, if none is named in a call.
-    session: Option<String>,
+    session: String,
     tools: Arc<Vec<Tool>>,
 }
 
 impl Mcp {
+    /// Without a session, one of its own, so that what this agent read is never the base of
+    /// another's write (decision D2).
     pub fn new(client: Client, session: Option<String>) -> Self {
+        let session = session.filter(|s| !s.trim().is_empty());
+        let session = session.unwrap_or_else(|| format!("mcp-{:08x}", rand::random::<u32>()));
         Self {
             client,
             session,
@@ -50,10 +54,8 @@ impl Mcp {
         let mut arguments = Value::Object(arguments);
         // Every call is by this agent, in a session and with this client.
         if let Value::Object(map) = &mut arguments {
-            if !map.contains_key("session")
-                && let Some(session) = &self.session
-            {
-                map.insert("session".into(), session.clone().into());
+            if !map.get("session").is_some_and(Value::is_string) {
+                map.insert("session".into(), self.session.clone().into());
             }
             map.insert("client".into(), "mcp".into());
         }
@@ -70,8 +72,13 @@ impl Mcp {
             }
             "read" => json(client.read(&parse::<ReadRequest>(arguments)?).await?),
             "write" => {
-                let mut request: WriteRequest = parse(arguments)?;
-                request.content = Some(request.content.unwrap_or_default());
+                let request: WriteRequest = parse(arguments)?;
+                if request.content.is_none() {
+                    return Err(ClientError::Api {
+                        code: "invalid".into(),
+                        message: "write needs content; to delete a file, use delete".into(),
+                    });
+                }
                 json(client.write(&request).await?)
             }
             "delete" => {
@@ -255,7 +262,12 @@ fn tools() -> Vec<Tool> {
             "restore",
             "Makes an old version of a file the current one. This is a new version: history is never rewritten.",
             schema(
-                file(json!({"version": version, "why": {"type": "string"}})),
+                file(json!({
+                    "version": version,
+                    "why": {"type": "string"},
+                    "base": {"type": "array", "items": {"type": "string"}, "description": "The versions you saw, as `base` from `log`. A change that came after them is merged, not replaced. Without it, the restore replaces what the file shows."},
+                    "force": {"type": "boolean"},
+                })),
                 &["path", "version"],
             ),
         ),
@@ -298,5 +310,33 @@ mod tests {
         let delete: WriteRequest = parse(json!({"path": "a.md", "content": null})).unwrap();
         assert_eq!(delete.content, None);
         let _: super::super::types::Caller = parse(json!({})).unwrap();
+    }
+
+    fn mcp(session: Option<&str>) -> Mcp {
+        let client = Client::new(std::path::Path::new("/nonexistent/api.sock")).unwrap();
+        Mcp::new(client, session.map(Into::into))
+    }
+
+    #[tokio::test]
+    async fn a_write_with_null_content_deletes_nothing() {
+        let mcp = mcp(Some("s"));
+        for arguments in [
+            json!({"path": "a.md", "content": null}),
+            json!({"path": "a.md"}),
+        ] {
+            let Value::Object(arguments) = arguments else {
+                unreachable!()
+            };
+            let error = mcp.call("write", arguments).await.unwrap_err();
+            assert_eq!(error.code(), "invalid", "{error}");
+        }
+    }
+
+    #[test]
+    fn each_server_without_a_session_has_its_own() {
+        let (a, b) = (mcp(None), mcp(Some(" ")));
+        assert!(a.session.starts_with("mcp-"), "{}", a.session);
+        assert_ne!(a.session, b.session);
+        assert_eq!(mcp(Some("chat-1")).session, "chat-1");
     }
 }

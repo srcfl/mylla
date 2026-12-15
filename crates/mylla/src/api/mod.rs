@@ -15,7 +15,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Query, State},
     http::StatusCode,
     response::{
@@ -43,7 +43,7 @@ const MAX_BODY: usize = 96 * 1024 * 1024;
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match self.code {
-            "invalid" | "secret_in_text" => StatusCode::BAD_REQUEST,
+            "invalid" | "secret_in_text" | "ignored" => StatusCode::BAD_REQUEST,
             "not_found" => StatusCode::NOT_FOUND,
             "conflict" => StatusCode::CONFLICT,
             "forbidden" => StatusCode::FORBIDDEN,
@@ -62,8 +62,8 @@ impl IntoResponse for ApiError {
 
 type Reply<T> = Result<Json<T>, ApiError>;
 
-/// The routes, under `/v0`.
-pub fn router(daemon: Daemon) -> Router {
+/// The routes, under `/v0`. Streams end when `stop` is cancelled.
+pub fn router(daemon: Daemon, stop: CancellationToken) -> Router {
     Router::new()
         .route("/v0/status", get(status))
         .route("/v0/share", post(share))
@@ -78,8 +78,13 @@ pub fn router(daemon: Daemon) -> Router {
         .route("/v0/blame", post(blame))
         .route("/v0/watch", get(watch))
         .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(Extension(Stop(stop)))
         .with_state(daemon)
 }
+
+/// When the server stops. It waits for open connections, so streams have to end then.
+#[derive(Clone)]
+struct Stop(CancellationToken);
 
 /// Answers on the socket until `cancel`. A socket that is left from a daemon that is gone is
 /// replaced; one that answers is not.
@@ -97,7 +102,7 @@ pub async fn serve(daemon: Daemon, socket: &Path, cancel: CancellationToken) -> 
     let listener = UnixListener::bind(socket)?;
     std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
     let _remove = Remove(socket.to_owned());
-    axum::serve(listener, router(daemon))
+    axum::serve(listener, router(daemon, cancel.clone()))
         .with_graceful_shutdown(cancel.cancelled_owned())
         .await
 }
@@ -184,10 +189,12 @@ struct WatchQuery {
 /// New ops of a folder as server-sent events, one `op` event each.
 async fn watch(
     State(daemon): State<Daemon>,
+    Extension(Stop(stop)): Extension<Stop>,
     Query(query): Query<WatchQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let ops = daemon.watch(query.folder)?;
-    let events = ReceiverStream::new(ops).map(|entry| {
+    let ops = futures_util::StreamExt::take_until(ReceiverStream::new(ops), stop.cancelled_owned());
+    let events = ops.map(|entry| {
         let event = Event::default().event("op");
         Ok(event
             .json_data(entry)

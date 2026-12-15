@@ -1074,6 +1074,18 @@ fn history_follows_a_file_through_moves() {
     let ids: Vec<_> = history.iter().map(|entry| entry.id).collect();
     assert_eq!(ids, [ops[2].id(), ops[1].id(), ops[0].id()]);
     assert_eq!(history[2].version.path, path("draft.md"));
+    // One op's entry is the same without the walk, a move's at the path it went to.
+    for entry in &history {
+        let alone = a.state.entry(&entry.id).unwrap();
+        assert_eq!(
+            (alone.id, alone.version.id, alone.verified, alone.counts),
+            (entry.id, entry.version.id, entry.verified, entry.counts)
+        );
+    }
+    assert_eq!(
+        a.state.entry(&ops[1].id()).unwrap().version.path,
+        path("notes.md")
+    );
     let texts = ["1", "2", "other"];
     let expected = [("draft.md", "other"), ("notes.md", "2")];
     assert_eq!(

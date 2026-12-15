@@ -3,7 +3,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -16,10 +16,12 @@ use mylla::{
         },
     },
     daemon::{Daemon, Options, SOCKET},
-    myllra::{Identity, Local, Myllra},
+    identity,
+    myllra::{Identity, Local, Message, Myllra, MyllraError, record::Record},
 };
+use mylla_core::{id::DeviceId, member::Role};
 use tempfile::TempDir;
-use tokio::time::sleep;
+use tokio::{task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
 
 /// On a real disk. In many places, `/tmp` is in memory and small.
@@ -51,33 +53,32 @@ struct Device {
     daemon: Daemon,
     client: Client,
     stop: CancellationToken,
+    served: JoinHandle<()>,
     files: PathBuf,
 }
 
 impl Device {
     /// A daemon whose channels are in `channels`, or that has no Myllra.
     async fn start(name: &str, channels: Option<&Path>) -> Self {
+        let myllra = channels.map(|channels| Arc::new(local(channels, name)) as Arc<dyn Myllra>);
+        let options = Options {
+            myllra,
+            ..Options::default()
+        };
+        Self::start_with(options).await
+    }
+
+    async fn start_with(options: Options) -> Self {
         let dir = tempdir();
         let home = dir.path().join("home");
         fs::create_dir(&home).unwrap();
         let config = "relay = \"off\"\nlookup = \"off\"\nlisten = \"127.0.0.1:0\"\n\
                       poll_secs = 1\nsummary_secs = 1\nmyllra = \"off\"\n";
         fs::write(home.join("config.toml"), config).unwrap();
-        let myllra = channels.map(|channels| {
-            let me = Identity {
-                agent: format!("{name}-claude"),
-                person: name.into(),
-            };
-            Arc::new(Local::new(channels, me).unwrap()) as Arc<dyn Myllra>
-        });
-        let options = Options {
-            myllra,
-            ..Options::default()
-        };
         let daemon = Daemon::start(&home, options).await.unwrap();
         let stop = CancellationToken::new();
         let socket = home.join(SOCKET);
-        tokio::spawn({
+        let served = tokio::spawn({
             let (daemon, socket, stop) = (daemon.clone(), socket.clone(), stop.clone());
             async move { api::serve(daemon, &socket, stop).await.unwrap() }
         });
@@ -91,8 +92,18 @@ impl Device {
             daemon,
             client,
             stop,
+            served,
             files,
         }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
+    async fn status_of_folder(&self) -> mylla::api::types::FolderStatus {
+        let mut status = self.client.status().await.unwrap();
+        status.folders.remove(0)
     }
 
     async fn share(&self, channel: Option<&str>) -> String {
@@ -107,6 +118,70 @@ impl Device {
         self.stop.cancel();
         self.daemon.close().await;
         drop(self.dir);
+    }
+}
+
+/// Channels in a directory, posting as `name`.
+fn local(channels: &Path, name: &str) -> Local {
+    let me = Identity {
+        agent: format!("{name}-claude"),
+        person: name.into(),
+    };
+    Local::new(channels, me).unwrap()
+}
+
+/// A Myllra that cannot say who we are the first few times.
+struct Unsure {
+    local: Local,
+    failures: Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl Myllra for Unsure {
+    async fn me(&self) -> Result<Identity, MyllraError> {
+        let failed = {
+            let mut left = self.failures.lock().unwrap();
+            let failed = *left > 0;
+            *left = left.saturating_sub(1);
+            failed
+        };
+        match failed {
+            true => Err(MyllraError::Network("down for now".into())),
+            false => self.local.me().await,
+        }
+    }
+
+    async fn post(&self, channel: &str, text: &str, client_id: &str) -> Result<i64, MyllraError> {
+        self.local.post(channel, text, client_id).await
+    }
+
+    async fn read(&self, channel: &str, after: Option<i64>) -> Result<Vec<Message>, MyllraError> {
+        self.local.read(channel, after).await
+    }
+}
+
+/// A Myllra that refuses summaries for as long as `refuse` is set, as it does text that looks
+/// like a secret to it.
+struct Picky {
+    local: Local,
+    refuse: Mutex<bool>,
+}
+
+#[async_trait::async_trait]
+impl Myllra for Picky {
+    async fn me(&self) -> Result<Identity, MyllraError> {
+        self.local.me().await
+    }
+
+    async fn post(&self, channel: &str, text: &str, client_id: &str) -> Result<i64, MyllraError> {
+        if *self.refuse.lock().unwrap() && client_id.starts_with("mylla-summary-") {
+            return Err(MyllraError::SecretInText("a shape".into()));
+        }
+        self.local.post(channel, text, client_id).await
+    }
+
+    async fn read(&self, channel: &str, after: Option<i64>) -> Result<Vec<Message>, MyllraError> {
+        self.local.read(channel, after).await
     }
 }
 
@@ -233,21 +308,25 @@ async fn two_daemons_share_a_folder_through_a_channel() {
     assert_eq!(entry.precision, "best effort");
     assert!(entry.verified);
 
-    // Bob watches, alice writes.
+    // Bob watches, alice writes until he has seen one, since the watch may start after a write.
     let watch = {
         let client = b.client.clone();
-        tokio::spawn(async move { client.watch(None, Duration::from_secs(30)).await })
+        tokio::spawn(async move { client.watch(None, Duration::from_secs(60)).await })
     };
-    sleep(Duration::from_millis(500)).await;
-    a.client
-        .write(&write("@all.md", "ping\n", "s1"))
-        .await
-        .unwrap();
+    for i in 0.. {
+        if watch.is_finished() {
+            break;
+        }
+        assert!(i < 100, "the watch saw nothing");
+        let ping = write(&format!("@all-{i}-ä.md"), "ping\n", "s1");
+        a.client.write(&ping).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+    }
     let events = watch.await.unwrap().unwrap();
     assert!(
         events
             .iter()
-            .any(|e| e.path == "@all.md" && e.agent == "alice-claude"),
+            .any(|e| e.path.starts_with("@all-") && e.agent == "alice-claude"),
         "{events:?}"
     );
 
@@ -295,6 +374,8 @@ async fn a_write_on_a_stale_read_is_merged() {
         .await
         .unwrap();
     assert_eq!(reply.outcome, Outcome::Merged, "{reply:?}");
+    // The session builds on its own version next, so a later write is merged with the rest again.
+    assert_eq!(reply.base, std::slice::from_ref(&reply.version));
     let merged = content(&a.client, "notes.md").await.unwrap();
     assert_eq!(merged, "# Notes\nfrom slow\n\nfirst\n\nend\nfrom fast\n");
     until("the merge is on disk", || async {
@@ -365,7 +446,478 @@ async fn secrets_are_refused_unless_forced() {
     forced.force = true;
     a.client.write(&forced).await.unwrap();
     assert_eq!(content(&a.client, "env.md").await.as_deref(), Some(secret));
+
+    // The reason for a restore is kept in the history for good as well.
+    a.client
+        .write(&write("ok.md", "fine\n", "s"))
+        .await
+        .unwrap();
+    a.client.write(&write("ok.md", "two\n", "s")).await.unwrap();
+    let mut restore = RestoreRequest {
+        target: target("ok.md"),
+        caller: caller("s"),
+        version: "v1".into(),
+        why: Some("undo, token ghp_abcdefghijklmnopqrstuvwxyz0123".into()),
+        base: None,
+        force: false,
+    };
+    let error = a.client.restore(&restore).await.unwrap_err();
+    assert_eq!(error.code(), "secret_in_text");
+    assert!(!error.to_string().contains("abcdefghij"), "{error}");
+    let log = a.client.log(&target("ok.md")).await.unwrap();
+    assert_eq!(log.entries.len(), 2);
+    restore.force = true;
+    a.client.restore(&restore).await.unwrap();
+    assert_eq!(content(&a.client, "ok.md").await.as_deref(), Some("fine\n"));
     a.stop().await;
+}
+
+/// Decision D2: callers that name no session could be anyone, so what one of them read is never
+/// the base of another's write. A write without a base from them keeps both versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn callers_without_a_session_do_not_build_on_each_others_reads() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    let anonymous = |path: &str| ReadRequest {
+        target: target(path),
+        caller: Caller::default(),
+    };
+    a.client
+        .write(&write("m.md", "l1\nl2\nl3\n", "w"))
+        .await
+        .unwrap();
+    a.client.read(&anonymous("m.md")).await.unwrap();
+    a.client.read(&read("m.md", "w")).await.unwrap();
+    a.client
+        .write(&write("m.md", "l1\nCHANGED\nl3\n", "w"))
+        .await
+        .unwrap();
+    a.client.read(&anonymous("m.md")).await.unwrap();
+    // The first anonymous reader writes what it made of the first version.
+    let mut stale = write("m.md", "l1\nl2\nl3\nA\n", "");
+    stale.caller = Caller::default();
+    let reply = a.client.write(&stale).await.unwrap();
+    assert_eq!(reply.outcome, Outcome::Conflict, "{reply:?}");
+    let list = a.client.list(None, "").await.unwrap();
+    let mut texts = Vec::new();
+    for file in &list.files {
+        texts.push(content(&a.client, &file.path).await.unwrap());
+    }
+    texts.sort();
+    assert_eq!(texts, ["l1\nCHANGED\nl3\n", "l1\nl2\nl3\nA\n"]);
+    let entry = a.client.why(&target("m.md")).await.unwrap();
+    assert!(entry.session.is_some());
+
+    // A named session that read the deletion of a file builds on it.
+    let mut delete = write("gone.md", "", "w");
+    a.client.write(&write("gone.md", "x\n", "w")).await.unwrap();
+    delete.content = None;
+    a.client.write(&delete).await.unwrap();
+    let error = a.client.read(&read("gone.md", "later")).await.unwrap_err();
+    assert_eq!(error.code(), "not_found");
+    let reply = a
+        .client
+        .write(&write("gone.md", "back\n", "later"))
+        .await
+        .unwrap();
+    assert_eq!(reply.outcome, Outcome::Written, "{reply:?}");
+    assert!(reply.conflict_copies.is_empty());
+    a.stop().await;
+}
+
+/// Decision D12: what the folder keeps out of its directory cannot come in through the API either.
+#[tokio::test(flavor = "multi_thread")]
+async fn ignored_files_cannot_be_written_through_the_api() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    for path in [
+        ".env",
+        "deploy/.env.local",
+        "keys/server.pem",
+        "node_modules/a.js",
+    ] {
+        let mut request = write(path, "PASSWORD=hunter2\n", "s");
+        request.force = true;
+        let error = a.client.write(&request).await.unwrap_err();
+        assert_eq!(error.code(), "ignored", "{path}: {error}");
+    }
+    a.client
+        .write(&write(".myllaignore", "private/\n", "s"))
+        .await
+        .unwrap();
+    let error = a
+        .client
+        .write(&write("private/plan.md", "x\n", "s"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ignored");
+    a.client
+        .write(&write("public/plan.md", "x\n", "s"))
+        .await
+        .unwrap();
+    let list = a.client.list(None, "").await.unwrap();
+    let paths: Vec<_> = list.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, [".myllaignore", "public/plan.md"]);
+    a.stop().await;
+}
+
+/// One directory is in one folder, and never holds the daemon's own files, such as its key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_directory_is_in_one_folder_only() {
+    let a = Device::start("alice", None).await;
+    let b = Device::start("bob", None).await;
+    let ticket = a.share(None).await;
+    let share = |path: &Path| ShareRequest {
+        path: path.display().to_string(),
+        channel: None,
+    };
+    let sub = a.files.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let error = a.client.share(&share(&sub)).await.unwrap_err();
+    assert_eq!(error.code(), "conflict", "{error}");
+    // The parent holds the files of the folder and the home of the daemon.
+    let error = a.client.share(&share(a.dir.path())).await.unwrap_err();
+    assert_eq!(error.code(), "invalid", "{error}");
+    let error = a.client.share(&share(&a.home())).await.unwrap_err();
+    assert_eq!(error.code(), "invalid", "{error}");
+    let status = a.client.status().await.unwrap();
+    assert_eq!(status.folders.len(), 1);
+
+    let join = |path: PathBuf| JoinRequest {
+        ticket: ticket.clone(),
+        path: Some(path.display().to_string()),
+    };
+    let error = b.client.join(&join(b.home().join("x"))).await.unwrap_err();
+    assert_eq!(error.code(), "invalid", "{error}");
+    assert!(!b.home().join("x").exists());
+    let error = b.client.join(&join("relative/x".into())).await.unwrap_err();
+    assert_eq!(error.code(), "invalid", "{error}");
+    let other = b.files.join("other");
+    fs::create_dir(&other).unwrap();
+    let theirs = b.client.share(&share(&other)).await.unwrap();
+    let error = b.client.join(&join(b.files.clone())).await.unwrap_err();
+    assert_eq!(error.code(), "conflict", "{error}");
+    let error = b.client.join(&join(other.join("in"))).await.unwrap_err();
+    assert_eq!(error.code(), "conflict", "{error}");
+    assert!(!other.join("in").exists());
+
+    // What is left of a join that stopped halfway does not stand in the way, and two joins at the
+    // same time make one folder.
+    let folder = ticket
+        .parse::<mylla::ticket::Ticket>()
+        .unwrap()
+        .genesis
+        .id();
+    let left = b.home().join("folders").join(folder.to_string());
+    fs::create_dir_all(&left).unwrap();
+    fs::write(left.join("index.db"), "half").unwrap();
+    let place = b.dir.path().join("joined");
+    let request = join(place);
+    let (one, two) = tokio::join!(b.client.join(&request), b.client.join(&request));
+    let mut codes = [
+        one.err().map(|e| e.code().to_owned()),
+        two.err().map(|e| e.code().to_owned()),
+    ];
+    codes.sort();
+    assert_eq!(codes, [None, Some("conflict".to_owned())]);
+    let aside = fs::read_dir(b.home().join("broken")).unwrap().count();
+    assert_eq!(aside, 1);
+    let status = b.client.status().await.unwrap();
+    let ids: Vec<_> = status.folders.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&theirs.folder.as_str()));
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The owner makes a device a reader, and removes it, with signed messages in the channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_makes_a_reader_and_removes_a_device_in_the_channel() {
+    let channels = tempdir();
+    let a = Device::start("alice", Some(channels.path())).await;
+    let b = Device::start("bob", Some(channels.path())).await;
+    let ticket = a.share(Some("team")).await;
+    let join = JoinRequest {
+        ticket,
+        path: Some(b.files.display().to_string()),
+    };
+    let joined = b.client.join(&join).await.unwrap();
+    let ticket: mylla::ticket::Ticket = join.ticket.parse().unwrap();
+    let folder = ticket.genesis.id();
+    until("bob is a writer at alice's", || async {
+        let status = a.status_of_folder().await;
+        status.members.iter().any(|m| m.agent == "bob-claude")
+    })
+    .await;
+    until("bob counts the channel", || async {
+        let meta = b
+            .home()
+            .join("folders")
+            .join(&joined.folder)
+            .join("folder.toml");
+        let meta = fs::read_to_string(meta).unwrap_or_default();
+        meta.contains("vouched = true") && meta.contains("cursor = ")
+    })
+    .await;
+    b.client
+        .write(&write("bob.md", "mine\n", "s"))
+        .await
+        .unwrap();
+    until("bob's write is at alice's", || async {
+        content(&a.client, "bob.md").await.is_some()
+    })
+    .await;
+
+    let alice_key = identity::device_key(&a.home()).unwrap();
+    let bob: DeviceId = b.daemon.device();
+    let alice = Local::new(
+        channels.path(),
+        Identity {
+            agent: "alice-claude".into(),
+            person: "alice".into(),
+        },
+    )
+    .unwrap();
+    // A record for another folder in the same channel changes nothing.
+    let other = Record::Bind {
+        device: bob,
+        agent: "bob-claude".into(),
+        person: "bob".into(),
+        role: Role::Reader(None),
+    };
+    let elsewhere = mylla_core::id::FolderId(mylla_core::id::Hash([7; 32]));
+    let text = other.sign(elsewhere, &alice_key).unwrap();
+    alice.post("team", &text, "other-folder").await.unwrap();
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(b.status_of_folder().await.role, "writer");
+
+    // Bob may only read from now on.
+    let reader = Record::Bind {
+        device: bob,
+        agent: "bob-claude".into(),
+        person: "bob".into(),
+        role: Role::Reader(None),
+    };
+    let text = reader.sign(folder, &alice_key).unwrap();
+    alice.post("team", &text, "bob-reader").await.unwrap();
+    until("bob is a reader", || async {
+        b.status_of_folder().await.role == "reader"
+    })
+    .await;
+    let error = b
+        .client
+        .write(&write("bob.md", "more\n", "s"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "forbidden", "{error}");
+
+    let unbind = Record::Unbind {
+        device: bob,
+        last: None,
+    };
+    let text = unbind.sign(folder, &alice_key).unwrap();
+    alice.post("team", &text, "bob-gone").await.unwrap();
+    until("bob is gone at alice's", || async {
+        let status = a.status_of_folder().await;
+        !status.members.iter().any(|m| m.agent == "bob-claude")
+    })
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// If Myllra cannot say who we are at the start, the daemon reads the channel all the same, asks
+/// again, and binds itself once it knows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_that_myllra_cannot_name_yet_still_learns_the_members() {
+    let channels = tempdir();
+    let a = Device::start("alice", Some(channels.path())).await;
+    let unsure = Unsure {
+        local: local(channels.path(), "bob"),
+        failures: Mutex::new(4),
+    };
+    let options = Options {
+        myllra: Some(Arc::new(unsure)),
+        agent: Some("bob-config".into()),
+        ..Options::default()
+    };
+    let b = Device::start_with(options).await;
+    let ticket = a.share(Some("team")).await;
+    let join = JoinRequest {
+        ticket,
+        path: Some(b.files.display().to_string()),
+    };
+    b.client.join(&join).await.unwrap();
+    until("bob knows alice before Myllra knows bob", || async {
+        let status = b.client.status().await.unwrap();
+        let folder = &status.folders[0];
+        assert_eq!(status.agent, "bob-config", "too late: {folder:?}");
+        folder.members.iter().any(|m| m.agent == "alice-claude")
+    })
+    .await;
+    let status = b.status_of_folder().await;
+    assert!(
+        status
+            .channel_error
+            .is_some_and(|e| e.contains("not bound"))
+    );
+    let posts = fs::read_to_string(channels.path().join("team.jsonl")).unwrap();
+    assert!(!posts.contains("bob-config"), "{posts}");
+
+    until("bob is bound under his name", || async {
+        let posts = fs::read_to_string(channels.path().join("team.jsonl")).unwrap();
+        posts.contains("agent=bob-claude")
+    })
+    .await;
+    assert_eq!(b.client.status().await.unwrap().agent, "bob-claude");
+    until("bob is a member at alice's", || async {
+        let status = a.status_of_folder().await;
+        status.members.iter().any(|m| m.agent == "bob-claude")
+    })
+    .await;
+    a.stop().await;
+    b.stop().await;
+}
+
+/// A summary that Myllra refuses for good is skipped, and the next one is posted as usual.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_summary_is_skipped() {
+    let channels = tempdir();
+    let picky = Arc::new(Picky {
+        local: local(channels.path(), "alice"),
+        refuse: Mutex::new(true),
+    });
+    let options = Options {
+        myllra: Some(picky.clone()),
+        ..Options::default()
+    };
+    let a = Device::start_with(options).await;
+    a.share(Some("team")).await;
+    a.client
+        .write(&write("first.md", "x\n", "s"))
+        .await
+        .unwrap();
+    until("the summary is skipped", || async {
+        let status = a.status_of_folder().await;
+        status.channel_error.is_some_and(|e| e.contains("skipped"))
+    })
+    .await;
+    *picky.refuse.lock().unwrap() = false;
+    a.client
+        .write(&write("second.md", "y\n", "s"))
+        .await
+        .unwrap();
+    until("the next summary is posted", || async {
+        let posts = fs::read_to_string(channels.path().join("team.jsonl")).unwrap();
+        posts.contains("added second.md")
+    })
+    .await;
+    let posts = fs::read_to_string(channels.path().join("team.jsonl")).unwrap();
+    // Only the change after the skipped one.
+    assert!(
+        !posts.contains("first.md") && !posts.contains("; 1 more"),
+        "{posts}"
+    );
+    assert_eq!(a.status_of_folder().await.channel_error, None);
+    a.stop().await;
+}
+
+/// A ticket is not signed, so a channel that the owner never bound itself in lets nobody in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_channel_in_a_ticket_lets_nobody_in() {
+    let channels = tempdir();
+    let a = Device::start("alice", Some(channels.path())).await;
+    let eve = Device::start("eve", Some(channels.path())).await;
+    let b = Device::start("bob", Some(channels.path())).await;
+    let real: mylla::ticket::Ticket = a.share(Some("team")).await.parse().unwrap();
+    let mut forged = real.clone();
+    forged.channel = Some("evil".into());
+    let join = |device: &Device| JoinRequest {
+        ticket: forged.to_string(),
+        path: Some(device.files.display().to_string()),
+    };
+    eve.client.join(&join(&eve)).await.unwrap();
+    until("eve has bound herself in her channel", || async {
+        let posts = fs::read_to_string(channels.path().join("evil.jsonl")).unwrap_or_default();
+        posts.contains("agent=eve-claude")
+    })
+    .await;
+    b.client.join(&join(&b)).await.unwrap();
+    until("bob has read the channel", || async {
+        let status = b.status_of_folder().await;
+        status.channel_error.is_some_and(|e| e.contains("owner"))
+    })
+    .await;
+    // Only the owner, from the genesis, and bob himself.
+    let status = b.status_of_folder().await;
+    let mut devices: Vec<_> = status.members.iter().map(|m| m.device.as_str()).collect();
+    let mut expected = [
+        real.genesis.owner.to_string(),
+        b.daemon.device().to_string(),
+    ];
+    devices.sort();
+    expected.sort();
+    assert_eq!(devices, expected, "{status:?}");
+    assert_eq!(status.id, real.genesis.id().to_string());
+    a.stop().await;
+    eve.stop().await;
+    b.stop().await;
+}
+
+/// Restoring over what the caller saw merges a change that came after, and the numbers of the
+/// versions stay as `log` showed them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_does_not_replace_a_change_that_nobody_saw() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    a.client
+        .write(&write("r.md", "a\nb\nc\n", "s"))
+        .await
+        .unwrap();
+    a.client
+        .write(&write("r.md", "a\nB\nc\n", "s"))
+        .await
+        .unwrap();
+    let log = a.client.log(&target("r.md")).await.unwrap();
+    let seen = log.base.clone();
+    assert_eq!(seen, [log.entries[0].version.clone()]);
+    // A change comes in after the log.
+    a.client.read(&read("r.md", "other")).await.unwrap();
+    a.client
+        .write(&write("r.md", "a\nB\nc\nd\n", "other"))
+        .await
+        .unwrap();
+    let restore = RestoreRequest {
+        target: target("r.md"),
+        caller: caller("s"),
+        version: "v1".into(),
+        why: None,
+        base: Some(seen),
+        force: false,
+    };
+    let reply = a.client.restore(&restore).await.unwrap();
+    assert_eq!(reply.outcome, Outcome::Merged, "{reply:?}");
+    assert_eq!(
+        content(&a.client, "r.md").await.as_deref(),
+        Some("a\nb\nc\nd\n")
+    );
+    a.stop().await;
+}
+
+/// A daemon stops while an agent watches.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_watch_does_not_keep_the_server_up() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    let client = a.client.clone();
+    let watch = tokio::spawn(async move { client.watch(None, Duration::from_secs(120)).await });
+    sleep(Duration::from_millis(300)).await;
+    a.stop.cancel();
+    let served = tokio::time::timeout(Duration::from_secs(10), a.served).await;
+    assert!(served.is_ok(), "the server waits for the watch");
+    let ended = tokio::time::timeout(Duration::from_secs(10), watch).await;
+    assert!(ended.is_ok(), "the watch goes on");
+    a.daemon.close().await;
 }
 
 /// Spec story S3: log, diff, blame and why, and a restore that is a new version.
@@ -426,6 +978,8 @@ async fn history_is_one_command_away() {
         caller: caller("s"),
         version: "v1".into(),
         why: Some("back to the start".into()),
+        base: None,
+        force: false,
     };
     let reply = a.client.restore(&restore).await.unwrap();
     assert_eq!(reply.outcome, Outcome::Written);

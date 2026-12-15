@@ -12,24 +12,28 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use mylla_core::{
-    id::{DeviceId, FolderId, VersionId},
+    id::{DeviceId, FolderId},
     member::{Member, MemberSet, Role},
     op::{DeviceKey, Genesis},
-    path::RelPath,
 };
 use rand::random;
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
-use tokio::{sync::watch, task::spawn_blocking};
+use tokio::{sync::watch, task::spawn_blocking, time::sleep};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 pub use self::ops::ApiError;
+use self::ops::Reads;
 use crate::{
     api::types::{self, FilesStatus, FolderStatus, JoinReply, ShareReply, Status},
     config::Settings,
@@ -45,10 +49,14 @@ use crate::{
 const FOLDERS: &str = "folders";
 const META: &str = "folder.toml";
 const LOCK: &str = "daemon.lock";
+/// Where the remains of folders that were not made in full are put.
+const BROKEN: &str = "broken";
 /// The name of the socket of the agent API in the home directory.
 pub const SOCKET: &str = "api.sock";
 /// How many files a session's last reads are kept for, over all sessions (decision D2).
 const MAX_READS: usize = 10_000;
+/// The longest wait before Myllra is asked again, after it failed.
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -86,6 +94,10 @@ struct Meta {
     channel: Option<String>,
     /// The last message of the channel that was read.
     cursor: Option<i64>,
+    /// Whether the folder's owner has bound itself in the channel, which shows that it is the
+    /// folder's channel.
+    #[serde(default)]
+    vouched: bool,
     /// Where the devices that invited us were, in case no server can tell.
     #[serde(default)]
     inviters: Vec<Inviter>,
@@ -99,13 +111,18 @@ struct Inner {
     home: PathBuf,
     settings: Settings,
     seed: bool,
-    me: Identity,
+    /// Who this daemon writes as.
+    me: Mutex<Identity>,
+    /// Whether Myllra has said who we are. Until it has, this device does not bind itself in a
+    /// channel, since a binding under another name would not count.
+    is_known: AtomicBool,
     key: DeviceKey,
     myllra: Option<Arc<dyn Myllra>>,
     node: Node,
     folders: Mutex<BTreeMap<FolderId, Arc<Open>>>,
-    /// What each session last read: the versions that a file showed (decision D2).
-    reads: Mutex<BTreeMap<(FolderId, String, RelPath), Vec<VersionId>>>,
+    /// Held while a folder is shared or joined, so that two cannot take the same place.
+    adding: tokio::sync::Mutex<()>,
+    reads: Mutex<Reads>,
     cancel: CancellationToken,
     tasks: TaskTracker,
     /// Held while the daemon runs.
@@ -194,38 +211,51 @@ impl Daemon {
             Some(myllra) => Some(myllra),
             None => connect(&settings, &configured)?,
         };
-        let me = match &myllra {
+        let (me, is_known) = match &myllra {
             Some(myllra) => match myllra.me().await {
                 Ok(me) => {
                     if !configured.agent.is_empty() && configured.agent != me.agent {
                         warn!("Myllra says that this is another agent; we go by Myllra");
                     }
-                    me
+                    (me, true)
                 }
                 Err(error) => {
-                    warn!(%error, "cannot ask Myllra who we are; we go by the config");
-                    configured
+                    warn!(%error, "cannot ask Myllra who we are; we go by the config until it says");
+                    (configured, false)
                 }
             },
-            None => configured,
+            None => (configured, false),
         };
         let node = Node::start(key.clone(), &settings.network()?).await?;
         info!(device = %key.id(), agent = %crate::text::shown(&me.agent), "started");
+        // The home as the paths of folders are compared with it.
+        let home = home.canonicalize()?;
         let daemon = Self(Arc::new(Inner {
-            home: home.to_owned(),
+            home,
             settings,
             seed: options.seed,
-            me,
+            me: Mutex::new(me),
+            is_known: AtomicBool::new(is_known),
             key,
             myllra,
             node,
             folders: Mutex::default(),
-            reads: Mutex::default(),
+            adding: tokio::sync::Mutex::default(),
+            reads: Mutex::new(Reads::new(MAX_READS)),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
             _lock: lock,
         }));
-        let folders = home.join(FOLDERS);
+        if let (Some(myllra), false) = (&daemon.0.myllra, is_known) {
+            let (asker, myllra) = (daemon.clone(), myllra.clone());
+            let cancel = daemon.0.cancel.clone();
+            daemon.0.tasks.spawn(async move {
+                cancel
+                    .run_until_cancelled(asker.learn_who_we_are(myllra))
+                    .await;
+            });
+        }
+        let folders = daemon.0.home.join(FOLDERS);
         private_dir(&folders)?;
         for entry in fs::read_dir(&folders)? {
             let dir = entry?.path();
@@ -245,6 +275,37 @@ impl Daemon {
 
     pub fn home(&self) -> &Path {
         &self.0.home
+    }
+
+    /// Who this daemon writes as.
+    pub fn me(&self) -> Identity {
+        lock(&self.0.me).clone()
+    }
+
+    /// Whether Myllra has said who we are.
+    fn is_known(&self) -> bool {
+        self.0.is_known.load(Ordering::Acquire)
+    }
+
+    /// Asks Myllra who we are until it answers, since it did not at the start. Until then, writes
+    /// carry the names in the config, and this device binds itself nowhere.
+    async fn learn_who_we_are(self, myllra: Arc<dyn Myllra>) {
+        let mut wait = self.0.settings.poll();
+        loop {
+            sleep(wait).await;
+            match myllra.me().await {
+                Ok(me) => {
+                    info!(agent = %crate::text::shown(&me.agent), "Myllra says who we are");
+                    *lock(&self.0.me) = me;
+                    self.0.is_known.store(true, Ordering::Release);
+                    return;
+                }
+                Err(error) => {
+                    debug!(%error, "cannot ask Myllra who we are yet");
+                    wait = (wait * 2).min(MAX_BACKOFF);
+                }
+            }
+        }
     }
 
     pub fn device(&self) -> DeviceId {
@@ -290,15 +351,24 @@ impl Daemon {
             .await
             .map_err(ApiError::internal)?;
         let folder = self.0.node.open_folder(index, Arc::new(store)).await?;
-        if let Some(members) = members {
-            folder.add_members(members).await?;
-        }
+        let started = async {
+            if let Some(members) = members {
+                folder.add_members(members).await?;
+            }
+            folder.view(|e| e.state().genesis().clone()).await
+        };
+        let genesis = match started.await {
+            Ok(genesis) => genesis,
+            Err(error) => {
+                folder.close();
+                return Err(error.into());
+            }
+        };
         for inviter in &meta.inviters {
             if let Some(addr) = inviter.addr() {
                 self.0.node.add_address(addr);
             }
         }
-        let genesis = folder.view(|e| e.state().genesis().clone()).await?;
         let open = Arc::new(Open {
             folder,
             genesis,
@@ -341,11 +411,40 @@ impl Daemon {
     }
 
     fn me_as_member(&self) -> Member {
+        let me = self.me();
         Member {
             role: Role::Writer,
-            person: self.0.me.person.clone(),
-            agent: self.0.me.agent.clone(),
+            person: me.person,
+            agent: me.agent,
         }
+    }
+
+    /// Refuses a directory that would mix the files of two folders, or hold the daemon's own
+    /// files, such as its device key: one that is, holds or is in the home directory or the
+    /// directory of another folder.
+    fn check_place(&self, path: &Path) -> Result<(), ApiError> {
+        let overlaps = |other: &Path| path.starts_with(other) || other.starts_with(path);
+        if overlaps(&self.0.home) {
+            return Err(ApiError::invalid(format!(
+                "{} holds or is in the daemon's home directory {}, with its key; choose another",
+                path.display(),
+                self.0.home.display()
+            )));
+        }
+        for open in self.folders() {
+            let Some(other) = open.meta().path else {
+                continue;
+            };
+            if overlaps(&other) {
+                return Err(ApiError::conflict(format!(
+                    "{} holds or is in {}, the directory of the folder {}; choose another",
+                    path.display(),
+                    other.display(),
+                    crate::text::shown(&open.genesis.name)
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The ticket that invites others to a folder, with this device's address.
@@ -375,6 +474,7 @@ impl Daemon {
                 crate::text::shown(channel)
             )));
         }
+        let _adding = self.0.adding.lock().await;
         let shared = self
             .folders()
             .into_iter()
@@ -387,6 +487,7 @@ impl Daemon {
                 posted: false,
             });
         }
+        self.check_place(&path)?;
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -407,6 +508,7 @@ impl Daemon {
             path: Some(path.clone()),
             channel,
             cursor: None,
+            vouched: false,
             inviters: Vec::new(),
         };
         let open = self.create(&genesis, meta).await?;
@@ -437,6 +539,7 @@ impl Daemon {
             .parse()
             .map_err(|error: crate::ticket::TicketError| ApiError::invalid(error.to_string()))?;
         let id = ticket.genesis.id();
+        let _adding = self.0.adding.lock().await;
         if lock(&self.0.folders).contains_key(&id) {
             return Err(ApiError::conflict(
                 "this device has joined the folder already",
@@ -444,8 +547,12 @@ impl Daemon {
         }
         let path = match path.filter(|_| !self.0.seed) {
             Some(path) => {
+                // Checked before anything is made, and again once links are resolved.
+                self.check_place(&resolved(path)?)?;
                 fs::create_dir_all(path).map_err(|error| ApiError::invalid(error.to_string()))?;
-                Some(canonical_dir(path)?)
+                let path = canonical_dir(path)?;
+                self.check_place(&path)?;
+                Some(path)
             }
             None => None,
         };
@@ -453,6 +560,7 @@ impl Daemon {
             path: path.clone(),
             channel: ticket.channel.clone(),
             cursor: None,
+            vouched: false,
             inviters: ticket.inviters.clone(),
         };
         let open = self.create(&ticket.genesis, meta).await?;
@@ -464,23 +572,44 @@ impl Daemon {
     }
 
     /// Makes the directory of a new folder in the home directory, and opens it.
+    ///
+    /// If that fails, nothing of it is left, so that it can be tried again. What is left of an
+    /// earlier try that stopped halfway, without `folder.toml`, is put aside in `broken/`, since
+    /// it may hold changes of this device that nobody else has.
     async fn create(&self, genesis: &Genesis, meta: Meta) -> Result<Arc<Open>, ApiError> {
         let dir = self.0.home.join(FOLDERS).join(genesis.id().to_string());
         if dir.join(META).exists() {
             return Err(ApiError::conflict("this device has the folder already"));
         }
-        private_dir(&dir).map_err(ApiError::internal)?;
-        let index = dir.join("index.db");
-        let made = {
-            let genesis = genesis.clone();
-            spawn_blocking(move || Index::create(&index, &genesis).map(drop)).await
+        if dir.exists() {
+            let broken = self.0.home.join(BROKEN);
+            private_dir(&broken).map_err(ApiError::internal)?;
+            let aside = broken.join(format!("{}-{:016x}", genesis.id(), random::<u64>()));
+            warn!(dir = %dir.display(), aside = %aside.display(), "a folder that was not made in full is put aside");
+            fs::rename(&dir, &aside).map_err(ApiError::internal)?;
+        }
+        let made = async {
+            private_dir(&dir).map_err(ApiError::internal)?;
+            let index = dir.join("index.db");
+            let made = {
+                let genesis = genesis.clone();
+                spawn_blocking(move || Index::create(&index, &genesis).map(drop)).await
+            };
+            made.map_err(ApiError::internal)?
+                .map_err(ApiError::internal)?;
+            write_meta(&dir, &meta).map_err(ApiError::internal)?;
+            let mut members = MemberSet::new(genesis);
+            members.bind(self.device(), self.me_as_member());
+            self.open(&dir, meta, Some(members)).await
         };
-        made.map_err(ApiError::internal)?
-            .map_err(ApiError::internal)?;
-        write_meta(&dir, &meta).map_err(ApiError::internal)?;
-        let mut members = MemberSet::new(genesis);
-        members.bind(self.device(), self.me_as_member());
-        self.open(&dir, meta, Some(members)).await
+        let error = match made.await {
+            Ok(open) => return Ok(open),
+            Err(error) => error,
+        };
+        if let Err(error) = fs::remove_dir_all(&dir) {
+            warn!(dir = %dir.display(), %error, "cannot remove a folder that was not made in full");
+        }
+        Err(error)
     }
 
     fn folders(&self) -> Vec<Arc<Open>> {
@@ -492,10 +621,11 @@ impl Daemon {
         for open in self.folders() {
             folders.push(self.folder_status(&open).await?);
         }
+        let me = self.me();
         Ok(Status {
             device: self.device().to_string(),
-            agent: self.0.me.agent.clone(),
-            person: self.0.me.person.clone(),
+            agent: me.agent,
+            person: me.person,
             myllra: self.0.myllra.is_some(),
             seed: self.0.seed,
             folders,
@@ -539,6 +669,13 @@ impl Daemon {
             )
         });
         let (role, list, ops, held, wanted, history, conflicts, shared) = view.await?;
+        let store_size = match open.folder.store().size().await {
+            Ok(size) => Some(size),
+            Err(error) => {
+                debug!(folder = %open.id(), %error, "cannot tell the size of the store");
+                None
+            }
+        };
         let connected = self.0.node.connected();
         let members: Vec<_> = list
             .into_iter()
@@ -575,6 +712,7 @@ impl Daemon {
             role: role.into(),
             members,
             ops,
+            stored: store_size,
             held,
             waiting_for_content: wanted,
             waiting_for_history: history,
@@ -630,6 +768,34 @@ fn canonical_dir(path: &Path) -> Result<PathBuf, ApiError> {
         )));
     }
     Ok(path)
+}
+
+/// An absolute path as it will be once it is made: links resolved as far as it exists. Nothing in
+/// the rest may lead up or around.
+fn resolved(path: &Path) -> Result<PathBuf, ApiError> {
+    if !path.is_absolute() {
+        return Err(ApiError::invalid("give an absolute path"));
+    }
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut found) = existing.canonicalize() {
+            found.extend(rest.iter().rev());
+            return Ok(found);
+        }
+        match (existing.parent(), existing.components().next_back()) {
+            (Some(parent), Some(Component::Normal(name))) => {
+                rest.push(name);
+                existing = parent;
+            }
+            _ => {
+                return Err(ApiError::invalid(format!(
+                    "{} is not a plain path",
+                    path.display()
+                )));
+            }
+        }
+    }
 }
 
 /// The Myllra in the config: a server, if there is a token for it, or channels in a directory.

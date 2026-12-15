@@ -14,7 +14,7 @@ use mylla_core::{
     chunk::Content,
     engine::Engine,
     history::{self, Blamed},
-    id::{DeviceId, OpId, VersionId},
+    id::{DeviceId, FolderId, OpId, VersionId},
     merge::MAX_TEXT,
     op::{Author, Op, OpKind, Precision},
     path::RelPath,
@@ -22,17 +22,19 @@ use mylla_core::{
 };
 use tokio::{
     sync::mpsc,
+    task::spawn_blocking,
     time::{Instant, timeout_at},
 };
 use tracing::debug;
 
-use super::{Daemon, MAX_READS, Open, lock};
+use super::{Daemon, Open, lock};
 use crate::{
     api::types::{
         BlameLine, BlameReply, BlameRequest, Caller, DiffReply, DiffRequest, Encoding, ListEntry,
         ListReply, LogEntry, LogReply, Outcome, ReadReply, ReadRequest, RestoreRequest, Target,
         WriteReply, WriteRequest,
     },
+    fs,
     index::Index,
     secret,
     store::StoreError,
@@ -48,6 +50,74 @@ const SETTLE: Duration = Duration::from_secs(3);
 const MAX_BLAME: usize = 256;
 /// The session of a caller that names none, as in Myllra.
 const DEFAULT_SESSION: &str = "default";
+
+/// The session that a caller names. Only the reads of a named session are remembered: callers that
+/// name none could be anyone, and what one of them read must not be the base of another's write
+/// (decision D2).
+fn session(caller: &Caller) -> Option<String> {
+    let session = caller.session.as_deref().map(str::trim);
+    session.filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+type ReadKey = (FolderId, String, RelPath);
+
+/// What each named session last read: the versions that a file showed (decision D2). When there
+/// are too many, the one that was noted longest ago goes.
+pub(super) struct Reads {
+    max: usize,
+    entries: BTreeMap<ReadKey, (u64, Vec<VersionId>)>,
+    /// The keys by when they were noted.
+    order: BTreeMap<u64, ReadKey>,
+    next: u64,
+}
+
+impl Reads {
+    pub(super) fn new(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+            next: 0,
+        }
+    }
+
+    fn insert(&mut self, key: ReadKey, versions: Vec<VersionId>) {
+        if let Some((noted, _)) = self.entries.remove(&key) {
+            self.order.remove(&noted);
+        }
+        while self.entries.len() >= self.max {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.next += 1;
+        self.order.insert(self.next, key.clone());
+        self.entries.insert(key, (self.next, versions));
+    }
+
+    fn get(&self, key: &ReadKey) -> Option<&Vec<VersionId>> {
+        self.entries.get(key).map(|(_, versions)| versions)
+    }
+}
+
+/// Refuses text that looks like a secret (spec §4.7). The scan looks at every byte, so it runs
+/// off the async workers.
+async fn refuse_secrets(content: Option<Bytes>, notes: Vec<String>) -> Result<(), ApiError> {
+    let scan = move || {
+        let content = content.as_deref().map(String::from_utf8_lossy);
+        let texts = content.iter().map(AsRef::as_ref);
+        let mut texts = texts.chain(notes.iter().map(String::as_str));
+        texts.find_map(secret::first_shape)
+    };
+    match spawn_blocking(scan).await.map_err(ApiError::internal)? {
+        Some(shape) => Err(ApiError::new(
+            "secret_in_text",
+            format!("this looks like a secret ({shape}); write it with force if it is not"),
+        )),
+        None => Ok(()),
+    }
+}
 
 /// A refusal or a failure, with a code that a program can act on.
 #[derive(Debug, thiserror::Error)]
@@ -184,14 +254,21 @@ fn entry(entry: &Entry, n: Option<String>) -> LogEntry {
     }
 }
 
-/// The history of a path, latest first, each with its number: `v1` is the oldest.
+/// The history of a path, latest first, each with the number of its version: `v1` is the oldest.
+/// Ops that made the same version, as devices that did the same merge, have the same number.
 fn numbered<'a>(state: &'a FolderState, path: &RelPath) -> Vec<(String, Entry<'a>)> {
     let entries = state.history(path);
-    let count = entries.len();
-    let numbered = entries.into_iter().enumerate();
-    numbered
-        .map(|(i, e)| (format!("v{}", count - i), e))
-        .collect()
+    let versions: BTreeSet<_> = entries.iter().map(|e| e.version.id).collect();
+    let mut numbers = BTreeMap::new();
+    let mut next = versions.len();
+    let numbered = entries.into_iter().map(|e| {
+        let n = *numbers.entry(e.version.id).or_insert_with(|| {
+            next -= 1;
+            next + 1
+        });
+        (format!("v{n}"), e)
+    });
+    numbered.collect()
 }
 
 /// Finds a version by `v12`, `@v12`, or the start of an op or version id (at least 6 hex digits).
@@ -281,27 +358,40 @@ impl Daemon {
         )))
     }
 
-    fn session(caller: &Caller) -> String {
-        let session = caller.session.as_deref().map(str::trim);
-        session
-            .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_SESSION)
-            .to_owned()
-    }
-
-    fn remember(&self, open: &Open, session: &str, name: &RelPath, versions: Vec<VersionId>) {
-        let mut reads = lock(&self.0.reads);
-        if reads.len() >= MAX_READS {
-            reads.pop_first();
+    /// Notes what a named session saw of a file. Nothing is noted for a caller that names no session.
+    fn remember(
+        &self,
+        open: &Open,
+        session: Option<&str>,
+        name: &RelPath,
+        versions: Vec<VersionId>,
+    ) {
+        if let Some(session) = session {
+            let key = (open.id(), session.to_owned(), name.clone());
+            lock(&self.0.reads).insert(key, versions);
         }
-        reads.insert((open.id(), session.to_owned(), name.clone()), versions);
     }
 
-    fn recall(&self, open: &Open, session: &str, name: &RelPath) -> Option<Vec<VersionId>> {
-        let reads = lock(&self.0.reads);
-        reads
-            .get(&(open.id(), session.to_owned(), name.clone()))
-            .cloned()
+    fn recall(&self, open: &Open, session: Option<&str>, name: &RelPath) -> Option<Vec<VersionId>> {
+        let key = (open.id(), session?.to_owned(), name.clone());
+        lock(&self.0.reads).get(&key).cloned()
+    }
+
+    /// Refuses a file that the folder keeps out, as the directory does: what no rule can let in
+    /// (decision D12), and what the folder's own rules ignore.
+    async fn refuse_ignored(open: &Open, paths: &[&RelPath]) -> Result<(), ApiError> {
+        for path in paths {
+            if fs::is_ignored(&open.folder, path).await? {
+                return Err(ApiError::new(
+                    "ignored",
+                    format!(
+                        "the folder keeps {} out, as its ignore rules say",
+                        shown(path.as_str())
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub async fn list(&self, folder: Option<String>, prefix: &str) -> Result<ListReply, ApiError> {
@@ -338,7 +428,8 @@ impl Daemon {
 
     pub async fn read(&self, request: ReadRequest) -> Result<ReadReply, ApiError> {
         let (open, name) = self.locate(&request.target)?;
-        let session = Self::session(&request.caller);
+        let session = session(&request.caller);
+        let session = session.as_deref();
         let at = name.clone();
         let found = open.folder.view(move |engine| {
             let state = engine.state();
@@ -356,7 +447,7 @@ impl Daemon {
             Ok(shown) => shown,
             Err(deleted) => {
                 if !deleted.is_empty() {
-                    self.remember(&open, &session, &name, deleted);
+                    self.remember(&open, session, &name, deleted);
                 }
                 return Err(ApiError::not_found(format!(
                     "there is no file {}",
@@ -370,7 +461,7 @@ impl Daemon {
             ));
         }
         let bytes = open.folder.read(&shown.content, MAX_API_FILE).await?;
-        self.remember(&open, &session, &name, shown.versions.clone());
+        self.remember(&open, session, &name, shown.versions.clone());
         let (encoding, content) = match String::from_utf8(bytes.to_vec()) {
             Ok(text) => (Encoding::Utf8, text),
             Err(_) => (Encoding::Base64, BASE64.encode(&bytes)),
@@ -388,7 +479,8 @@ impl Daemon {
 
     pub async fn write(&self, request: WriteRequest) -> Result<WriteReply, ApiError> {
         let (open, name) = self.locate(&request.target)?;
-        let session = Self::session(&request.caller);
+        let session = session(&request.caller);
+        let session = session.as_deref();
         let bytes = match (&request.content, request.encoding) {
             (None, _) => None,
             (Some(text), Encoding::Utf8) => Some(Bytes::from(text.clone().into_bytes())),
@@ -407,21 +499,9 @@ impl Daemon {
             ));
         }
         if !request.force {
-            let texts = [
-                bytes.as_ref().map(|b| String::from_utf8_lossy(b)),
-                request.why.as_deref().map(Into::into),
-                request.reference.as_deref().map(Into::into),
-            ];
-            for text in texts.iter().flatten() {
-                if let Some(shape) = secret::first_shape(text) {
-                    return Err(ApiError::new(
-                        "secret_in_text",
-                        format!(
-                            "this looks like a secret ({shape}); write it with force if it is not"
-                        ),
-                    ));
-                }
-            }
+            let notes = [&request.why, &request.reference];
+            let notes = notes.into_iter().flatten().cloned().collect();
+            refuse_secrets(bytes.clone(), notes).await?;
         }
 
         let at = name.clone();
@@ -439,11 +519,15 @@ impl Daemon {
             (path, exec, deleted)
         });
         let (path, exec, deleted) = current.await?;
+        // A deletion may clean up what got in before; anything else stays out.
+        if bytes.is_some() {
+            Self::refuse_ignored(&open, &[&name, &path]).await?;
+        }
         let base = match &request.base {
             Some(base) => parse_versions(base)?,
             // A session that never read the file wrote it without knowing what it was. If it has
             // content, both are kept.
-            None => self.recall(&open, &session, &name).unwrap_or(deleted),
+            None => self.recall(&open, session, &name).unwrap_or(deleted),
         };
         let kind = match bytes {
             Some(bytes) => {
@@ -459,19 +543,20 @@ impl Daemon {
         let write = LocalWrite {
             kind,
             base,
-            author: self.author(&request.caller, &session),
+            author: self.author(&request.caller, session),
             precision: Precision::Exact,
             why: request.why.clone(),
             reference: request.reference.clone(),
         };
-        self.finish_write(&open, &session, &name, path, write).await
+        self.finish_write(&open, session, &name, path, write).await
     }
 
-    fn author(&self, caller: &Caller, session: &str) -> Author {
+    fn author(&self, caller: &Caller, session: Option<&str>) -> Author {
+        let me = self.me();
         Author {
-            person: self.0.me.person.clone(),
-            agent: self.0.me.agent.clone(),
-            session: Some(session.to_owned()),
+            person: me.person,
+            agent: me.agent,
+            session: Some(session.unwrap_or(DEFAULT_SESSION).to_owned()),
             client: Some(caller.client.clone().unwrap_or_else(|| "api".into())),
         }
     }
@@ -480,7 +565,7 @@ impl Daemon {
     async fn finish_write(
         &self,
         open: &Open,
-        session: &str,
+        session: Option<&str>,
         name: &RelPath,
         path: RelPath,
         write: LocalWrite,
@@ -531,7 +616,12 @@ impl Daemon {
 
     pub async fn restore(&self, request: RestoreRequest) -> Result<WriteReply, ApiError> {
         let (open, name) = self.locate(&request.target)?;
-        let session = Self::session(&request.caller);
+        let session = session(&request.caller);
+        let session = session.as_deref();
+        if !request.force {
+            refuse_secrets(None, request.why.iter().cloned().collect()).await?;
+        }
+        let base = request.base.as_deref().map(parse_versions).transpose()?;
         let at = name.clone();
         let wanted = request.version.clone();
         let found = open.folder.view(move |engine| {
@@ -546,20 +636,21 @@ impl Daemon {
             Ok::<_, ApiError>((path, entry.id, content, heads))
         });
         let (path, of, content, heads) = found.await??;
+        Self::refuse_ignored(&open, &[&name, &path]).await?;
         let write = LocalWrite {
             kind: OpKind::Restore {
                 path: path.clone(),
                 of,
                 content,
             },
-            // What the caller restores over is what it sees: all of it.
-            base: heads,
-            author: self.author(&request.caller, &session),
+            // Without the versions that the caller saw, it restores over what the file shows.
+            base: base.unwrap_or(heads),
+            author: self.author(&request.caller, session),
             precision: Precision::Exact,
             why: request.why.clone(),
             reference: None,
         };
-        self.finish_write(&open, &session, &name, path, write).await
+        self.finish_write(&open, session, &name, path, write).await
     }
 
     pub async fn log(&self, target: Target) -> Result<LogReply, ApiError> {
@@ -572,9 +663,10 @@ impl Daemon {
                 .iter()
                 .map(|(n, e)| entry(e, Some(n.clone())))
                 .collect();
-            (path, entries)
+            let heads: Vec<_> = state.heads(&path).iter().map(|head| head.id).collect();
+            (path, entries, hex_versions(&heads))
         });
-        let (path, entries) = entries.await?;
+        let (path, entries, base) = entries.await?;
         if entries.is_empty() {
             return Err(ApiError::not_found(format!(
                 "{} has no history",
@@ -584,6 +676,7 @@ impl Daemon {
         Ok(LogReply {
             path: path.as_str().to_owned(),
             entries,
+            base,
         })
     }
 
@@ -664,7 +757,10 @@ impl Daemon {
             format!("{}@{to_label}", path.as_str()),
         );
         let diff = match (old, new) {
-            (Some(old), Some(new)) => history::diff(&names.0, &names.1, &old, &new),
+            (Some(old), Some(new)) => {
+                let diff = move || history::diff(&names.0, &names.1, &old, &new);
+                spawn_blocking(diff).await.map_err(ApiError::internal)?
+            }
             _ => None,
         };
         Ok(DiffReply {
@@ -716,16 +812,25 @@ impl Daemon {
                 Err(error) => debug!(%error, "a version for blame is not here"),
             }
         }
-        let blamed: BTreeMap<_, _> = versions
+        let parents: Vec<_> = versions
             .iter()
-            .map(|(id, (parents, _, _))| {
-                let text = texts.get(id).and_then(|bytes| history::text(bytes));
-                let parents = parents.clone();
-                (*id, Blamed { parents, text })
-            })
+            .map(|(id, (parents, _, _))| (*id, parents.clone()))
             .collect();
-        let lines = history::blame(target, &blamed)
-            .ok_or_else(|| ApiError::invalid("the file is not text, or not here"))?;
+        // Comparing up to 256 versions of a large file takes a while.
+        let blame = move || {
+            let blamed: BTreeMap<_, _> = parents
+                .into_iter()
+                .map(|(id, parents)| {
+                    let text = texts.get(&id).and_then(|bytes| history::text(bytes));
+                    (id, Blamed { parents, text })
+                })
+                .collect();
+            let lines = history::blame(target, &blamed)?;
+            let lines = lines.into_iter().map(|(id, text)| (id, text.to_owned()));
+            Some(lines.collect::<Vec<_>>())
+        };
+        let lines = spawn_blocking(blame).await.map_err(ApiError::internal)?;
+        let lines = lines.ok_or_else(|| ApiError::invalid("the file is not text, or not here"))?;
         let lines = lines
             .into_iter()
             .map(|(id, text)| {
@@ -757,10 +862,20 @@ impl Daemon {
         let cancel = self.0.cancel.clone();
         self.0.tasks.spawn(async move {
             let watch = async {
-                let mut seen = BTreeMap::new();
                 let mut changes = open.folder.changes();
-                let mut first = true;
+                changes.mark_unchanged();
+                // Where each log is now, without a walk through the history.
+                let now = open
+                    .folder
+                    .view(|engine| highest(&engine.state().frontier()));
+                let Ok(mut seen) = now.await else {
+                    return;
+                };
                 loop {
+                    tokio::select! {
+                        changed = changes.changed() => if changed.is_err() { return },
+                        () = tx.closed() => return,
+                    }
                     changes.mark_unchanged();
                     let seen_now = seen.clone();
                     let new = open.folder.view(move |engine| new_ops(engine, seen_now));
@@ -768,17 +883,10 @@ impl Daemon {
                         return;
                     };
                     seen = now;
-                    if !first {
-                        for entry in new {
-                            if tx.send(entry).await.is_err() {
-                                return;
-                            }
+                    for entry in new {
+                        if tx.send(entry).await.is_err() {
+                            return;
                         }
-                    }
-                    first = false;
-                    tokio::select! {
-                        changed = changes.changed() => if changed.is_err() { return },
-                        () = tx.closed() => return,
                     }
                 }
             };
@@ -868,6 +976,15 @@ fn versions_to_blame(state: &FolderState, entries: &[(String, Entry)]) -> ToBlam
     versions
 }
 
+/// The last op of each writer.
+fn highest(frontier: &BTreeMap<DeviceId, Vec<mylla_core::op::Tip>>) -> BTreeMap<DeviceId, u64> {
+    let highest = frontier.iter().map(|(writer, tips)| {
+        let seq = tips.iter().map(|tip| tip.seq).max().unwrap_or(0);
+        (*writer, seq)
+    });
+    highest.collect()
+}
+
 /// The ops that are new since `seen`, the last op of each writer that was looked at, oldest first.
 fn new_ops(
     engine: &Engine<Index>,
@@ -875,26 +992,58 @@ fn new_ops(
 ) -> (Vec<LogEntry>, BTreeMap<DeviceId, u64>) {
     let state = engine.state();
     let mut new = BTreeMap::new();
-    for (writer, tips) in state.frontier() {
-        let last = seen.get(&writer).copied().unwrap_or(0);
-        for tip in &tips {
+    let frontier = state.frontier();
+    for (writer, tips) in &frontier {
+        let last = seen.get(writer).copied().unwrap_or(0);
+        for tip in tips {
             let mut next = Some(tip.op);
             while let Some(id) = next {
                 let Some(op) = state.op(&id) else { break };
                 if op.seq <= last || new.contains_key(&(op.lamport, id)) {
                     break;
                 }
-                new.insert((op.lamport, id), op);
+                new.insert((op.lamport, id), ());
                 next = op.prev;
             }
         }
-        let highest = tips.iter().map(|tip| tip.seq).max().unwrap_or(0);
-        seen.insert(writer, highest.max(last));
     }
-    let entries = new.into_iter().filter_map(|((_, id), op)| {
-        let (path, _) = op.kind.results().last()?;
-        let history = state.history(path);
-        history.iter().find(|e| e.id == id).map(|e| entry(e, None))
+    for (writer, seq) in highest(&frontier) {
+        let last = seen.entry(writer).or_default();
+        *last = seq.max(*last);
+    }
+    let entries = new.into_keys().filter_map(|(_, id)| {
+        let found = state.entry(&id)?;
+        Some(entry(&found, None))
     });
     (entries.collect(), seen)
+}
+
+#[cfg(test)]
+mod tests {
+    use mylla_core::id::Hash;
+
+    use super::*;
+
+    fn key(session: &str) -> ReadKey {
+        let path = RelPath::parse("a.md").unwrap();
+        (FolderId(Hash([0; 32])), session.into(), path)
+    }
+
+    fn versions(n: u8) -> Vec<VersionId> {
+        vec![VersionId(Hash([n; 32]))]
+    }
+
+    #[test]
+    fn the_read_noted_longest_ago_goes_first() {
+        let mut reads = Reads::new(2);
+        reads.insert(key("z"), versions(1));
+        reads.insert(key("a"), versions(2));
+        // Noting a read again makes no room.
+        reads.insert(key("a"), versions(3));
+        assert_eq!(reads.get(&key("z")), Some(&versions(1)));
+        reads.insert(key("m"), versions(4));
+        assert_eq!(reads.get(&key("z")), None);
+        assert_eq!(reads.get(&key("a")), Some(&versions(3)));
+        assert_eq!(reads.get(&key("m")), Some(&versions(4)));
+    }
 }

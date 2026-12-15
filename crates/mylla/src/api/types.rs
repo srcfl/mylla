@@ -95,9 +95,13 @@ pub struct FolderStatus {
     pub waiting_for_history: usize,
     /// The conflict copies that are shown now.
     pub conflicts: Vec<String>,
+    /// The bytes in this folder's content store, besides the files in its directory (decision
+    /// D19). `None` if the store cannot tell.
+    pub stored: Option<u64>,
     /// How many connected devices have all ops of this one. Their content may still be on its way.
     pub shared_with: usize,
-    /// Whether all is here and another device has all that is here.
+    /// Whether all that others changed is here, and another device has every change from here.
+    /// That device may still be fetching the content of the latest ones.
     pub in_sync: bool,
     pub files: Option<FilesStatus>,
     /// What went wrong with the channel, if anything.
@@ -220,7 +224,8 @@ pub struct WriteReply {
     pub path: String,
     pub op: String,
     pub version: String,
-    /// The versions that the file shows now: pass them as `base` to build on the result.
+    /// This write's version, which the same session builds on next. After `merged` or `conflict`
+    /// the file shows another version: read it to see what it shows now.
     pub base: Vec<String>,
     pub conflict_copies: Vec<String>,
 }
@@ -231,10 +236,18 @@ pub struct RestoreRequest {
     pub target: Target,
     #[serde(flatten)]
     pub caller: Caller,
-    /// Which version: `v12`, or the start of an op or version id.
+    /// Which version: `v12`, or the start of an op or version id. A number can change when a
+    /// change made at the same time comes in late; an id cannot.
     pub version: String,
     #[serde(default)]
     pub why: Option<String>,
+    /// The versions that the caller saw, as `base` in `log`. A change that came after them is
+    /// merged, not replaced. Without it, the restore replaces what the file shows.
+    #[serde(default)]
+    pub base: Option<Vec<String>>,
+    /// Restore even if `why` looks like it has a secret in it.
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +255,8 @@ pub struct LogReply {
     pub path: String,
     /// Latest first.
     pub entries: Vec<LogEntry>,
+    /// The versions that the file shows now, or its deletion. Pass them as `base` to `restore`.
+    pub base: Vec<String>,
 }
 
 /// One change of a file, or of the folder in [`watch`](super).

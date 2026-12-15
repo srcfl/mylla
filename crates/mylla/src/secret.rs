@@ -127,7 +127,10 @@ fn match_at(text: &str, i: usize) -> Option<(usize, &'static str)> {
         }
     }
     let after = rest.strip_prefix(PEM_BEGIN.as_bytes())?;
-    let closing = find(after, PEM_DASHES.as_bytes()).filter(|at| *at <= PEM_MAX_LABEL)?;
+    // Only as far as a label can go, so that many headers without labels cost no more than their
+    // length.
+    let near = &after[..after.len().min(PEM_MAX_LABEL + PEM_DASHES.len())];
+    let closing = find(near, PEM_DASHES.as_bytes()).filter(|at| *at <= PEM_MAX_LABEL)?;
     let label = &after[..closing];
     if !label.ends_with(b"PRIVATE KEY") || !label.iter().all(|b| is_upper_or_digit(b) || *b == b' ')
     {
@@ -146,18 +149,24 @@ fn match_at(text: &str, i: usize) -> Option<(usize, &'static str)> {
 
 /// The length of the `scheme://user:pass@host...` at the start of `s`, if it has a password before
 /// the `@` of its authority that is neither empty nor all `*`.
+///
+/// Only the authority is looked at before the password is found. It ends at the next `/`, so a long
+/// run of schemes, each with its `//`, costs no more than its length.
 fn db_url_with_password(s: &str, scheme_len: usize) -> Option<usize> {
-    let end = s
-        .find(|c: char| c.is_whitespace() || "\"'<>)]".contains(c))
-        .unwrap_or(s.len());
-    let after_scheme = &s[scheme_len..end];
-    let authority = match after_scheme.find(['/', '?', '#']) {
-        Some(at) => &after_scheme[..at],
-        None => after_scheme,
-    };
+    let is_end = |c: char| c.is_whitespace() || "\"'<>)]".contains(c);
+    let rest = &s[scheme_len..];
+    let authority_end = rest
+        .find(|c: char| is_end(c) || "/?#".contains(c))
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
     let at = authority.rfind('@')?;
     let (_, password) = authority[..at].split_once(':')?;
-    (!password.trim_matches('*').is_empty()).then_some(end)
+    if password.trim_matches('*').is_empty() {
+        return None;
+    }
+    let tail = &rest[authority_end..];
+    let end = authority_end + tail.find(is_end).unwrap_or(tail.len());
+    Some(scheme_len + end)
 }
 
 fn token_run(s: &[u8]) -> usize {
@@ -218,6 +227,34 @@ mod tests {
         let text = format!("a sk-ant-{TAIL} b ghp_{TAIL}");
         assert_eq!(mask(&text), "a [secret removed] b [secret removed]");
         assert_eq!(mask("nothing here ä"), "nothing here ä");
+    }
+
+    #[test]
+    fn the_whole_url_is_masked() {
+        let text = "a postgres://me:pw@db/x?y=1 b";
+        assert_eq!(mask(text), "a [secret removed] b");
+        assert_eq!(mask("(mysql://u:p@h)"), "([secret removed])");
+    }
+
+    /// Text up to 64 MiB is scanned, so no shape may look at the rest of it from every place.
+    #[test]
+    fn long_runs_of_almost_secrets_take_no_longer_than_their_length() {
+        for unit in [
+            "postgres://",
+            "postgres://a:",
+            "-----BEGIN ",
+            "-----BEGIN A",
+        ] {
+            let text = unit.repeat(256 * 1024 / unit.len());
+            let start = std::time::Instant::now();
+            assert_eq!(first_shape(&text), None, "{unit}");
+            assert_eq!(mask(&text).len(), text.len());
+            let took = start.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(10),
+                "{unit}: {took:?}"
+            );
+        }
     }
 
     #[test]
