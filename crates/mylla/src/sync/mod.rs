@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId,
     address_lookup::memory::MemoryLookup,
@@ -29,7 +30,7 @@ use mylla_core::{
     engine::Link,
     id::{DeviceId, FolderId},
     op::DeviceKey,
-    proto::{ALPN, OLD_ALPNS, Open},
+    proto::{ALPN, MAX_MSG, Msg, OLD_ALPNS, Open},
     state::DraftError,
 };
 use tokio::{
@@ -61,6 +62,8 @@ const LAST_RETRY: Duration = Duration::from_secs(30);
 /// How often to ask a connected device about the folders that it did not share the last time. It
 /// may have learned since that we are a member.
 const ASK_AGAIN: Duration = Duration::from_secs(5);
+/// How often to try to tell a device that it was removed, on one connection.
+const TELL_TRIES: usize = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -224,6 +227,31 @@ impl Shared {
         shared.cloned().collect()
     }
 
+    /// The folders that the device was removed from, with what tells it so.
+    fn removed_from(&self, device: DeviceId) -> Vec<(FolderId, Vec<Bytes>)> {
+        let folders = self.folders();
+        let removed = folders.values().filter(|folder| !folder.is_for(device));
+        let told = removed.filter_map(|folder| Some((folder.id(), folder.removal_of(device)?)));
+        told.collect()
+    }
+
+    /// Tells a device that it was removed from a folder, as it may not know: it gets the
+    /// removals on a stream of their own, as if they came in a session about the folder. It may
+    /// still have a session about the folder that ends, and refuse a second one until then.
+    async fn tell(connection: Connection, folder: FolderId, removals: Vec<Bytes>) {
+        for _ in 0..TELL_TRIES {
+            let told = timeout(PATIENCE, tell(&connection, folder, removals.clone())).await;
+            match told {
+                Ok(Ok(())) => return,
+                Ok(Err(error)) => {
+                    debug!(%folder, %error, "cannot tell a device that it was removed")
+                }
+                Err(_) => debug!(%folder, "a device took too long to hear that it was removed"),
+            }
+            sleep(FIRST_RETRY * 4).await;
+        }
+    }
+
     async fn accept(self: Arc<Self>) {
         while let Some(incoming) = self.endpoint.accept().await {
             let shared = self.clone();
@@ -257,9 +285,17 @@ impl Shared {
         ask_again.set_missed_tick_behavior(MissedTickBehavior::Delay);
         self.context.peers.add(connection.clone(), is_dialed);
         debug!(%device, is_dialed, "connected");
+        // The folders that the device has been told that it was removed from.
+        let mut told = BTreeSet::new();
         let reason = loop {
-            if self.shared_with(device).is_empty() {
+            let removed = self.removed_from(device);
+            if self.shared_with(device).is_empty() && removed.is_empty() {
                 break REFUSED;
+            }
+            for (folder, removals) in removed {
+                if told.insert(folder) {
+                    self.spawn(Self::tell(connection.clone(), folder, removals));
+                }
             }
             select! {
                 streams = connection.accept_bi() => match streams {
@@ -305,6 +341,17 @@ impl Shared {
             Ok(Ok(open)) => self.folders().get(&open.folder()).cloned(),
             _ => None,
         };
+        // A device that was removed and asks about the folder learns that, and nothing else.
+        if let (Ok(Ok(Open::Folder(_))), Some(folder)) = (&open, &folder)
+            && !folder.is_for(device)
+            && let Some(removals) = folder.removal_of(device)
+        {
+            let told = timeout(PATIENCE, send_removals(to, from, removals)).await;
+            if let Ok(Err(error)) = told {
+                debug!(%device, %error, "cannot tell a device that it was removed");
+            }
+            return;
+        }
         // We look at this for each blob, and stop in the middle of one, so that a device that was
         // removed gets no more of them.
         let folder = folder.filter(|folder| folder.is_for(device));
@@ -397,6 +444,30 @@ impl Shared {
                 _ = changed.changed() => wait = FIRST_RETRY,
             }
         }
+    }
+}
+
+/// Sends a device the removals of it from a folder, on a stream about the folder.
+async fn tell(
+    connection: &Connection,
+    folder: FolderId,
+    removals: Vec<Bytes>,
+) -> Result<(), wire::WireError> {
+    let (to, from) = wire::open(connection, &Open::Folder(folder)).await?;
+    send_removals(to, from, removals).await
+}
+
+/// Writes the removals, and waits until the device has them, or has refused them.
+async fn send_removals(
+    mut to: SendStream,
+    _from: RecvStream,
+    removals: Vec<Bytes>,
+) -> Result<(), wire::WireError> {
+    wire::write(&mut to, &Msg::Records(removals), MAX_MSG).await?;
+    to.finish().map_err(|_| wire::WireError::Closed)?;
+    match to.stopped().await {
+        Ok(None) => Ok(()),
+        _ => Err(wire::WireError::Closed),
     }
 }
 

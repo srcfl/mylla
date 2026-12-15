@@ -22,8 +22,8 @@ use crate::{
         mcp::Mcp,
         types::{
             BlameRequest, Caller, CeremonyReply, DiffRequest, FolderStatus, JoinRequest, LogEntry,
-            Outcome, PairAcceptRequest, PairOfferRequest, PurgeRequest, RemoveRequest,
-            RestoreRequest, ShareRequest, Target,
+            MemberRemoveRequest, Outcome, PairAcceptRequest, PairOfferRequest, PurgeRequest,
+            RemoveRequest, RestoreRequest, ShareRequest, Target,
         },
     },
     config,
@@ -145,6 +145,11 @@ enum Command {
         #[command(subcommand)]
         command: PasskeyCommand,
     },
+    /// The members of a folder.
+    Member {
+        #[command(subcommand)]
+        command: MemberCommand,
+    },
     /// Signs in to Myllra in the browser, instead of with a passkey: for ten minutes, this device
     /// may invite devices.
     Login,
@@ -176,6 +181,20 @@ enum Command {
         /// The agent's session, for calls that name none.
         #[arg(long, env = "MYLLRA_SESSION")]
         session: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemberCommand {
+    /// Removes a device for good, as when it is lost: by its id or the start of it, or all devices
+    /// of an agent or a person, but for the owner and this one. What it wrote up to now stays;
+    /// what it writes from now on, or wrote and nobody here has seen yet, does not count. The
+    /// owner can remove any device, and a device itself; in a folder with a channel, so can a
+    /// device of the same person or agent.
+    Remove {
+        who: String,
+        #[arg(long)]
+        folder: Option<String>,
     },
 }
 
@@ -276,6 +295,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             })
         }
         Command::Passkey { command } => passkey(client()?, &print, command).await,
+        Command::Member {
+            command: MemberCommand::Remove { who, folder },
+        } => {
+            let reply = client()?
+                .remove_member(&MemberRemoveRequest { who, folder })
+                .await?;
+            print.out(&reply, || {
+                let mut text = String::new();
+                for removed in &reply.removed {
+                    let how = match removed.via.as_str() {
+                        "channel" => "posted in the channel; it counts once the members read it",
+                        _ => "the other members hear of it from this device and each other",
+                    };
+                    text.push_str(&format!(
+                        "Removed {} ({}) {} from {}: {} of its ops count, and no later one does;                          {how}.\n",
+                        name(&removed.agent),
+                        name(&removed.person),
+                        short(&removed.device),
+                        shown(&reply.folder),
+                        removed.ops_that_count,
+                    ));
+                }
+                text
+            })
+        }
         Command::Login => {
             let client = client()?;
             let started = client.login_myllra().await?;
@@ -913,6 +957,22 @@ fn folder_status(folder: &FolderStatus) -> String {
                 ""
             }
         ));
+    }
+    if folder.role == "removed" {
+        text.push_str(
+            "  this device was removed from the folder: it no longer syncs, and its files stay as \
+             they are\n",
+        );
+    }
+    for path in &folder.held_files {
+        text.push_str(&format!(
+            "  held: {}: shows a change that no longer counts, as its device was removed or made \
+             a reader; save it to keep it, or delete it to get the folder's version\n",
+            shown(path)
+        ));
+    }
+    for path in &folder.kept_out {
+        text.push_str(&format!("  kept out by a held file: {}\n", shown(path)));
     }
     if !folder.conflicts.is_empty() {
         text.push_str(&format!("  {} conflict copies:\n", folder.conflicts.len()));

@@ -1097,7 +1097,7 @@ async fn the_owner_makes_a_reader_and_removes_a_device_in_the_channel() {
     })
     .await;
     until("bob knows that he is gone", || async {
-        b.status_of_folder().await.role == "not a member"
+        b.status_of_folder().await.role == "removed"
     })
     .await;
     assert_eq!(

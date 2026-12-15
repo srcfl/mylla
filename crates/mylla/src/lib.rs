@@ -13,6 +13,7 @@ pub mod invite;
 mod merge;
 pub mod myllra;
 pub mod pair;
+pub mod removal;
 pub mod secret;
 pub mod store;
 pub mod sync;

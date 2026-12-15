@@ -101,7 +101,7 @@ pub struct FolderStatus {
     pub name: String,
     pub path: Option<String>,
     pub channel: Option<String>,
-    /// `owner`, `writer`, `reader` or `not a member`.
+    /// `owner`, `writer`, `reader`, `removed` or `not a member`.
     pub role: String,
     pub members: Vec<Member>,
     pub ops: usize,
@@ -117,6 +117,14 @@ pub struct FolderStatus {
     pub bad: BTreeMap<String, String>,
     /// The conflict copies that are shown now.
     pub conflicts: Vec<String>,
+    /// Files that show a change which no longer counts, such as one by a device that was removed
+    /// before this one heard of it. They stay as they are: saved, the change is this device's;
+    /// deleted, the folder's version comes back.
+    #[serde(default)]
+    pub held_files: Vec<String>,
+    /// Files of the folder that held files keep off the disk until then.
+    #[serde(default)]
+    pub kept_out: Vec<String>,
     /// The bytes in this folder's content store, besides the files in its directory (decision
     /// D19). `None` if the store cannot tell.
     pub stored: Option<u64>,
@@ -278,6 +286,34 @@ pub struct RestoreRequest {
     /// Restore even if `why` looks like it has a secret in it.
     #[serde(default)]
     pub force: bool,
+}
+
+/// Removes devices from a folder for good: one device, by its id or the start of it, or all
+/// devices of an agent or a person, but for the owner and this device (OPEN-QUESTIONS Q21).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRemoveRequest {
+    pub who: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberRemoveReply {
+    pub folder: String,
+    pub removed: Vec<Removed>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removed {
+    pub device: String,
+    pub agent: String,
+    pub person: String,
+    /// How many of its ops still count. The rest, and any that it wrote and nobody here has seen
+    /// yet, do not.
+    pub ops_that_count: u64,
+    /// `members`, if every member takes the removal from the others, or `channel`, if it was posted
+    /// in the folder's channel: then it counts once the members read it there.
+    pub via: String,
 }
 
 /// Deletes an old version's content on every device for good. Only the folder's owner can, and

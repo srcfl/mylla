@@ -92,6 +92,7 @@ pub fn router(daemon: Daemon, stop: CancellationToken) -> Router {
         .route("/v0/pair/next", post(pair_next))
         .route("/v0/pair/answer", post(pair_answer))
         .route("/v0/pair/accept", post(pair_accept))
+        .route("/v0/member/remove", post(remove_member))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(Extension(Stop(stop)))
         .with_state(daemon)
@@ -168,6 +169,13 @@ async fn write(
     Json(r): Json<WriteRequest>,
 ) -> Reply<types::WriteReply> {
     Ok(Json(daemon.write(r).await?))
+}
+
+async fn remove_member(
+    State(daemon): State<Daemon>,
+    Json(r): Json<types::MemberRemoveRequest>,
+) -> Reply<types::MemberRemoveReply> {
+    Ok(Json(daemon.remove_member(r).await?))
 }
 
 async fn purge(

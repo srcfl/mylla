@@ -6,6 +6,7 @@
 
 mod channel;
 mod keys;
+mod members;
 mod ops;
 mod pairing;
 mod records;
@@ -398,6 +399,12 @@ impl Daemon {
         self.0.node.address()
     }
 
+    /// Tells this device where another one can be reached, as a ticket does, where there is no
+    /// server to ask.
+    pub fn add_address(&self, address: iroh::EndpointAddr) {
+        self.0.node.add_address(address);
+    }
+
     /// Stops everything and waits until the files, indexes and stores are let go.
     pub async fn close(&self) {
         self.0.cancel.cancel();
@@ -496,13 +503,11 @@ impl Daemon {
         if let Err(error) = self.write_as(&open.folder).await {
             debug!(folder = %open.id(), %error, "cannot say whom the folder's changes are by");
         }
-        let invitations = records::load(&open.dir);
-        if !invitations.is_empty()
-            && let Err(error) = self
-                .take_invitations(&open, invitations, records::Source::Kept)
-                .await
+        let kept = records::load(&open.dir);
+        if !kept.is_empty()
+            && let Err(error) = self.take_records(&open, kept, records::Source::Kept).await
         {
-            warn!(folder = %open.id(), %error, "cannot take the invitations");
+            warn!(folder = %open.id(), %error, "cannot take the invitations and removals");
         }
         {
             let (daemon, open2) = (self.clone(), open.clone());
@@ -878,6 +883,7 @@ impl Daemon {
                 .map(|(device, _)| device)
                 .collect();
             let role = match () {
+                () if members.is_removed(me) => "removed",
                 () if owner == me => "owner",
                 () if members.is_writer(me) => "writer",
                 () if members.is_member(me) => "reader",
@@ -901,19 +907,28 @@ impl Daemon {
                 .into_iter()
                 .map(|(path, error)| (path.as_str().to_owned(), error.to_string()))
                 .collect();
+            let names = |paths: Vec<mylla_core::path::RelPath>| {
+                paths
+                    .into_iter()
+                    .map(|path| path.as_str().to_owned())
+                    .collect()
+            };
+            let held_files: (Vec<String>, Vec<String>) =
+                (names(engine.held()), names(engine.kept_out()));
             (
                 role,
                 list,
                 state.op_count(),
                 state.held(),
                 (engine.wanted(), engine.wanted_for_history(), bad),
-                conflicts,
+                (conflicts, held_files),
                 engine.shared_with().len(),
                 vouched,
             )
         });
         let (role, list, ops, held, (wanted, history, bad), conflicts, shared, vouched) =
             view.await?;
+        let (conflicts, (held_files, kept_out)) = conflicts;
         let store_size = match open.folder.store().size().await {
             Ok(size) => Some(size),
             Err(error) => {
@@ -978,6 +993,8 @@ impl Daemon {
                 && (alone || shared > 0),
             bad,
             conflicts,
+            held_files,
+            kept_out,
             shared_with: shared,
             files,
             channel_error: lock(&open.channel_error).clone(),

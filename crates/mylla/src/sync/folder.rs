@@ -141,6 +141,9 @@ struct Shared {
     files: Arc<Mutex<()>>,
     /// The records about members that this device has, to send to peers.
     records: watch::Sender<Vec<Bytes>>,
+    /// The removals of each device that was removed, to tell it when it connects.
+    removals: std::sync::Mutex<BTreeMap<DeviceId, Vec<Bytes>>>,
+    me: DeviceId,
     /// Records that peers sent, until someone checks them.
     found: Inbox,
     found_rx: std::sync::Mutex<Option<Found>>,
@@ -226,6 +229,8 @@ impl Folder {
             write_at: Instant::now() + context.first_write_wait,
             files: Arc::default(),
             records: watch::Sender::new(Vec::new()),
+            removals: std::sync::Mutex::default(),
+            me: context.key.id(),
             found,
             found_rx: std::sync::Mutex::new(Some(found_rx)),
             coming: fetch::Coming::default(),
@@ -335,6 +340,30 @@ impl Folder {
         });
     }
 
+    /// The removals of devices that were removed, which this device tells each of them when it
+    /// connects: it may not have heard of its removal, and would try again and again. Only records
+    /// that the caller has checked.
+    pub fn set_removals(&self, removals: BTreeMap<DeviceId, Vec<Bytes>>) {
+        *self
+            .0
+            .removals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = removals;
+    }
+
+    /// What to tell a device that was removed, if it was.
+    pub(super) fn removal_of(&self, device: DeviceId) -> Option<Vec<Bytes>> {
+        if self.is_closed() {
+            return None;
+        }
+        let removals = self
+            .0
+            .removals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        removals.get(&device).cloned()
+    }
+
     /// The records that peers send, with the device that sent each part. They are not checked:
     /// whoever takes them has to. Only the first call gets them.
     pub fn found_records(&self) -> Option<Found> {
@@ -392,20 +421,23 @@ impl Folder {
     pub(super) async fn until_not_for(&self, device: DeviceId) {
         let mut members = self.0.members.subscribe();
         select! {
-            _ = members.wait_for(|members| !members.is_member(device)) => {}
+            _ = members.wait_for(|m| !m.is_member(device) || m.is_removed(self.0.me)) => {}
             () = self.0.cancel.cancelled() => {}
         }
     }
 
+    /// A device that was removed has nobody to talk to about the folder.
     fn has_member(&self, device: DeviceId) -> bool {
-        self.0.members.borrow().is_member(device)
+        let members = self.0.members.borrow();
+        members.is_member(device) && !members.is_removed(self.0.me)
     }
 
     /// The devices to connect to for this folder.
     pub(super) fn devices(&self) -> Vec<DeviceId> {
-        match self.is_closed() {
+        let members = self.0.members.borrow();
+        match self.is_closed() || members.is_removed(self.0.me) {
             true => Vec::new(),
-            false => self.0.members.borrow().devices().collect(),
+            false => members.devices().collect(),
         }
     }
 

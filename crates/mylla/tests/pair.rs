@@ -12,8 +12,8 @@ use mylla::{
     api::{
         self, Client,
         types::{
-            JoinRequest, PairAcceptRequest, PairOfferRequest, PairState, RemoveRequest,
-            ShareRequest,
+            FolderStatus, JoinRequest, MemberRemoveRequest, PairAcceptRequest, PairOfferRequest,
+            PairState, RemoveRequest, ShareRequest,
         },
     },
     daemon::{Daemon, Options, SOCKET},
@@ -1134,6 +1134,125 @@ async fn devices_pair_on_the_local_network_first() {
     let channel = "the Myllra channel own-alice";
     assert_eq!((member.as_str(), new.as_str()), (channel, channel));
     for device in [one, two, three] {
+        device.close().await;
+    }
+}
+
+/// The only folder of a device, as it says.
+async fn folder_of(device: &Device) -> FolderStatus {
+    let status = device.client.status().await.unwrap();
+    status.folders.into_iter().next().unwrap()
+}
+
+fn remove(who: &Device) -> MemberRemoveRequest {
+    MemberRemoveRequest {
+        who: who.daemon.device().to_string(),
+        folder: None,
+    }
+}
+
+/// Lets two devices reach each other, without a server to ask.
+fn introduce(one: &Device, two: &Device) {
+    one.daemon.add_address(two.daemon.address());
+    two.daemon.add_address(one.daemon.address());
+}
+
+/// The owner removes a device that is not there, as with a lost laptop. What it wrote before that
+/// the owner had not seen does not count, and stays where it is on another device all the same. The
+/// device learns that it was removed when it comes back, and syncs no more. Without a channel, no
+/// one else can remove it, and nobody can remove the owner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_device_stops_and_what_it_wrote_late_stays_on_disk() {
+    let mem = Mem::default();
+    let owner = Device::start("alice-claude", &mem, "").await;
+    let laptop = Device::start("alice-codex", &mem, "").await;
+    let other = Device::start("alice-cursor", &mem, "").await;
+    let notes = |device: &Device| fs::read_to_string(device.files.join("notes.md")).ok();
+    fs::write(owner.files.join("notes.md"), "hello\n").unwrap();
+    owner.share().await;
+    let mut soft = owner.sign_in("").await;
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    pair(&owner, &laptop, &plain).await;
+    pair(&owner, &other, &plain).await;
+    introduce(&laptop, &other);
+    for device in [&laptop, &other] {
+        until("the notes come", || async {
+            notes(device).as_deref() == Some("hello\n")
+        })
+        .await;
+    }
+
+    // Only the owner removes another device without a channel, and nobody removes the owner.
+    other.sign_in("").await;
+    let refused = other.client.remove_member(&remove(&laptop)).await;
+    assert_eq!(refused.unwrap_err().code(), "forbidden");
+    let refused = laptop.client.remove_member(&remove(&owner)).await;
+    assert_eq!(refused.unwrap_err().code(), "sign_in");
+
+    // The laptop writes while the owner is away; the other device has it, the owner does not.
+    let owner_dir = owner.stop().await;
+    fs::write(laptop.files.join("notes.md"), "late\n").unwrap();
+    until("the other device has the late change", || async {
+        notes(&other).as_deref() == Some("late\n")
+    })
+    .await;
+    let (laptop_dir, other_dir) = (laptop.stop().await, other.stop().await);
+
+    // The owner, alone, removes the laptop, which wrote nothing that the owner has.
+    let owner = Device::open(owner_dir, &mem).await;
+    owner.login(&mut soft).await;
+    let refused = owner.client.remove_member(&remove(&owner)).await;
+    assert_eq!(refused.unwrap_err().code(), "conflict");
+    let laptop = Device::open(laptop_dir, &mem).await;
+    let laptop_id = laptop.daemon.device().to_string();
+    let removed = owner.client.remove_member(&remove(&laptop)).await.unwrap();
+    assert_eq!(removed.removed.len(), 1);
+    assert_eq!(removed.removed[0].device, laptop_id);
+    assert_eq!(removed.removed[0].ops_that_count, 0);
+    assert_eq!(removed.removed[0].via, "members");
+    let ids: Vec<_> = folder_of(&owner)
+        .await
+        .members
+        .into_iter()
+        .map(|m| m.device)
+        .collect();
+    assert!(!ids.contains(&laptop_id), "{ids:?}");
+
+    // When the laptop comes back, it learns that it was removed, and stops.
+    introduce(&owner, &laptop);
+    until("the laptop learns that it was removed", || async {
+        folder_of(&laptop).await.role == "removed"
+    })
+    .await;
+    assert_eq!(notes(&laptop).as_deref(), Some("late\n"));
+    fs::write(laptop.files.join("after.md"), "after\n").unwrap();
+
+    // The other device hears of it from the owner. Its notes show the change that no longer
+    // counts, and stay so until someone there deletes or saves them.
+    let other = Device::open(other_dir, &mem).await;
+    introduce(&owner, &other);
+    introduce(&laptop, &other);
+    until("the other device hears of the removal", || async {
+        let folder = folder_of(&other).await;
+        folder.members.iter().all(|m| m.device != laptop_id) && folder.held_files == ["notes.md"]
+    })
+    .await;
+    assert_eq!(notes(&other).as_deref(), Some("late\n"));
+    assert_eq!(notes(&owner).as_deref(), Some("hello\n"));
+    fs::remove_file(other.files.join("notes.md")).unwrap();
+    until("the folder's version comes back", || async {
+        notes(&other).as_deref() == Some("hello\n")
+    })
+    .await;
+    assert!(folder_of(&other).await.held_files.is_empty());
+    // What the laptop wrote after it was removed came nowhere.
+    sleep(Duration::from_secs(2)).await;
+    assert!(!other.files.join("after.md").exists());
+    assert!(!owner.files.join("after.md").exists());
+    for device in [owner, laptop, other] {
         device.close().await;
     }
 }

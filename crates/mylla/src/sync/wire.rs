@@ -23,6 +23,8 @@ pub(super) enum WireError {
     Write(#[from] WriteError),
     #[error(transparent)]
     Connection(#[from] ConnectionError),
+    #[error("the stream is closed")]
+    Closed,
 }
 
 /// Opens a stream and says what it is for. Waits for as long as the device does not let us.

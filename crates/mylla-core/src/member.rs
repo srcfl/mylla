@@ -113,6 +113,11 @@ impl MemberSet {
         after != *now
     }
 
+    /// Whether the device was removed, for good.
+    pub fn is_removed(&self, device: DeviceId) -> bool {
+        self.removed.contains_key(&device)
+    }
+
     /// Whether the device is a member now, so that we may talk to it.
     pub fn is_member(&self, device: DeviceId) -> bool {
         self.bound.contains_key(&device) && !self.removed.contains_key(&device)

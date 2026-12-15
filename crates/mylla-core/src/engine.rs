@@ -282,6 +282,25 @@ impl<S: OpStore> Engine<S> {
         self.contents.contains_key(&blobs(content))
     }
 
+    /// The op of `writer` that a removal names as its last one that counts: its newest op here
+    /// whose content is here too, or no longer kept, so that the others can fetch what counts from
+    /// this device. `None` if no op of it is here, or none whose content is.
+    pub fn last_here(&self, writer: DeviceId) -> Option<Tip> {
+        let kept = self.kept();
+        let tips = self.state.frontier().remove(&writer)?;
+        let mut next = tips.into_iter().max();
+        while let Some(tip) = next {
+            let op = self.state.op(&tip.op)?;
+            let content = op.kind.content().map(blobs);
+            if content.is_none_or(|content| self.has(&content) || !kept.contains(&content)) {
+                return Some(tip);
+            }
+            let seq = tip.seq.saturating_sub(1);
+            next = op.prev.map(|op| Tip { seq, op });
+        }
+        None
+    }
+
     /// Keeps only the content that was replaced at `cutoff` or later, in milliseconds since 1970,
     /// and the content of every head (spec §4.8). With `None`, all content. What is no longer kept
     /// is not fetched, and a garbage collection of the store may take it away. What is kept again

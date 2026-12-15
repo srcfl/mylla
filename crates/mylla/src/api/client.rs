@@ -9,10 +9,10 @@ use tokio::time::{Instant, timeout_at};
 use super::types::{
     BlameReply, BlameRequest, CeremonyOutcome, CeremonyReply, CeremonyRequest, DiffReply,
     DiffRequest, ErrorReply, JoinReply, JoinRequest, ListReply, LogEntry, LogReply,
-    PairAcceptReply, PairAcceptRequest, PairAnswerRequest, PairNextRequest, PairOfferReply,
-    PairOfferRequest, PairState, PasskeyInfo, PasskeyList, PurgeReply, PurgeRequest, ReadReply,
-    ReadRequest, RegisterRequest, RemoveRequest, RestoreRequest, ShareReply, ShareRequest, Status,
-    Target, WriteReply, WriteRequest,
+    MemberRemoveReply, MemberRemoveRequest, PairAcceptReply, PairAcceptRequest, PairAnswerRequest,
+    PairNextRequest, PairOfferReply, PairOfferRequest, PairState, PasskeyInfo, PasskeyList,
+    PurgeReply, PurgeRequest, ReadReply, ReadRequest, RegisterRequest, RemoveRequest,
+    RestoreRequest, ShareReply, ShareRequest, Status, Target, WriteReply, WriteRequest,
 };
 
 /// The host name in the URLs. The socket decides where they go.
@@ -125,6 +125,13 @@ impl Client {
 
     pub async fn purge(&self, request: &PurgeRequest) -> Result<PurgeReply, ClientError> {
         self.post("purge", request).await
+    }
+
+    pub async fn remove_member(
+        &self,
+        request: &MemberRemoveRequest,
+    ) -> Result<MemberRemoveReply, ClientError> {
+        self.post("member/remove", request).await
     }
 
     pub async fn log(&self, target: &Target) -> Result<LogReply, ClientError> {
