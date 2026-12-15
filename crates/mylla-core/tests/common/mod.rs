@@ -7,6 +7,7 @@ use std::convert::Infallible;
 
 use mylla_core::{
     chunk::{Content, ContentError, split},
+    engine::SMALL,
     files::{Files, FilesChange},
     id::{Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
@@ -25,6 +26,10 @@ pub fn path(path: &str) -> RelPath {
     RelPath::parse(path).unwrap()
 }
 
+/// What a text starts with that stands for a file of more than [`SMALL`] bytes. Its size decides
+/// when it is fetched and written, and the tests need only that, not the bytes.
+pub const LARGE: &str = "large\n";
+
 pub fn content(text: &str) -> Content {
     #[derive(Debug)]
     struct Error;
@@ -38,9 +43,16 @@ pub fn content(text: &str) -> Content {
             Self
         }
     }
-    split(text.as_bytes(), false, |_| Ok::<_, Error>(()))
+    let content = split(text.as_bytes(), false, |_| Ok::<_, Error>(()))
         .unwrap()
-        .0
+        .0;
+    match text.starts_with(LARGE) {
+        true => Content {
+            size: content.size + SMALL,
+            ..content
+        },
+        false => content,
+    }
 }
 
 /// A folder that device 0 owns.

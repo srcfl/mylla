@@ -6,6 +6,8 @@
 
 mod dir;
 mod ignore;
+#[cfg(test)]
+mod in_memory;
 mod watch;
 
 use std::{

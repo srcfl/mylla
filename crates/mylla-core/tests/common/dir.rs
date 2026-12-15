@@ -1,6 +1,7 @@
-//! A directory in memory, and the steps that the daemon takes with a real one.
+//! A directory in memory, and the steps that the daemon takes with a real one. It has to do what a
+//! real directory does: `crates/mylla/src/fs/in_memory.rs` puts both through the same changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mylla_core::{
     chunk::Content,
@@ -43,6 +44,8 @@ impl File {
 #[derive(Clone)]
 pub struct Dir {
     pub files: BTreeMap<String, File>,
+    /// Those that files are in, and empty ones. People leave them behind, and nothing syncs them.
+    pub dirs: BTreeSet<String>,
     pub file_system: FileSystem,
     /// If files cannot be executable, whether all of them look as if they were, as on FAT.
     pub all_exec: bool,
@@ -54,6 +57,7 @@ impl Dir {
     pub fn new(file_system: FileSystem) -> Self {
         Self {
             files: BTreeMap::new(),
+            dirs: BTreeSet::new(),
             file_system,
             all_exec: false,
             now_ns: NOON * 1_000_000 + 1,
@@ -87,27 +91,39 @@ impl Dir {
         self.files.get(&self.spelling(name)?)
     }
 
-    /// Where a new file with this name would be, with the names of directories that are there. `None`
-    /// if one of them is a file, or if the name is taken.
+    /// The name of a directory as it is in the directory above.
+    fn dir_spelling(&self, name: &str) -> Option<String> {
+        let name = self.fold(name);
+        let mut dirs = self.dirs.iter();
+        dirs.find(|other| self.fold(other) == name).cloned()
+    }
+
+    pub fn is_dir(&self, name: &str) -> bool {
+        self.dir_spelling(name).is_some()
+    }
+
+    /// Where a file with this name would be, with the names of the directories that are there, if
+    /// none of them is a file. Whether the name itself is free is for the caller to find out.
     fn place(&self, name: &str) -> Option<String> {
         let mut place = name.to_owned();
-        let same_dir = |a: &str, b: &str| self.fold(a) == self.fold(b);
-        for (at, _) in name.match_indices('/').chain([(name.len(), "")]) {
+        for (at, _) in name.match_indices('/') {
             if self.spelling(&name[..at]).is_some() {
                 return None;
             }
-            let dirs = self.files.keys().filter_map(|file| {
-                let is_below = file.get(at..)?.starts_with('/');
-                is_below.then(|| &file[..at])
-            });
-            let dir = dirs.into_iter().find(|dir| same_dir(dir, &name[..at]));
-            match dir {
-                Some(_) if at == name.len() => return None,
-                Some(dir) => place.replace_range(..at, dir),
-                None => {}
+            if let Some(dir) = self.dir_spelling(&name[..at]) {
+                place.replace_range(..at, &dir);
             }
         }
         Some(place)
+    }
+
+    /// Puts a file at a place, and makes the directories that it is in.
+    fn put(&mut self, place: String, file: File) {
+        let dirs = place
+            .match_indices('/')
+            .map(|(at, _)| place[..at].to_owned());
+        self.dirs.extend(dirs.collect::<Vec<_>>());
+        self.files.insert(place, file);
     }
 
     /// Saves a file in place, as most programs do. Returns whether it could be there.
@@ -124,7 +140,7 @@ impl Dir {
         }
     }
 
-    /// Fails if the name is taken.
+    /// Makes a new file, and the directories that it is in. Fails if the name is taken.
     pub fn create(&mut self, name: &str, text: &str, exec: bool) -> bool {
         self.inodes += 1;
         let file = File {
@@ -133,10 +149,29 @@ impl Dir {
             inode: self.inodes,
             mtime_ns: self.now_ns,
         };
-        let place = self.place(name);
-        let is_free = place.is_some();
-        self.files.extend(place.map(|place| (place, file)));
-        is_free
+        let is_taken = self.spelling(name).is_some() || self.is_dir(name);
+        let Some(place) = self.place(name).filter(|_| !is_taken) else {
+            return false;
+        };
+        self.put(place, file);
+        true
+    }
+
+    /// Makes a directory, and those that it is in, as `mkdir -p` does.
+    pub fn make_dir(&mut self, name: &str) -> bool {
+        if self.spelling(name).is_some() {
+            return false;
+        }
+        let Some(place) = self.place(name) else {
+            return false;
+        };
+        let place = self.dir_spelling(name).unwrap_or(place);
+        let dirs = place
+            .match_indices('/')
+            .map(|(at, _)| place[..at].to_owned());
+        self.dirs.extend(dirs.collect::<Vec<_>>());
+        self.dirs.insert(place);
+        true
     }
 
     /// Saves to another file that takes the name, as careful programs do.
@@ -151,27 +186,69 @@ impl Dir {
         spelling.is_some_and(|name| self.files.remove(&name).is_some())
     }
 
-    /// Replaces the file that has the name.
+    /// Gives a file another name, and replaces the file that has it, as `mv` does after `mkdir -p`
+    /// of the directories that it goes to. Fails if a directory has the name, or if a file is
+    /// where one of the directories should be. That can be the file itself.
     pub fn rename(&mut self, from: &str, to: &str) -> bool {
         let Some(from) = self.spelling(from) else {
             return false;
         };
+        let Some(place) = self.place(to).filter(|_| !self.is_dir(to)) else {
+            return false;
+        };
         let file = self.files.remove(&from).unwrap();
-        let before = self.spelling(to).map(|name| {
-            let before = self.files.remove(&name).unwrap();
-            (name, before)
-        });
-        match self.place(to) {
-            Some(place) => {
-                self.files.insert(place, file);
-                true
-            }
-            None => {
-                self.files.insert(from, file);
-                self.files.extend(before);
-                false
-            }
+        if let Some(before) = self.spelling(to) {
+            self.files.remove(&before);
         }
+        self.put(place, file);
+        true
+    }
+
+    /// Removes the directories that a file was in, as far as they are empty now, as the daemon does
+    /// after it has removed a file.
+    pub fn remove_empty_dirs(&mut self, name: &str) {
+        let mut name = name;
+        while let Some((dir, _)) = name.rsplit_once('/') {
+            let Some(spelling) = self.dir_spelling(dir) else {
+                return;
+            };
+            if self.has_below(&spelling) {
+                return;
+            }
+            self.dirs.remove(&spelling);
+            name = dir;
+        }
+    }
+
+    /// Whether anything is in a directory.
+    fn has_below(&self, dir: &str) -> bool {
+        let prefix = format!("{}/", self.fold(dir));
+        let mut names = self.files.keys().chain(&self.dirs);
+        names.any(|name| self.fold(name).starts_with(&prefix))
+    }
+
+    /// Removes a directory that has the name of a file that the daemon has to write, if there is no
+    /// file in it, nor below it.
+    pub fn clear_way(&mut self, name: &str) -> bool {
+        let Some(spelling) = self.dir_spelling(name) else {
+            return false;
+        };
+        let prefix = format!("{}/", self.fold(&spelling));
+        let is_below = |name: &String| self.fold(name).starts_with(&prefix);
+        if self.files.keys().any(is_below) {
+            return false;
+        }
+        let below: Vec<_> = self
+            .dirs
+            .iter()
+            .filter(|dir| is_below(dir))
+            .cloned()
+            .collect();
+        for dir in below {
+            self.dirs.remove(&dir);
+        }
+        self.dirs.remove(&spelling);
+        true
     }
 
     /// Two files swap names.

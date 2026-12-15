@@ -94,12 +94,16 @@ impl Machine {
         step.swap(temp)
     }
 
-    /// Step 3 of those in `src/files.rs`.
+    /// Step 3 of those in `src/files.rs`. An empty directory with the name of a new file goes, as
+    /// in `mylla::fs`.
     fn swap(&mut self, swap: &Swap) {
         match (&swap.before, swap.after.is_empty()) {
             (Some(_), false) => self.dir.swap(&swap.temp, &swap.spelling),
             (Some(_), true) => assert!(self.dir.rename(&swap.spelling, &swap.temp)),
-            (None, _) => assert!(self.dir.rename(&swap.temp, &swap.spelling)),
+            (None, _) => {
+                self.dir.clear_way(&swap.spelling);
+                assert!(self.dir.rename(&swap.temp, &swap.spelling));
+            }
         }
     }
 
@@ -125,6 +129,9 @@ impl Machine {
             let Ok(outcome) = self.engine.came_out(self.now, true, &swap.temp, &file);
             assert_eq!(outcome.refused, BTreeMap::new());
             self.dir.remove(&swap.temp);
+        }
+        if swap.after.is_empty() {
+            self.dir.remove_empty_dirs(&swap.spelling);
         }
         let Ok(()) = self.engine.removed(std::slice::from_ref(&swap.temp));
     }
@@ -221,6 +228,9 @@ impl Machine {
                 .recover(self.now, true, name, temp.as_ref(), is_there);
             assert_eq!(outcome.refused, BTreeMap::new());
             self.dir.remove(name);
+            if swap.after.is_empty() {
+                self.dir.remove_empty_dirs(&swap.spelling);
+            }
         }
         let names: Vec<_> = swaps.into_keys().collect();
         let Ok(()) = self.engine.removed(&names);
@@ -1058,7 +1068,9 @@ mod steps {
             sync(&mut a, &mut b);
             a.apply();
             assert_eq!(a.texts(), [(to, "2")]);
+            // With `rm` and `rmdir`: an empty directory would be in the way of the file.
             b.dir.remove(to);
+            b.dir.remove_empty_dirs(to);
             b.look();
             b.dir.write(from, "2");
             b.look();

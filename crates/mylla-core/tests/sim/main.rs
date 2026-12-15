@@ -1,13 +1,15 @@
-//! Runs a few engines through random writes and random trouble, and checks that they end up with
-//! the same folder and the same files on disk, and that no write is lost.
+//! Runs 2 to 5 engines through random writes and random trouble, and checks that they end up with
+//! the same folder and the same files on disk, and that no write is lost. docs/SIM.md says what
+//! happens in a run, what is checked, and which seeds found bugs.
 //!
 //! One seed decides everything, so a failure can be run again:
 //!
 //! ```sh
-//! MYLLA_SIM_SEED=17 cargo test -p mylla-core --test sim
+//! MYLLA_SIM_SEED=17 cargo test -p mylla-core --test sim -- --nocapture
 //! ```
 //!
-//! `MYLLA_SIM_SEEDS=5000` tries that many seeds.
+//! `MYLLA_SIM_SEEDS=5000` tries that many seeds, from `MYLLA_SIM_FROM` on. The seeds in `seeds.txt`
+//! run every time.
 //!
 //! The network is like QUIC: what comes through a link is whole and in order, but the link can
 //! break at any time, and each end notices that in its own time. `tests/state.rs` has the ops
@@ -38,7 +40,8 @@ use mylla_core::{
 use rand::{Rng, RngExt, SeedableRng, rngs::ChaCha8Rng, seq::IndexedRandom};
 
 const SEEDS: u64 = 100;
-const PEERS: usize = 4;
+/// How many devices a run has, at least and at most. The seed decides.
+const PEERS: std::ops::RangeInclusive<usize> = 2..=5;
 const STEPS: usize = 250;
 /// More than enough for all to settle, once the trouble has ended.
 const MAX_SETTLE: usize = 100_000;
@@ -165,6 +168,8 @@ struct World {
     texts: BTreeMap<Content, String>,
     /// Who wrote which content.
     contents: BTreeSet<(DeviceId, Content)>,
+    /// All contents that someone saved or wrote, or that a merge made.
+    made: BTreeSet<Content>,
     /// Ops that were on a disk before it was replaced by its backup.
     rolled_back: BTreeSet<OpId>,
     /// The last op that counts, of devices that may no longer write.
@@ -183,7 +188,9 @@ struct World {
 
 impl World {
     fn new(seed: u64) -> Self {
-        let members = writers(PEERS as u32);
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let count = rng.random_range(PEERS);
+        let members = writers(count as u32);
         let peer = |n| {
             let disk = Disk::new(&members);
             let mut dir = Dir::new(file_system(n));
@@ -202,19 +209,20 @@ impl World {
             }
         };
         let mut world = Self {
-            rng: ChaCha8Rng::seed_from_u64(seed),
+            rng,
             now: 0,
-            peers: (0..PEERS as u32).map(peer).collect(),
+            peers: (0..count as u32).map(peer).collect(),
             members,
             wires: BTreeMap::new(),
             fetches: Vec::new(),
             written: Vec::new(),
             texts: BTreeMap::new(),
             contents: BTreeSet::new(),
+            made: BTreeSet::new(),
             rolled_back: BTreeSet::new(),
             stopped: BTreeMap::new(),
             lost: BTreeSet::new(),
-            next_key: PEERS as u32,
+            next_key: count as u32,
             next_link: 0,
             next_text: 100,
             next_temp: 0,
@@ -222,7 +230,7 @@ impl World {
             seen: Seen::default(),
             trace: blake3::Hasher::new(),
         };
-        for i in 0..PEERS {
+        for i in 0..count {
             (0..i).for_each(|j| world.connect(i, j));
         }
         world
@@ -233,8 +241,9 @@ impl World {
     }
 
     fn step(&mut self) {
-        let i = self.rng.random_range(0..PEERS);
-        let j = (i + self.rng.random_range(1..PEERS)) % PEERS;
+        let count = self.peers.len();
+        let i = self.rng.random_range(0..count);
+        let j = (i + self.rng.random_range(1..count)) % count;
         let action = self.rng.random_range(0..100);
         match action {
             0..10 => self.write(i),
@@ -284,7 +293,7 @@ impl World {
     /// One thing that was going to happen: a message or a file arrives, or a peer wakes up.
     fn go_on(&mut self) {
         self.now += self.rng.random_range(0..20);
-        for i in 0..PEERS {
+        for i in 0..self.peers.len() {
             let at = self.peers[i].engine.wake_at();
             if at.is_some_and(|at| at <= self.now) {
                 self.tell(i, Event::Tick);
@@ -333,8 +342,10 @@ impl World {
                     priority,
                     writers,
                 } => {
-                    if priority == Priority::Old {
-                        self.saw("old version");
+                    match priority {
+                        Priority::Old => self.saw("old version"),
+                        Priority::Large => self.saw("large file"),
+                        Priority::Small | Priority::Asked => {}
                     }
                     for by in &writers {
                         assert!(self.contents.contains(&(*by, content)));
@@ -545,7 +556,10 @@ impl World {
             false => self.next_text,
         };
         self.next_text += 1;
-        let text = format!("{text}\n");
+        let text = match rng.random_ratio(1, 8) {
+            true => format!("{LARGE}{text}\n"),
+            false => format!("{text}\n"),
+        };
         self.texts.insert(content(&text), text.clone());
         let history = state.history(&path(at));
         let older = history
@@ -598,8 +612,9 @@ impl World {
         let dir = &mut self.peers[i].dir;
         // Often, two saves share a tick of the clock.
         dir.now_ns += rng.random_range(0..3) * 40_000_000;
-        match rng.random_range(0..12) {
+        match rng.random_range(0..13) {
             0 => drop(dir.remove(name)),
+            12 => drop(dir.make_dir(name)),
             1 | 2 => drop(dir.rename(name, PATHS.choose(rng).unwrap())),
             3 if dir.get(name).is_some() => {
                 let exec = dir.get(name).unwrap().exec;
@@ -608,6 +623,9 @@ impl World {
             _ => {
                 let text = dir.get(name).map_or("", |file| &file.text);
                 let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+                if lines.is_empty() && rng.random_ratio(1, 8) {
+                    lines.push(LARGE.trim_end().to_owned());
+                }
                 self.next_text += 1;
                 let line = match rng.random_ratio(1, 4) {
                     true => rng.random_range(0..5),
@@ -623,6 +641,7 @@ impl World {
                     _ => lines.push(line),
                 }
                 let text: String = lines.into_iter().map(|line| line + "\n").collect();
+                self.made.insert(content(&text));
                 match rng.random() {
                     true => drop(dir.write(name, &text)),
                     false => drop(dir.replace(name, &text)),
@@ -716,6 +735,7 @@ impl World {
             .filter_map(|op| op.read().unwrap().kind.content().copied())
         {
             self.contents.insert((by, without_exec(&content)));
+            self.made.insert(without_exec(&content));
         }
         self.written.extend(new.iter().cloned());
     }
@@ -776,20 +796,20 @@ impl World {
     /// people go on, and it can crash. Returns whether any file has changed.
     fn apply(&mut self, i: usize) -> bool {
         let room = match self.is_calm {
-            true => usize::MAX,
-            false => self.rng.random_range(1..8),
+            true => Room {
+                small: usize::MAX,
+                large: usize::MAX,
+            },
+            false => Room {
+                small: self.rng.random_range(1..8),
+                large: self.rng.random_range(0..3),
+            },
         };
         // Mostly, conflict copies wait for the merge.
         let mut merging = self.peers[i].engine.merging();
         merging.retain(|_, _| !self.is_calm && self.rng.random_ratio(3, 4));
         let skip = |path: &RelPath| merging.contains_key(path).then_some(Skip::Merging);
-        let Ok(steps) = self.peers[i].engine.plan(
-            skip,
-            Room {
-                small: room,
-                large: 0,
-            },
-        );
+        let Ok(steps) = self.peers[i].engine.plan(skip, room);
         let mut has_news = false;
         let starts = self.peers[i].starts;
         let has_crashed = |world: &mut Self| {
@@ -828,6 +848,7 @@ impl World {
             }
             let dir = &mut self.peers[i].dir;
             let name = &swap.spelling;
+            let mut is_cleared = false;
             let has_swapped = match (&swap.before, swap.after.is_empty()) {
                 (Some(_), false) if dir.get(name).is_some() => {
                     dir.swap(&swap.temp, name);
@@ -835,8 +856,16 @@ impl World {
                 }
                 (Some(_), false) => false,
                 (Some(_), true) => dir.rename(name, &swap.temp),
-                (None, _) => dir.get(name).is_none() && dir.rename(&swap.temp, name),
+                // Nothing syncs empty directories, so one that has the name goes (`mylla::fs`).
+                (None, _) => {
+                    is_cleared = dir.clear_way(name);
+                    dir.get(name).is_none() && dir.rename(&swap.temp, name)
+                }
             };
+            if is_cleared {
+                self.saw("empty directory in the way");
+            }
+            let dir = &mut self.peers[i].dir;
             if !has_swapped {
                 self.saw("in the way");
                 let Ok(()) = self.peers[i]
@@ -904,7 +933,7 @@ impl World {
     /// Looks at the files that came out of their places, and removes them.
     fn clean_up(&mut self, i: usize) {
         let starts = self.peers[i].starts;
-        for temp in self.peers[i].engine.files().swaps.clone().into_keys() {
+        for (temp, swap) in self.peers[i].engine.files().swaps.clone() {
             if let Some(file) = self.read(i, &temp) {
                 let is_kept =
                     self.tell_files(i, |engine, wall| engine.came_out(wall, true, &temp, &file));
@@ -917,8 +946,17 @@ impl World {
                 }
                 self.remove(i, &temp);
             }
-            let Ok(()) = self.peers[i].engine.removed(&[temp]);
+            self.forget(i, &swap);
         }
+    }
+
+    /// The swap is over. After a deletion, the directories that are empty now go as well.
+    fn forget(&mut self, i: usize, swap: &Swap) {
+        let Peer { dir, engine, .. } = &mut self.peers[i];
+        if swap.after.is_empty() {
+            dir.remove_empty_dirs(&swap.spelling);
+        }
+        let Ok(()) = engine.removed(std::slice::from_ref(&swap.temp));
     }
 
     /// Decision D3: the daemon only removes what is in the folder's history for good.
@@ -948,7 +986,7 @@ impl World {
             }
             if is_kept {
                 self.remove(i, &temp);
-                let Ok(()) = self.peers[i].engine.removed(&[temp]);
+                self.forget(i, &swap);
             } else {
                 self.saw("waits to be removed");
             }
@@ -1104,7 +1142,7 @@ impl World {
         for link in self.wires.keys().copied().collect::<Vec<_>>() {
             self.cut(link);
         }
-        for i in 0..PEERS {
+        for i in 0..self.peers.len() {
             self.peers[i].side = false;
             self.tell_members(i);
             // Some of those that were removed join again.
@@ -1112,7 +1150,7 @@ impl World {
                 self.new_key(i);
             }
         }
-        for i in 0..PEERS {
+        for i in 0..self.peers.len() {
             self.tell_members(i);
         }
         let members = self.members();
@@ -1120,7 +1158,7 @@ impl World {
             let j = members[self.rng.random_range(0..at)];
             self.connect(*i, j);
         }
-        for i in (0..PEERS).filter(|i| !members.contains(i)) {
+        for i in (0..self.peers.len()).filter(|i| !members.contains(i)) {
             self.connect(i, members[0]);
         }
 
@@ -1166,7 +1204,7 @@ impl World {
     /// The peers that are members now.
     fn members(&self) -> Vec<usize> {
         let is_member = |i: &usize| self.members.is_member(self.peers[*i].id());
-        (0..PEERS).filter(is_member).collect()
+        (0..self.peers.len()).filter(is_member).collect()
     }
 
     fn check(&mut self) {
@@ -1190,6 +1228,7 @@ impl World {
         };
 
         let members = self.members();
+        let everyone = 0..self.peers.len();
         let first = &self.peers[members[0]];
         let state = first.state();
         for i in &members {
@@ -1213,7 +1252,9 @@ impl World {
                 let is_cut_off =
                     |i: &usize| !members.contains(i) && self.peers[*i].blobs.contains(&content);
                 assert!(
-                    has_it || self.lost.contains(&content) || (0..PEERS).any(|i| is_cut_off(&i)),
+                    has_it
+                        || self.lost.contains(&content)
+                        || everyone.clone().any(|i| is_cut_off(&i)),
                     "{content:?} is lost"
                 );
             }
@@ -1222,7 +1263,7 @@ impl World {
         // device that was removed before it could pass it on.
         for id in written.keys().filter(|id| counts(id)) {
             let has_it = |i: usize| self.peers[i].disk().has(*id);
-            let is_cut_off = || (0..PEERS).any(|i| !members.contains(&i) && has_it(i));
+            let is_cut_off = || everyone.clone().any(|i| !members.contains(&i) && has_it(i));
             let is_here = state.op(id).is_some();
             assert!(
                 is_here || self.rolled_back.contains(id) || is_cut_off(),
@@ -1289,6 +1330,19 @@ impl World {
 }
 
 impl World {
+    /// Check 4, after every step: no file on a disk has content that nobody wrote, at its name or a
+    /// temporary one. Each has what someone saved there, or what an op brought. The daemon writes
+    /// one only when all of its content is here (`prepare`), so nobody sees a part of a file.
+    fn check_disks(&self) {
+        for peer in &self.peers {
+            for (name, file) in &peer.dir.files {
+                let content = without_exec(&file.content());
+                let device = peer.n;
+                assert!(self.made.contains(&content), "{name:?} on device {device}");
+            }
+        }
+    }
+
     /// The files on disk are those of the folder.
     fn check_files(&self, i: usize, seen: &mut Vec<&'static str>) {
         let Peer {
@@ -1327,7 +1381,13 @@ impl World {
             assert_eq!(on_disk.get(name), Some(file), "{name:?} on device {i}");
         }
         let temps = dir.temps();
-        assert_eq!(dir.files.len(), tree.len() + temps.len());
+        let names: Vec<_> = dir.files.keys().collect();
+        let paths: Vec<_> = tree.keys().collect();
+        assert_eq!(
+            dir.files.len(),
+            tree.len() + temps.len(),
+            "{names:?} {paths:?} on device {i}"
+        );
         if !temps.is_empty() {
             assert!(*was_restored, "{temps:?} on device {i}");
             seen.push("left over");
@@ -1340,6 +1400,7 @@ fn run(seed: u64) -> (Hash, Seen) {
     let mut world = World::new(seed);
     for _ in 0..STEPS {
         world.step();
+        world.check_disks();
     }
     world.heal();
     world.check();
@@ -1353,6 +1414,20 @@ fn run(seed: u64) -> (Hash, Seen) {
     (Hash(world.trace.finalize().into()), world.seen)
 }
 
+/// The seeds that have found bugs (decision D20), one per line, with what they found after a `#`.
+/// They run every time. A change to the simulation gives every seed another meaning, so each bug
+/// also has a test of its own.
+fn listed() -> Vec<u64> {
+    let lines = include_str!("seeds.txt").lines();
+    let seeds = lines.filter_map(|line| line.split('#').next()?.trim().parse().ok());
+    seeds.collect()
+}
+
+/// Runs seeds 0 to 99 and the listed ones. To run one again, or others:
+///
+/// - `MYLLA_SIM_SEED=<n>`: only this one, with how often each kind of trouble happened.
+/// - `MYLLA_SIM_SEEDS=<n>`: that many, from `MYLLA_SIM_FROM` (0) on. A failure does not stop the
+///   others, and all that failed are named at the end.
 #[test]
 fn devices_agree_and_no_write_is_lost() {
     let number = |name| std::env::var(name).ok().map(|value| value.parse().unwrap());
@@ -1360,16 +1435,27 @@ fn devices_agree_and_no_write_is_lost() {
         let (trace, seen) = run(seed);
         return println!("{trace} {seen:?}");
     }
-    let seeds = number("MYLLA_SIM_SEEDS").unwrap_or(SEEDS);
+    let from = number("MYLLA_SIM_FROM").unwrap_or(0);
+    let count = number("MYLLA_SIM_SEEDS").unwrap_or(SEEDS);
+    let seeds: BTreeSet<u64> = (from..from + count).chain(listed()).collect();
     let mut total = Seen::default();
-    for seed in 0..seeds {
-        let result = std::panic::catch_unwind(|| run(seed));
-        let (_, seen) = result.unwrap_or_else(|_| panic!("run again with MYLLA_SIM_SEED={seed}"));
-        for (trouble, count) in seen {
-            *total.entry(trouble).or_default() += count;
+    let mut failed = Vec::new();
+    for seed in &seeds {
+        match std::panic::catch_unwind(|| run(*seed)) {
+            Ok((_, seen)) => {
+                for (trouble, count) in seen {
+                    *total.entry(trouble).or_default() += count;
+                }
+            }
+            Err(_) => {
+                eprintln!("seed {seed} failed: run it again with MYLLA_SIM_SEED={seed}");
+                failed.push(*seed);
+            }
         }
     }
-    println!("{total:?}");
+    println!("{} seeds: {total:?}", seeds.len());
+    assert!(failed.is_empty(), "failed: {failed:?}");
+    let seeds = seeds.len() as u64;
     for trouble in [
         "held",
         "behind",
@@ -1395,6 +1481,8 @@ fn devices_agree_and_no_write_is_lost() {
         "in the way",
         "waits to be removed",
         "same files",
+        "large file",
+        "empty directory in the way",
     ] {
         let count = total.get(trouble).copied().unwrap_or_default();
         assert!(u64::from(count) > seeds / 50, "too kind: {total:?}");
