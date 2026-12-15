@@ -27,15 +27,15 @@ use iroh::{
 use mylla::{
     config::Config,
     index::{Index, IndexError},
-    store::{self, ContentStore, Disk, IrohStore, StoreError, request},
-    sync::{Folder, Node, SyncError},
+    store::{self, ContentStore, Disk, Gc, IrohStore, Planner, StoreError, request},
+    sync::{Folder, Node, Scrubbed, SyncError},
 };
 use mylla_core::{
     chunk::{Content, ContentError, MAX_CHUNK, Part, Walk},
     engine::Engine,
     id::{DeviceId, FolderId, Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
-    op::{Author, DeviceKey, Genesis, OpKind, Precision, SignedOp, Tip},
+    op::{Author, DeviceKey, Genesis, OpError, OpKind, Precision, SignedOp, Tip},
     path::RelPath,
     proto::{ALPN, MAX_MSG, Msg, OLD_ALPNS, Open, Priority},
     state::{DraftError, FolderState, LocalWrite},
@@ -216,6 +216,14 @@ impl ContentStore for Store {
         self.inner.serve(to, from).await?;
         self.sent.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn gc(&self) -> Option<&Gc> {
+        self.inner.gc()
+    }
+
+    async fn retain(&self, planner: Planner) -> store::Result<()> {
+        self.inner.retain(planner).await
     }
 }
 
@@ -1962,4 +1970,187 @@ async fn records_go_once_and_then_only_new_ones() {
     for device in [a, b] {
         device.close().await;
     }
+}
+
+/// The blobs of a file, as a fetch would get them.
+async fn blob_ids(data: &[u8]) -> BTreeSet<Hash> {
+    let store = store::MemStore::default();
+    let source = Box::new(io::Cursor::new(data.to_vec()));
+    let content = store.import(source, false).await.unwrap();
+    let (mut walk, mut ids) = (Walk::new(&content).unwrap(), BTreeSet::new());
+    while let Some(part) = walk.next_part() {
+        let blob = store.get(part.id(), u64::MAX).await.unwrap().unwrap();
+        if let Part::Node(_) = part {
+            walk.enter(blob).unwrap();
+        }
+        ids.insert(part.id());
+    }
+    ids
+}
+
+/// How many of these blobs a device has.
+async fn has_any(device: &Device, ids: &BTreeSet<Hash>) -> usize {
+    let mut count = 0;
+    for id in ids {
+        count += usize::from(device.store.has(*id).await.unwrap());
+    }
+    count
+}
+
+/// Spec §4.8: the owner purges a secret from the history. Every device deletes it and refuses to
+/// send it, and one that was away, and even wrote it again meanwhile, cannot bring it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purged_secret_is_gone_from_every_device() {
+    let [a, b, c] = [
+        Device::new(0, &[0, 1, 2]).await,
+        Device::new(1, &[0, 1, 2]).await,
+        Device::new(2, &[0, 1, 2]).await,
+    ];
+    a.knows(&b);
+    c.knows(&a);
+    let secret = noise("secret", 400_000);
+    let written = a.write("a.md", &secret).await.unwrap();
+    a.write("a.md", b"clean").await.unwrap();
+    synced(&[&a, &b, &c], 2).await;
+    let content = a.import(&secret).await;
+    let ids = blob_ids(&secret).await;
+    for device in [&a, &b, &c] {
+        assert_eq!(has_any(device, &ids).await, ids.len());
+    }
+
+    // Away, it writes the secret again elsewhere.
+    let dir = c.close().await;
+    let purge = OpKind::Purge {
+        path: path("a.md"),
+        of: written,
+        content,
+    };
+    let refused = b
+        .folder
+        .write(local_write(1, purge.clone(), Vec::new()))
+        .await;
+    let refused = refused.unwrap_err();
+    assert!(
+        matches!(refused, SyncError::Draft(DraftError::Op(OpError::NotOwner))),
+        "{refused:?}"
+    );
+    a.folder
+        .write(local_write(0, purge, Vec::new()))
+        .await
+        .unwrap();
+    synced(&[&a, &b], 3).await;
+    for device in [&a, &b] {
+        device.folder.collect(None).await.unwrap();
+        assert_eq!(has_any(device, &ids).await, 0);
+        assert!(
+            ids.iter()
+                .all(|id| device.store.inner.gc().unwrap().refuses(*id))
+        );
+        let read = device.folder.read(&content, u64::MAX).await;
+        assert!(matches!(read, Err(SyncError::Purged)), "{read:?}");
+        let again = device.write("b.md", &secret).await;
+        assert!(
+            matches!(again, Err(SyncError::Draft(DraftError::Purged))),
+            "{again:?}"
+        );
+    }
+
+    let c = Device::open(2, dir).await;
+    c.write("c.md", &secret).await.unwrap();
+    b.store.count();
+    assert_eq!(has_any(&c, &ids).await, ids.len());
+    c.knows(&a);
+    c.knows(&b);
+    until("c has the purge", async || c.ops().await == 4).await;
+    c.folder.collect(None).await.unwrap();
+    assert_eq!(has_any(&c, &ids).await, 0);
+    // Its op came, but no device has the content, and none asks for it.
+    synced(&[&a, &b, &c], 4).await;
+    for device in [&a, &b, &c] {
+        device.folder.collect(None).await.unwrap();
+        assert_eq!(has_any(device, &ids).await, 0);
+        assert_eq!(device.heads("c.md").await, [content]);
+        assert_eq!(device.read("c.md").await, None);
+        assert_eq!(device.read("a.md").await.as_deref(), Some(&b"clean"[..]));
+    }
+    // It was never fetched, rather than deleted after it came.
+    assert_eq!(b.store.count().1, 0);
+}
+
+/// A power cut right after the store closed: the files of the newest blobs never reached the disk,
+/// and iroh-blobs cannot tell (docs/PLAN.md, 5.5). The index syncs each write, so no acknowledged
+/// write is lost (D8), and a scrub fetches what was lost from a peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_power_cut_a_scrub_fetches_what_was_lost() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    a.knows(&b);
+    let old = a.write_files(3, 200_000).await;
+    synced(&[&a, &b], 3).await;
+    let data = a.dir.path().join("blobs").join("data");
+    let files = || -> BTreeSet<_> {
+        let files = fs::read_dir(&data)
+            .unwrap()
+            .map(|file| file.unwrap().path());
+        files
+            .filter(|path| path.extension().unwrap() == "data")
+            .collect()
+    };
+    let before = files();
+    let mut new = Vec::new();
+    for i in 0..4 {
+        let at = format!("new-{i}.bin");
+        a.write(&at, &noise(&at, 300_000)).await.unwrap();
+        new.push(a.heads(&at).await[0]);
+    }
+    synced(&[&a, &b], 7).await;
+    let digest = a
+        .folder
+        .view(|engine| engine.state().digest())
+        .await
+        .unwrap();
+    let dir = a.close().await;
+
+    // What the page cache had not written: zeros, or the file ends early.
+    let lost: Vec<_> = files().difference(&before).cloned().collect();
+    assert!(lost.len() >= new.len(), "{} files", lost.len());
+    for (i, file) in lost.iter().enumerate() {
+        let len = fs::metadata(file).unwrap().len() as usize;
+        match i % 2 {
+            0 => fs::write(file, vec![0; len]).unwrap(),
+            _ => fs::write(file, &fs::read(file).unwrap()[..len / 2]).unwrap(),
+        }
+    }
+
+    let a = Device::open(0, dir).await;
+    assert_eq!(a.ops().await, 7);
+    let after = a
+        .folder
+        .view(|engine| engine.state().digest())
+        .await
+        .unwrap();
+    assert_eq!(after, digest);
+    for content in &new {
+        assert!(a.store.read(content, u64::MAX).await.is_err());
+    }
+    a.knows(&b);
+    a.can_ask().await;
+    let scrubbed = a.folder.scrub(u64::MAX).await.unwrap();
+    assert_eq!(
+        (scrubbed.sound, scrubbed.repaired, scrubbed.damaged),
+        (old.len(), new.len(), Vec::new())
+    );
+    for (i, content) in new.iter().enumerate() {
+        let at = format!("new-{i}.bin");
+        assert_eq!(
+            a.store.read(content, u64::MAX).await.unwrap(),
+            noise(&at, 300_000)
+        );
+    }
+    // Now all is sound, and a scrub of it reads each blob once and fetches nothing.
+    let (asked, _) = b.store.count();
+    let scrubbed = a.folder.scrub(u64::MAX).await.unwrap();
+    assert_eq!(scrubbed.sound, old.len() + new.len());
+    assert_eq!(b.store.count().0, 0, "{asked} asked before");
+    assert!(scrubbed.bytes >= 3 * 200_000 + 4 * 300_000);
+    let _: Scrubbed = scrubbed;
 }

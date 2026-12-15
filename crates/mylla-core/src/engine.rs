@@ -116,6 +116,8 @@ pub struct Engine<S> {
     pub(crate) refused: BTreeMap<RelPath, DraftError>,
     /// The versions that a program could not put together. We find out again after a restart.
     pub(crate) conflicts: BTreeSet<Vec<VersionId>>,
+    /// Content that was replaced before this wall time is not kept (spec §4.8). `None` keeps all.
+    cutoff: Option<i64>,
     /// The person and agent that this device's changes on disk and merges are made by, if the
     /// caller has said. Else the names that the device was bound to.
     pub(crate) writes_as: Option<(String, String)>,
@@ -153,6 +155,9 @@ enum Arrival {
     /// Its record is wrong, so it can never be put together. Only after a start is it looked at
     /// again.
     Bad(ContentError),
+    /// It is not kept: no head has it, and its versions were replaced before the cutoff, or it was
+    /// purged. It is neither fetched nor counted as here.
+    Gone,
 }
 
 #[derive(Default)]
@@ -191,6 +196,7 @@ impl<S: OpStore> Engine<S> {
             file_system: FileSystem::default(),
             refused: BTreeMap::new(),
             conflicts: BTreeSet::new(),
+            cutoff: None,
             writes_as: None,
             peers: BTreeMap::new(),
             heard: BTreeSet::new(),
@@ -207,6 +213,13 @@ impl<S: OpStore> Engine<S> {
             engine.retry(content, Some(0));
         }
         engine
+    }
+
+    /// The same as [`set_cutoff`](Self::set_cutoff), for a folder that was just loaded: nothing is
+    /// fetched before the first step, and then only what is kept.
+    pub fn with_cutoff(mut self, cutoff: Option<i64>) -> Self {
+        self.cutoff = cutoff;
+        self
     }
 
     /// Who this device's changes on disk and merges are made by from now on: the person and agent
@@ -267,6 +280,65 @@ impl<S: OpStore> Engine<S> {
     /// that we wrote, or someone's change that is in the history. So it can be removed.
     pub fn knows(&self, content: &Content) -> bool {
         self.contents.contains_key(&blobs(content))
+    }
+
+    /// Keeps only the content that was replaced at `cutoff` or later, in milliseconds since 1970,
+    /// and the content of every head (spec §4.8). With `None`, all content. What is no longer kept
+    /// is not fetched, and a garbage collection of the store may take it away. What is kept again
+    /// is fetched again, if a peer still has it.
+    pub fn set_cutoff(&mut self, cutoff: Option<i64>) -> Vec<Effect> {
+        self.cutoff = cutoff;
+        let kept = self.state.kept(cutoff);
+        let mut again = Vec::new();
+        for (content, arrival) in &mut self.contents {
+            match arrival {
+                Arrival::Here | Arrival::Wanted(_) if !kept.contains(content) => {
+                    again.push(*content);
+                }
+                Arrival::Gone if kept.contains(content) => {
+                    *arrival = Arrival::Wanted(Wanted::default());
+                    again.push(*content);
+                }
+                _ => {}
+            }
+        }
+        let paths = self.state.paths.keys().cloned().collect();
+        let ops = self.state.ops().collect();
+        again.extend(self.want(paths, ops));
+        for content in again {
+            match kept.contains(&content) {
+                true => self.ask_for(content),
+                false => self.collect(content),
+            }
+        }
+        self.finish()
+    }
+
+    /// The content that this device keeps and has, path by path (see
+    /// [`set_cutoff`](Self::set_cutoff)).
+    pub fn kept_here(&self) -> Vec<Content> {
+        let mut kept = self.state.kept_by_path(self.cutoff);
+        kept.retain(|content| matches!(self.contents.get(content), Some(Arrival::Here)));
+        kept
+    }
+
+    /// The content that this device keeps, whether it has it or not.
+    pub fn kept(&self) -> BTreeSet<Content> {
+        self.state.kept(self.cutoff)
+    }
+
+    /// Whether the content of this version is gone from this device for good, or until a peer has it
+    /// again: it was replaced before the cutoff, or purged.
+    pub fn is_collected(&self, version: &crate::state::Version) -> bool {
+        version.content.is_some() && !self.state.is_kept(version, self.cutoff)
+    }
+
+    /// Notes that some content is not kept.
+    fn collect(&mut self, content: Content) {
+        self.retry(content, None);
+        if let Some(arrival) = self.contents.get_mut(&content) {
+            *arrival = Arrival::Gone;
+        }
     }
 
     /// Notes that some content can never be put together, since its record is wrong. It is neither
@@ -410,6 +482,9 @@ impl<S: OpStore> Engine<S> {
     }
 
     fn arrived(&mut self, content: Content) {
+        if self.state.is_purged(&content) {
+            return self.collect(content);
+        }
         self.retry(content, None);
         self.contents.insert(content, Arrival::Here);
     }
@@ -590,7 +665,15 @@ impl<S: OpStore> Engine<S> {
         for peer in self.peers.values_mut().filter(|peer| peer.ready) {
             peer.compare(&self.state);
         }
-        let ops = changes.ops.iter().map(SignedOp::id).collect();
+        let ops: Vec<_> = changes.ops.iter().map(SignedOp::id).collect();
+        let purged: Vec<_> = ops
+            .iter()
+            .filter_map(|id| self.state.op(id)?.kind.purged().map(blobs))
+            .collect();
+        for content in purged {
+            self.contents.entry(content).or_insert(Arrival::Gone);
+            self.collect(content);
+        }
         for content in self.want(changes.paths, ops) {
             self.ask_for(content);
         }
@@ -620,9 +703,14 @@ impl<S: OpStore> Engine<S> {
                 let Some(content) = head.content.as_ref().map(blobs) else {
                     continue;
                 };
-                let arrival = self.contents.entry(content);
-                let Arrival::Wanted(wanted) = arrival.or_insert(Arrival::Wanted(Wanted::default()))
-                else {
+                if self.state.is_purged(&content) {
+                    continue;
+                }
+                let arrival = self.contents.entry(content).or_insert(Arrival::Gone);
+                if let Arrival::Gone = arrival {
+                    *arrival = Arrival::Wanted(Wanted::default());
+                }
+                let Arrival::Wanted(wanted) = arrival else {
                     continue;
                 };
                 // If it was only for the history until now, then its turn may be far away.
@@ -690,6 +778,15 @@ impl<S: OpStore> Engine<S> {
             self.contents.remove(&content);
             return None;
         };
+        // Old versions are fetched only while they are kept (spec §4.8).
+        let is_kept = |id: &OpId| {
+            let version = state.version(&state.made(id));
+            version.is_some_and(|version| state.is_kept(version, self.cutoff))
+        };
+        if state.is_purged(&content) || wanted.paths.is_empty() && !wanted.ops.iter().any(is_kept) {
+            self.collect(content);
+            return None;
+        }
         // One that is here can send it.
         let mut ready = self.peers.values().filter(|peer| peer.ready);
         let by = ready.find(|peer| writers.contains(&peer.device));

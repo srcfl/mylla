@@ -8,6 +8,7 @@ mod endpoint;
 mod fetch;
 mod folder;
 mod peers;
+mod upkeep;
 mod wire;
 
 use std::{
@@ -39,12 +40,12 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, warn};
 
-pub use self::folder::Folder;
 pub(crate) use self::folder::{CATCH_UP, Now};
 use self::{
     folder::Context,
     peers::{DONE, OLD, OLD_REASON, Peers, REFUSED, device},
 };
+pub use self::{folder::Folder, upkeep::Scrubbed};
 use crate::{
     config::Config,
     index::{Index, IndexError},
@@ -71,6 +72,8 @@ pub enum SyncError {
     Closed,
     #[error("no connected device has all of this file")]
     NotThere,
+    #[error("the folder's owner purged this content")]
+    Purged,
     #[error(transparent)]
     Draft(#[from] DraftError),
     #[error(transparent)]
@@ -147,7 +150,18 @@ impl Node {
         index: Index,
         store: Arc<dyn ContentStore>,
     ) -> Result<Folder, SyncError> {
-        let folder = Folder::open(index, store, self.0.context.clone()).await?;
+        self.open_folder_keeping(index, store, None).await
+    }
+
+    /// The same, for a folder that keeps only the content that was replaced at `cutoff` or later, in
+    /// milliseconds since 1970, and that of every head (spec §4.8).
+    pub async fn open_folder_keeping(
+        &self,
+        index: Index,
+        store: Arc<dyn ContentStore>,
+        cutoff: Option<i64>,
+    ) -> Result<Folder, SyncError> {
+        let folder = Folder::open(index, store, self.0.context.clone(), cutoff).await?;
         {
             let mut folders = self.0.folders();
             let open = folders.get(&folder.id());

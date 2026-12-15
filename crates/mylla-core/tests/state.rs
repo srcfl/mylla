@@ -1318,3 +1318,154 @@ proptest! {
         }
     }
 }
+
+/// Purges and retention (spec §4.8).
+mod purge {
+    use super::*;
+
+    const DAY: i64 = 24 * 3600 * 1000;
+
+    fn purge(at: &str, of: &SignedOp, text: &str) -> OpKind {
+        OpKind::Purge {
+            path: path(at),
+            of: of.id(),
+            content: content(text),
+        }
+    }
+
+    /// Device 0 owns the folder. Both wrote a secret, and then replaced it.
+    fn secrets() -> ([Device; 2], [SignedOp; 4]) {
+        let members = writers(2);
+        let mut devices = [0, 1].map(|n| Device::new(n, &members));
+        let [a, b] = &mut devices;
+        let ops = [
+            a.write(put("a.md", "secret")),
+            a.write(put("a.md", "clean")),
+            b.write(put("b.md", "secret too")),
+            b.write(put("b.md", "clean too")),
+        ];
+        a.take(&ops);
+        b.take(&ops);
+        (devices, ops)
+    }
+
+    #[test]
+    fn only_the_owner_can_purge() {
+        let ([a, b], ops) = secrets();
+        assert!(a.draft(purge("a.md", &ops[0], "secret"), &[]).is_ok());
+        let refused = b.draft(purge("b.md", &ops[2], "secret too"), &[]);
+        assert_eq!(refused, Err(DraftError::Op(OpError::NotOwner)));
+        // Signed anyway, it is refused by every device.
+        let mut op = a.draft(purge("b.md", &ops[2], "secret too"), &[]).unwrap();
+        op.writer = b.key.id();
+        op.seq = 3;
+        op.prev = Some(ops[3].id());
+        let mut a = a;
+        assert_eq!(
+            a.state.admit(b.key.sign(&op)),
+            Admit::Invalid(OpError::NotOwner)
+        );
+    }
+
+    #[test]
+    fn a_purge_names_what_the_op_put_and_where() {
+        let ([a, _], ops) = secrets();
+        for wrong in [
+            purge("a.md", &ops[0], "clean"),
+            purge("b.md", &ops[0], "secret"),
+            purge("a.md", &ops[2], "secret"),
+        ] {
+            assert_eq!(a.draft(wrong, &[]), Err(DraftError::Op(OpError::BadPurge)));
+        }
+        // It replaces no version, so it builds on none.
+        let heads = heads(&a.state, &put("a.md", ""));
+        let refused = a.draft(purge("a.md", &ops[0], "secret"), &heads);
+        assert_eq!(refused, Err(DraftError::Op(OpError::BadParents)));
+    }
+
+    #[test]
+    fn a_purge_changes_no_file_and_its_content_is_not_kept() {
+        let ([mut a, mut b], ops) = secrets();
+        let before = a.state.tree();
+        let purged = a.write(purge("a.md", &ops[0], "secret"));
+        assert_eq!(a.state.tree(), before);
+        assert!(a.state.is_purged(&content("secret")));
+        assert!(!a.state.kept(None).contains(&content("secret")));
+        assert!(a.state.kept(None).contains(&content("secret too")));
+        // The history keeps both versions, and the tombstone, which points at the first.
+        let history = a.state.history(&path("a.md"));
+        let ids: Vec<_> = history.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, [purged.id(), ops[1].id(), ops[0].id()]);
+        let first = a.state.made(&ops[0].id());
+        assert_eq!(a.state.made(&purged.id()), first);
+        assert_eq!(a.state.entry(&purged.id()).unwrap().version.id, first);
+
+        // Nobody can write it again, also with the executable bit.
+        let again = OpKind::Put {
+            path: path("c.md"),
+            content: mylla_core::chunk::Content {
+                exec: true,
+                ..content("secret")
+            },
+        };
+        assert!(b.draft(again.clone(), &[]).is_ok());
+        b.take([&purged]);
+        assert_eq!(b.draft(again, &[]), Err(DraftError::Purged));
+        assert_eq!(a.state.digest(), b.state.digest());
+    }
+
+    /// The purge may come before the op that it names, as any op that builds on another.
+    #[test]
+    fn a_purge_waits_for_the_op_that_it_names() {
+        let ([mut a, _], ops) = secrets();
+        let purged = a.write(purge("a.md", &ops[0], "secret"));
+        let mut b = state(&writers(2));
+        assert_eq!(
+            b.admit(purged.clone()),
+            Admit::Held(HeldReason::Missing(ops[1].id()))
+        );
+        for op in &ops[..2] {
+            b.admit(op.clone());
+        }
+        assert!(b.is_purged(&content("secret")));
+    }
+
+    #[test]
+    fn content_is_kept_for_heads_and_for_versions_replaced_after_the_cutoff() {
+        let mut a = Device::new(0, &writers(1));
+        let mut write = |day: i64, kind: OpKind| {
+            a.now = NOON + day * DAY;
+            a.write(kind)
+        };
+        write(0, put("a.md", "1"));
+        write(10, put("a.md", "2"));
+        write(100, put("a.md", "3"));
+        write(0, put("old.md", "never replaced"));
+        write(20, put("gone.md", "deleted"));
+        write(30, delete("gone.md"));
+        let kept = |day: Option<i64>| -> BTreeSet<_> {
+            let texts = ["1", "2", "3", "never replaced", "deleted"];
+            let cutoff = day.map(|day| NOON + day * DAY);
+            let kept = a.state.kept(cutoff);
+            texts
+                .into_iter()
+                .filter(|text| kept.contains(&content(text)))
+                .collect()
+        };
+        assert_eq!(
+            kept(None),
+            ["1", "2", "3", "never replaced", "deleted"].into()
+        );
+        // Replaced at the cutoff is still kept.
+        assert_eq!(
+            kept(Some(10)),
+            ["1", "2", "3", "never replaced", "deleted"].into()
+        );
+        assert_eq!(
+            kept(Some(11)),
+            ["2", "3", "never replaced", "deleted"].into()
+        );
+        assert_eq!(kept(Some(50)), ["2", "3", "never replaced"].into());
+        assert_eq!(kept(Some(1000)), ["3", "never replaced"].into());
+    }
+}

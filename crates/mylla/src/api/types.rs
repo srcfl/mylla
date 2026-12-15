@@ -280,6 +280,32 @@ pub struct RestoreRequest {
     pub force: bool,
 }
 
+/// Deletes an old version's content on every device for good. Only the folder's owner can, and
+/// only a version that no file shows (spec §4.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeRequest {
+    #[serde(flatten)]
+    pub target: Target,
+    #[serde(flatten)]
+    pub caller: Caller,
+    /// Which version, as for `restore`.
+    pub version: String,
+    #[serde(default)]
+    pub why: Option<String>,
+    /// Purge even if `why` looks like it has a secret in it.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeReply {
+    pub path: String,
+    /// The purge, which stays in the history.
+    pub op: String,
+    /// The version whose content is gone.
+    pub version: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogReply {
     pub path: String,
@@ -296,7 +322,8 @@ pub struct LogEntry {
     pub n: Option<String>,
     pub op: String,
     pub version: String,
-    /// `put`, `delete`, `move`, `restore` or `merge`.
+    /// `put`, `delete`, `move`, `restore`, `merge` or `purge`. A purge has the version that it
+    /// purged.
     pub kind: String,
     pub path: String,
     /// For a move, where the file was.
@@ -318,6 +345,12 @@ pub struct LogEntry {
     pub reference: Option<String>,
     /// Milliseconds since 1970, as the writer's clock had it.
     pub wall_ms: i64,
+    /// Why this device cannot show the version: `purged`, if the folder's owner purged it, or
+    /// `collected`, if it was replaced longer ago than the folder keeps content. A collected
+    /// version can still come from a device that keeps it for longer, such as a seed. Only for
+    /// `log`.
+    #[serde(default)]
+    pub gone: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

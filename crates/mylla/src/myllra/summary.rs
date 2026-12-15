@@ -29,8 +29,12 @@ pub enum What {
     Added,
     Changed,
     Deleted,
-    Moved { from: String },
+    Moved {
+        from: String,
+    },
     Restored,
+    /// The owner removed an old version's content from every device.
+    Purged,
 }
 
 /// One post for some changes, the first one in full. `None` if there are none.
@@ -44,6 +48,7 @@ pub fn summary(folder: &str, changes: &[Change]) -> Option<String> {
         What::Deleted => format!("deleted {path}"),
         What::Moved { from } => format!("moved {} to {path}", safe(from)),
         What::Restored => format!("restored {path}"),
+        What::Purged => format!("purged an old version of {path}"),
     });
     if let Some((added, removed)) = first.lines {
         text.push_str(&format!(" (+{added}/-{removed})"));

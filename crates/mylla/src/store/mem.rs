@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use ::iroh::endpoint::{RecvStream, SendStream};
@@ -9,21 +10,25 @@ use bytes::Bytes;
 use iroh_blobs::store::readonly_mem::ReadonlyMemStore;
 use mylla_core::id::Hash;
 
-use super::{ContentStore, Result, StoreError, transfer};
+use super::{ContentStore, Gc, Planner, Result, StoreError, transfer};
 
 /// A content store in memory, for tests.
 #[derive(Default)]
-pub struct MemStore(Mutex<BTreeMap<Hash, Bytes>>);
+pub struct MemStore {
+    blobs: Mutex<BTreeMap<Hash, Bytes>>,
+    gc: Gc,
+}
 
 impl MemStore {
     fn blobs(&self) -> MutexGuard<'_, BTreeMap<Hash, Bytes>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.blobs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 #[async_trait]
 impl ContentStore for MemStore {
     async fn put(&self, blob: Bytes) -> Result<Hash> {
+        let _storing = self.gc.storing().await;
         let id = Hash::of(&blob);
         self.blobs().insert(id, blob);
         Ok(id)
@@ -50,10 +55,32 @@ impl ContentStore for MemStore {
 
     async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()> {
         let request = transfer::Request::read(from).await?;
-        let blob = self.blobs().get(&request.id()).cloned();
+        let id = request.id();
+        let blob = self
+            .blobs()
+            .get(&id)
+            .cloned()
+            .filter(|_| !self.gc.refuses(id));
         match blob {
             Some(blob) => request.answer(to, &ReadonlyMemStore::new([blob])).await,
             None => Ok(()),
         }
+    }
+
+    fn gc(&self) -> Option<&Gc> {
+        Some(&self.gc)
+    }
+
+    async fn retain(&self, planner: Planner) -> Result<()> {
+        let collection = loop {
+            match self.gc.begin().await {
+                Some(collection) => break collection,
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        let live = self.gc.plan(self, planner).await?;
+        self.blobs().retain(|id, _| live.contains(id));
+        drop(collection);
+        Ok(())
     }
 }

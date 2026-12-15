@@ -118,24 +118,42 @@ pub enum OpKind {
         path: RelPath,
         content: Content,
     },
+    /// Removes the content that the op `of` put at `path` from every device, such as a secret that
+    /// should never have been written (spec §4.8). Only the folder's owner can. It changes no file:
+    /// the op stays in the log as a tombstone, and the content is never kept, sent or fetched again,
+    /// whichever version has it.
+    Purge {
+        path: RelPath,
+        of: OpId,
+        content: Content,
+    },
 }
 
 impl OpKind {
-    /// What this op leaves at each path that it changes. `None` means deleted.
+    /// What this op leaves at each path that it changes. `None` means deleted. A purge changes none.
     pub fn results(&self) -> impl Iterator<Item = (&RelPath, Option<&Content>)> {
         let (first, second) = match self {
             Self::Put { path, content }
             | Self::Restore { path, content, .. }
-            | Self::Merge { path, content } => ((path, Some(content)), None),
-            Self::Delete { path } => ((path, None), None),
-            Self::Move { from, to, content } => ((from, None), Some((to, Some(content)))),
+            | Self::Merge { path, content } => (Some((path, Some(content))), None),
+            Self::Delete { path } => (Some((path, None)), None),
+            Self::Move { from, to, content } => (Some((from, None)), Some((to, Some(content)))),
+            Self::Purge { .. } => (None, None),
         };
-        [Some(first), second].into_iter().flatten()
+        [first, second].into_iter().flatten()
     }
 
     /// The content that this op puts in the folder.
     pub fn content(&self) -> Option<&Content> {
         self.results().find_map(|(_, content)| content)
+    }
+
+    /// The content that this op removes from every device.
+    pub fn purged(&self) -> Option<&Content> {
+        match self {
+            Self::Purge { content, .. } => Some(content),
+            _ => None,
+        }
     }
 }
 
@@ -179,10 +197,10 @@ impl Op {
     pub const MAX_NAME: usize = 128;
 
     /// The ops that this one builds on: the one before it in the log, the parents, and the one whose
-    /// content it brings back.
+    /// content it brings back or purges.
     pub fn names(&self) -> impl Iterator<Item = OpId> {
         let restored = match &self.kind {
-            OpKind::Restore { of, .. } => Some(of),
+            OpKind::Restore { of, .. } | OpKind::Purge { of, .. } => Some(of),
             _ => None,
         };
         let names = self.prev.iter().chain(&self.parents).chain(restored);
@@ -217,7 +235,7 @@ impl Op {
         if matches!(&self.kind, OpKind::Move { from, to, .. } if from == to) {
             return Err(OpError::MoveToItself);
         }
-        if let Some(content) = self.kind.content() {
+        if let Some(content) = self.kind.content().or(self.kind.purged()) {
             content.check().map_err(|_| OpError::BadContent)?;
         }
         Ok(())
@@ -333,6 +351,10 @@ pub enum OpError {
     BadLamport,
     #[error("the restored op did not put this content anywhere")]
     BadRestore,
+    #[error("only the folder's owner can purge content")]
+    NotOwner,
+    #[error("the purged op did not put this content at this path")]
+    BadPurge,
 }
 
 /// The position of an op in its writer's log. The hash shows when a log has forked, which a number

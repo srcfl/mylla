@@ -9,6 +9,7 @@ mod keys;
 mod ops;
 mod pairing;
 mod records;
+mod upkeep;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -111,6 +112,11 @@ struct Meta {
     /// Where the devices that invited us were, in case no server can tell.
     #[serde(default)]
     inviters: Vec<Inviter>,
+    /// How many days the content of a replaced version is kept, if not as the config says. Read
+    /// when the folder opens.
+    retention_days: Option<u64>,
+    /// When the last scrub of the stored content ended, in milliseconds since 1970.
+    scrubbed: Option<i64>,
 }
 
 /// A running daemon. Cheap to clone.
@@ -417,7 +423,15 @@ impl Daemon {
         let store = IrohStore::open(&dir.join("blobs"))
             .await
             .map_err(ApiError::internal)?;
-        let folder = self.0.node.open_folder(index, Arc::new(store)).await?;
+        let retention = meta
+            .retention_days
+            .unwrap_or(self.0.settings.retention_days());
+        let cutoff = self.cutoff(retention);
+        let folder = self
+            .0
+            .node
+            .open_folder_keeping(index, Arc::new(store), cutoff);
+        let folder = folder.await?;
         let started = async {
             if let Some(members) = members {
                 folder.add_members(members).await?;
@@ -491,6 +505,16 @@ impl Daemon {
                     .await;
             });
         }
+        let cancel = self.0.cancel.clone();
+        let collect = upkeep::collect(self.clone(), open.clone());
+        self.0
+            .tasks
+            .spawn(async move { cancel.run_until_cancelled(collect).await });
+        let cancel = self.0.cancel.clone();
+        let scrub = upkeep::scrub(open.clone());
+        self.0
+            .tasks
+            .spawn(async move { cancel.run_until_cancelled(scrub).await });
         if let (Some(_), Some(myllra)) = (&meta.channel, &self.0.myllra) {
             let (daemon, open2, myllra) = (self.clone(), open.clone(), myllra.clone());
             let cancel = self.0.cancel.clone();
@@ -594,6 +618,7 @@ impl Daemon {
             cursor: None,
             vouched: false,
             inviters: Vec::new(),
+            ..Meta::default()
         };
         let open = self.create(&genesis, meta, None).await?;
         let ticket = self.ticket(&open);
@@ -671,6 +696,7 @@ impl Daemon {
             cursor: None,
             vouched: false,
             inviters: ticket.inviters.clone(),
+            ..Meta::default()
         };
         let (known, bytes) = match invited {
             Some((members, invitation, bytes)) => (Some((members, invitation)), Some(bytes)),

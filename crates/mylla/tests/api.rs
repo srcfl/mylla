@@ -11,8 +11,8 @@ use mylla::{
     api::{
         self, Client,
         types::{
-            BlameRequest, Caller, DiffRequest, JoinRequest, Outcome, ReadRequest, RestoreRequest,
-            ShareRequest, Target, WriteRequest,
+            BlameRequest, Caller, DiffRequest, JoinRequest, Outcome, PurgeRequest, ReadRequest,
+            RestoreRequest, ShareRequest, Target, WriteRequest,
         },
     },
     daemon::{Daemon, Options, SOCKET},
@@ -1439,5 +1439,77 @@ async fn history_is_one_command_away() {
     assert!(content(&a.client, "api.md").await.is_none());
     let log = a.client.log(&target("api.md")).await.unwrap();
     assert_eq!(log.entries[0].kind, "delete");
+    a.stop().await;
+}
+
+/// Spec §4.8: the owner purges a version that was written by mistake. It stays in the log as
+/// purged, nothing shows it again, and nobody can write it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purged_version_stays_in_the_log_and_is_gone() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    for text in ["private\n", "clean\n"] {
+        let reply = a.client.write(&write("notes.md", text, "s")).await.unwrap();
+        assert_eq!(reply.outcome, Outcome::Written);
+    }
+    let purge = |version: &str| PurgeRequest {
+        target: target("notes.md"),
+        caller: caller("s"),
+        version: version.into(),
+        why: Some("written by mistake".into()),
+        force: false,
+    };
+    let error = a.client.purge(&purge("v2")).await.unwrap_err();
+    assert_eq!(error.code(), "conflict");
+    let reply = a.client.purge(&purge("v1")).await.unwrap();
+    assert_eq!(reply.path, "notes.md");
+    let error = a.client.purge(&purge("v1")).await.unwrap_err();
+    assert_eq!(error.code(), "conflict");
+
+    let log = a.client.log(&target("notes.md")).await.unwrap();
+    let entries: Vec<_> = log
+        .entries
+        .iter()
+        .map(|e| (e.n.as_deref().unwrap(), e.kind.as_str(), e.gone.as_deref()))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("v1", "purge", Some("purged")),
+            ("v2", "put", None),
+            ("v1", "put", Some("purged")),
+        ]
+    );
+    assert_eq!(log.entries[0].op, reply.op);
+    assert_eq!(log.entries[0].why.as_deref(), Some("written by mistake"));
+
+    let diff = DiffRequest {
+        target: target("notes.md"),
+        from: Some("v1".into()),
+        to: None,
+    };
+    let error = a.client.diff(&diff).await.unwrap_err();
+    assert_eq!(error.code(), "gone");
+    assert!(error.to_string().contains("purged notes.md@v1"), "{error}");
+    let restore = RestoreRequest {
+        target: target("notes.md"),
+        caller: caller("s"),
+        version: "v1".into(),
+        why: None,
+        base: None,
+        force: false,
+    };
+    assert_eq!(a.client.restore(&restore).await.unwrap_err().code(), "gone");
+    let blame = BlameRequest {
+        target: target("notes.md"),
+        version: Some("v1".into()),
+    };
+    assert_eq!(a.client.blame(&blame).await.unwrap_err().code(), "gone");
+    let again = a.client.write(&write("other.md", "private\n", "s")).await;
+    assert_eq!(again.unwrap_err().code(), "gone");
+    assert_eq!(
+        content(&a.client, "notes.md").await.as_deref(),
+        Some("clean\n")
+    );
     a.stop().await;
 }

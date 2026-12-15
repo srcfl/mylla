@@ -4,6 +4,7 @@
 //! (decision D10). No `iroh_blobs` type leaves this module, so the store can be replaced (D19).
 
 mod disk;
+mod gc;
 mod iroh;
 mod mem;
 mod transfer;
@@ -29,6 +30,7 @@ use tokio::{
 pub(crate) use self::transfer::request_and_listen;
 pub use self::{
     disk::{Disk, NoRoom},
+    gc::{Gc, PIN, Plan, Planner},
     iroh::IrohStore,
     mem::MemStore,
     transfer::request,
@@ -36,6 +38,10 @@ pub use self::{
 
 /// What to import: an open file or bytes from the API.
 pub type Source = Box<dyn Read + Send>;
+
+/// How often an import looks whether the disk of the store has room for more. The 1% that stays
+/// free takes what it reads in between, on a disk of 1.6 GB or more.
+const ROOM_EVERY: u64 = 16 * 1024 * 1024;
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
@@ -55,6 +61,8 @@ pub enum StoreError {
     Backend(String),
     #[error("a transfer failed: {0}")]
     Transfer(String),
+    #[error("the store cannot collect garbage: {0}")]
+    Collect(&'static str),
 }
 
 impl StoreError {
@@ -92,26 +100,60 @@ pub trait ContentStore: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// Answers one [`request`]. Whether the peer may have the blob is for the caller to check.
+    /// Answers one [`request`]. Whether the peer may have the blob is for the caller to check. A
+    /// blob of a purged file is not sent.
     async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()>;
 
+    /// What garbage collection needs. `None` for a store that collects none.
+    fn gc(&self) -> Option<&Gc> {
+        None
+    }
+
+    /// Deletes every blob that the plan does not keep, and that no import of the last
+    /// [`PIN`] has stored. Waits for imports that run, and holds back every `put` until it is done.
+    /// A crash halfway deletes less, never more.
+    async fn retain(&self, planner: Planner) -> Result<()> {
+        drop(planner);
+        Err(StoreError::Collect("not for this store"))
+    }
+
     /// Reads `source` to its end and stores it. The result survives a crash of this process, so an
-    /// op may refer to it.
+    /// op may refer to it. It is kept for [`PIN`], for that op.
     ///
-    /// What was stored before an error stays in the store.
+    /// Stops when the disk of the store has no room for more (Q11). What was stored before an
+    /// error stays in the store until the next garbage collection.
     async fn import(&self, source: Source, exec: bool) -> Result<Content> {
-        let (tx, mut blobs) = mpsc::channel(4);
-        let splitter = spawn_blocking(move || {
-            // Sending fails only when storing a blob has failed, which is the error we return.
-            let closed = |_| io::Error::from(io::ErrorKind::BrokenPipe).into();
-            split::<StoreError>(source, exec, |blob| tx.blocking_send(blob).map_err(closed))
-        });
-        while let Some(blob) = blobs.recv().await {
-            self.put(blob).await?;
+        let _importing = self.gc().map(Gc::importing);
+        let imported = async {
+            let (tx, mut blobs) = mpsc::channel(4);
+            let splitter = spawn_blocking(move || {
+                // Sending fails only when storing a blob has failed, which is the error we return.
+                let closed = |_| io::Error::from(io::ErrorKind::BrokenPipe).into();
+                split::<StoreError>(source, exec, |blob| tx.blocking_send(blob).map_err(closed))
+            });
+            let (mut read, mut checked) = (0, 0);
+            while let Some(blob) = blobs.recv().await {
+                read += blob.len() as u64;
+                if read >= checked
+                    && let Some(disk) = self.disk().await?
+                {
+                    disk.fits(blob.len() as u64)?;
+                    checked = read + ROOM_EVERY;
+                }
+                self.put(blob).await?;
+            }
+            let content = splitter.await.map_err(io::Error::from)??;
+            self.flush().await?;
+            Ok(content)
+        };
+        let imported = imported.await;
+        if let Some(gc) = self.gc() {
+            match &imported {
+                Ok(content) => gc.pin(*content),
+                Err(_) => gc.waste(),
+            }
         }
-        let content = splitter.await.map_err(io::Error::from)??;
-        self.flush().await?;
-        Ok(content)
+        imported
     }
 
     /// At most `limit` of the blobs to fetch before `content` can be read, in the order of the

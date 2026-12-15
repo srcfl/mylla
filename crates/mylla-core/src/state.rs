@@ -11,6 +11,7 @@ use std::{
 
 use crate::{
     chunk::Content,
+    engine::blobs,
     id::{DeviceId, Hash, OpId, VersionId},
     member::MemberSet,
     op::{Author, Genesis, Op, OpError, OpKind, Precision, SignedOp, Tip, encode},
@@ -122,6 +123,9 @@ pub enum DraftError {
     /// The device needs a new key (decision D8).
     #[error("this device's log has forked, so it cannot continue")]
     Forked,
+    /// The folder's owner removed this content from every device (spec §4.8).
+    #[error("this content was purged from the folder, so it cannot be written again")]
+    Purged,
     #[error(transparent)]
     Op(#[from] OpError),
 }
@@ -146,6 +150,11 @@ pub struct FolderState {
     logs: BTreeMap<DeviceId, Log>,
     versions: BTreeMap<VersionId, Version>,
     pub(crate) paths: BTreeMap<RelPath, PathState>,
+    /// When each version that another builds on was replaced: the earliest wall time of the ops that
+    /// build on it. Only for retention, which each device decides for itself (spec §4.8).
+    replaced: BTreeMap<VersionId, i64>,
+    /// The content that the owner purged, without the executable bit, with the ops that did it.
+    purged: BTreeMap<Content, BTreeSet<OpId>>,
     /// The ops that do not count, since their device could no longer write.
     void: BTreeSet<OpId>,
     held: BTreeMap<OpId, (HeldReason, Pending)>,
@@ -174,7 +183,8 @@ struct Dropped {
 struct KnownOp {
     op: Op,
     sig: [u8; 64],
-    /// The versions it made, in the order of [`OpKind::results`].
+    /// The versions it made, in the order of [`OpKind::results`]. For a purge, which makes none,
+    /// the version whose content it purged.
     made: Vec<VersionId>,
 }
 
@@ -222,6 +232,8 @@ impl FolderState {
             logs: BTreeMap::new(),
             versions: BTreeMap::new(),
             paths: BTreeMap::new(),
+            replaced: BTreeMap::new(),
+            purged: BTreeMap::new(),
             void: BTreeSet::new(),
             held: BTreeMap::new(),
             waiting: BTreeMap::new(),
@@ -401,6 +413,13 @@ impl FolderState {
         write: LocalWrite,
     ) -> Result<Op, DraftError> {
         let last = self.last_op(writer)?;
+        if write
+            .kind
+            .content()
+            .is_some_and(|content| self.is_purged(content))
+        {
+            return Err(DraftError::Purged);
+        }
         let mut parents = BTreeSet::new();
         for base in &write.base {
             let version = self.versions.get(base);
@@ -519,6 +538,15 @@ impl FolderState {
             && self.ops[of].op.kind.content() != Some(content)
         {
             return Err(OpError::BadRestore.into());
+        }
+        if let OpKind::Purge { path, of, content } = &op.kind {
+            if op.writer != self.genesis.owner {
+                return Err(OpError::NotOwner.into());
+            }
+            let mut results = self.ops[of].op.kind.results();
+            if !results.any(|(at, put)| at == path && put == Some(content)) {
+                return Err(OpError::BadPurge.into());
+            }
         }
         if op.lamport != self.lamport(op) {
             return Err(OpError::BadLamport.into());
@@ -726,7 +754,12 @@ impl FolderState {
             .results()
             .map(|(path, content)| self.version_after(id, &op, path, content))
             .collect();
-        let made = versions.iter().map(|version| version.id).collect();
+        let mut made: Vec<_> = versions.iter().map(|version| version.id).collect();
+        if let OpKind::Purge { path, of, content } = &op.kind {
+            made.extend(self.made_at(*of, path));
+            let ops = self.purged.entry(blobs(content)).or_default();
+            ops.insert(id);
+        }
         let mut paths: BTreeSet<_> = versions.iter().map(|v| v.path.clone()).collect();
         self.ops.insert(id, KnownOp { op, sig, made });
         for version in versions {
@@ -783,6 +816,11 @@ impl FolderState {
 
     fn add_version(&mut self, op: OpId, version: Version, counts: bool) {
         let (id, path) = (version.id, version.path.clone());
+        let wall_ms = self.ops[&op].op.wall_ms;
+        for parent in &version.parents {
+            let at = self.replaced.entry(*parent).or_insert(wall_ms);
+            *at = wall_ms.min(*at);
+        }
         let is_new = !self.versions.contains_key(&id);
         let counted = !is_new && self.counts(&id);
         self.versions.entry(id).or_insert(version).ops.insert(op);
@@ -896,6 +934,68 @@ impl FolderState {
 
     pub fn op(&self, id: &OpId) -> Option<&Op> {
         self.ops.get(id).map(|known| &known.op)
+    }
+
+    /// Whether a head anywhere in the folder has this content, whatever its executable bit.
+    pub fn is_shown(&self, content: &Content) -> bool {
+        let content = blobs(content);
+        let heads = self.paths.values().flat_map(|state| &state.heads);
+        heads
+            .filter_map(|id| self.versions[id].content.as_ref())
+            .any(|it| blobs(it) == content)
+    }
+
+    /// Whether the owner purged this content (spec §4.8).
+    pub fn is_purged(&self, content: &Content) -> bool {
+        self.purged.contains_key(&blobs(content))
+    }
+
+    /// The purged contents, without the executable bit, and the ops that purged each.
+    pub fn purged(&self) -> &BTreeMap<Content, BTreeSet<OpId>> {
+        &self.purged
+    }
+
+    /// Whether a device keeps the content of this version, if it keeps all content that was replaced
+    /// at `cutoff` (milliseconds since 1970) or later. With `None`, it keeps all content.
+    ///
+    /// The content of every head is kept, and the content of no purged version. A version counts as
+    /// replaced at the wall time of the first op that builds on it, as its writer's clock had it.
+    pub fn is_kept(&self, version: &Version, cutoff: Option<i64>) -> bool {
+        let Some(content) = &version.content else {
+            return false;
+        };
+        if self.is_purged(content) {
+            return false;
+        }
+        let is_head = |state: &PathState| state.heads.contains(&version.id);
+        match (cutoff, self.replaced.get(&version.id)) {
+            (None, _) | (_, None) => true,
+            (Some(cutoff), Some(at)) => {
+                *at >= cutoff || self.paths.get(&version.path).is_some_and(is_head)
+            }
+        }
+    }
+
+    /// The contents of all versions that a device keeps, without the executable bit (see
+    /// [`is_kept`](Self::is_kept)).
+    pub fn kept(&self, cutoff: Option<i64>) -> BTreeSet<Content> {
+        self.kept_by_path(cutoff).into_iter().collect()
+    }
+
+    /// The same, each once, path by path, so that the versions of a file come together.
+    pub fn kept_by_path(&self, cutoff: Option<i64>) -> Vec<Content> {
+        let (mut seen, mut kept) = (BTreeSet::new(), Vec::new());
+        for state in self.paths.values() {
+            for version in state.versions.iter().map(|id| &self.versions[id]) {
+                if self.is_kept(version, cutoff)
+                    && let Some(content) = version.content.as_ref().map(blobs)
+                    && seen.insert(content)
+                {
+                    kept.push(content);
+                }
+            }
+        }
+        kept
     }
 
     /// The op as it was signed, to store it or to send it.
@@ -1034,6 +1134,19 @@ impl FolderState {
                     op,
                     version,
                     verified: self.members.vouches_for(op.writer, &op.author),
+                    counts: !self.void.contains(id),
+                });
+            }
+        }
+        // A purge stays in the history of the file, with the version that it purged.
+        for id in self.purged.values().flatten() {
+            let known = &self.ops[id];
+            if let Some(version) = known.made.iter().find(|version| seen.contains(*version)) {
+                entries.push(LogEntry {
+                    id: *id,
+                    op: &known.op,
+                    version: &self.versions[version],
+                    verified: self.members.vouches_for(known.op.writer, &known.op.author),
                     counts: !self.void.contains(id),
                 });
             }

@@ -1336,3 +1336,129 @@ mod content {
         assert_eq!((engine.wanted(), engine.wanted_for_history()), (0, 0));
     }
 }
+
+/// Content that a device does not keep is not fetched (spec §4.8).
+mod retention {
+    use super::*;
+
+    const DAY: i64 = 24 * 3600 * 1000;
+
+    fn write_at(net: &mut Net, n: u32, day: i64, kind: OpKind) -> OpId {
+        let node = net.nodes.get_mut(&n).unwrap();
+        let write = local_write(n, kind.clone(), heads(node.state(), &kind));
+        let (id, effects) = node.engine.write(NOON + day * DAY, write).unwrap();
+        net.act(n, effects);
+        id
+    }
+
+    fn cutoff(net: &mut Net, n: u32, day: Option<i64>) {
+        let node = net.nodes.get_mut(&n).unwrap();
+        let effects = node.engine.set_cutoff(day.map(|day| NOON + day * DAY));
+        net.act(n, effects);
+    }
+
+    fn fetched(net: &Net, n: u32) -> (Vec<Content>, Vec<Content>) {
+        let node = &net.nodes[&n];
+        let contents = |list: &[(Content, Vec<DeviceId>)]| list.iter().map(|(c, _)| *c).collect();
+        (contents(&node.fetches), contents(&node.old_fetches))
+    }
+
+    #[test]
+    fn old_versions_are_fetched_only_while_they_are_kept() {
+        let mut net = Net::new(&writers(2), &[0, 1]);
+        write_at(&mut net, 0, 0, put("a.md", "1"));
+        write_at(&mut net, 0, 10, put("a.md", "2"));
+        write_at(&mut net, 0, 100, put("a.md", "3"));
+        cutoff(&mut net, 1, Some(50));
+        net.connect(1, 0, 1);
+        net.run();
+        assert_eq!(fetched(&net, 1), (vec![content("3")], vec![content("2")]));
+        let node = &net.nodes[&1];
+        let versions = node.state().history(&path("a.md"));
+        let collected: Vec<_> = versions
+            .iter()
+            .map(|entry| node.engine.is_collected(entry.version))
+            .collect();
+        assert_eq!(collected, [false, false, true]);
+
+        // Kept for longer, it is fetched after all.
+        cutoff(&mut net, 1, None);
+        assert_eq!(fetched(&net, 1).1, [content("2"), content("1")]);
+        assert_eq!(net.nodes[&1].engine.wanted_for_history(), 2);
+        // Kept for less, neither is waited for any more, and nothing asks for them again.
+        cutoff(&mut net, 1, Some(1000));
+        assert_eq!(net.nodes[&1].engine.wanted_for_history(), 0);
+        for text in ["1", "2"] {
+            net.step(1, 0, Event::Fetched(content(text), Fetched::Nothing));
+        }
+        net.step(1, 100_000_000, Event::Tick);
+        assert_eq!(fetched(&net, 1).1.len(), 2);
+        assert_eq!(net.nodes[&1].engine.wake_at(), None);
+    }
+
+    /// A folder that opens with a cutoff asks for nothing that it does not keep, not even once.
+    #[test]
+    fn a_start_with_a_cutoff_fetches_only_what_is_kept() {
+        let mut net = Net::new(&writers(2), &[0, 1]);
+        for (day, text) in [(0, "1"), (10, "2"), (100, "3")] {
+            write_at(&mut net, 0, day, put("a.md", text));
+        }
+        net.connect(1, 0, 1);
+        net.run();
+        assert_eq!(fetched(&net, 1).1.len(), 2);
+
+        let mut net2 = Net::new(&writers(2), &[]);
+        net2.restart(0, net.disk(0));
+        let disk = net.disk(1);
+        let mut node = Node::new(1, disk.clone());
+        let engine = Engine::new(disk.load(), disk.files.clone(), disk, key(1));
+        node.engine = engine.with_cutoff(Some(NOON + 50 * DAY));
+        net2.nodes.insert(1, node);
+        net2.connect(1, 0, 1);
+        net2.run();
+        net2.step(1, NOON as u64, Event::Tick);
+        assert_eq!(fetched(&net2, 1), (vec![content("3")], vec![content("2")]));
+    }
+
+    #[test]
+    fn purged_content_is_never_fetched_and_not_here() {
+        let mut net = Net::new(&writers(2), &[0, 1]);
+        let secret = net.write(0, put("a.md", "secret"));
+        net.write(0, put("a.md", "clean"));
+        net.connect(1, 0, 1);
+        net.run();
+        assert_eq!(fetched(&net, 1).1, [content("secret")]);
+        net.step(1, 0, Event::Fetched(content("secret"), Fetched::All));
+        assert!(net.nodes[&1].engine.has(&content("secret")));
+
+        let purge = OpKind::Purge {
+            path: path("a.md"),
+            of: secret,
+            content: content("secret"),
+        };
+        let node = net.nodes.get_mut(&0).unwrap();
+        let (_, effects) = node
+            .engine
+            .write(NOON, local_write(0, purge, Vec::new()))
+            .unwrap();
+        net.act(0, effects);
+        net.run();
+        net.agree(&[0, 1]);
+        let node = &net.nodes[&1];
+        assert!(!node.engine.has(&content("secret")));
+        // The tombstone is the latest change, with the version that it purged.
+        let history = node.state().history(&path("a.md"));
+        assert!(matches!(history[0].op.kind, OpKind::Purge { .. }));
+        assert_eq!(history[0].version.id, history[2].version.id);
+        assert!(node.engine.is_collected(history[2].version));
+        assert!(!node.engine.is_collected(history[1].version));
+        // Not after a start either, nor when it is kept for ever.
+        let mut net2 = Net::new(&writers(2), &[]);
+        net2.restart(1, net.disk(1));
+        net2.ends.insert(Link(2), [1, 0]);
+        net2.step(1, 0, Event::Up(Link(2), key(0).id()));
+        net2.step(1, 0, Event::Msg(Link(2), Msg::Have(BTreeMap::new())));
+        cutoff(&mut net2, 1, None);
+        assert_eq!(fetched(&net2, 1), (vec![content("clean")], vec![]));
+    }
+}

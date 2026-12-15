@@ -1,6 +1,8 @@
 use std::{
+    collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -9,28 +11,80 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use iroh_blobs::{
     api::{ExportBaoError, blobs::BlobStatus},
-    store::fs::FsStore,
+    store::{
+        GcConfig, ProtectCb, ProtectOutcome,
+        fs::{FsStore, options::Options},
+    },
 };
 use mylla_core::{chunk::ContentError, id::Hash};
-use tokio::{task::spawn_blocking, time::sleep};
+use tokio::{
+    sync::oneshot,
+    task::spawn_blocking,
+    time::{Instant, sleep, timeout},
+};
 
-use super::{ContentStore, Disk, Result, StoreError, transfer};
+use super::{ContentStore, Disk, Gc, Planner, Result, StoreError, transfer};
+
+/// How often iroh-blobs offers to collect garbage. It deletes only when [`IrohStore::retain`] has
+/// asked it to, and says what to keep.
+const TICK: Duration = Duration::from_secs(1);
+/// How long a collection waits for imports to end, for iroh-blobs to offer, and for its deletion
+/// to end. It offers after each [`TICK`] and each deletion, unless it stopped after an error.
+const IMPORTS: Duration = Duration::from_secs(600);
+const OFFER: Duration = Duration::from_secs(30);
+const SWEEP: Duration = Duration::from_secs(600);
+
+/// The ids to keep, or `None` to delete nothing this time.
+type Answer = oneshot::Sender<Option<HashSet<iroh_blobs::Hash>>>;
+
+/// Between [`IrohStore::retain`] and the collection that iroh-blobs runs on its timer.
+#[derive(Default)]
+struct Turn {
+    /// A collection that waits for iroh-blobs to offer.
+    waiting: Option<oneshot::Sender<Answer>>,
+    /// A collection whose deletion runs. It is done when iroh-blobs offers again.
+    sweeping: Option<oneshot::Sender<()>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A content store on disk.
 ///
-/// Nothing is ever deleted: garbage collection stays off until we can tell it what is live (D19).
+/// iroh-blobs deletes only in its own garbage collection, on a timer, and asks what to keep just
+/// before it deletes the rest (D19). So the timer runs, and each time, iroh-blobs deletes nothing
+/// unless a [`retain`](ContentStore::retain) waits for its turn.
 pub struct IrohStore {
     blobs: FsStore,
     dir: PathBuf,
+    gc: Gc,
+    turn: Arc<Mutex<Turn>>,
+    /// One collection at a time.
+    collecting: tokio::sync::Mutex<()>,
 }
 
 impl IrohStore {
     /// Opens the store in `dir`, and creates it if needed.
     pub async fn open(dir: &Path) -> Result<Self> {
-        let blobs = FsStore::load(dir).await.map_err(backend)?;
+        let turn = Arc::new(Mutex::new(Turn::default()));
+        let offered = turn.clone();
+        let protect: ProtectCb = Arc::new(move |live| {
+            let turn = offered.clone();
+            Box::pin(async move { offer(&turn, live).await })
+        });
+        let mut options = Options::new(dir);
+        options.gc = Some(GcConfig {
+            interval: TICK,
+            add_protected: Some(protect),
+        });
+        let blobs = FsStore::load_with_opts(dir.join("blobs.db"), options).await;
         Ok(Self {
-            blobs,
+            blobs: blobs.map_err(backend)?,
             dir: dir.to_owned(),
+            gc: Gc::default(),
+            turn,
+            collecting: tokio::sync::Mutex::default(),
         })
     }
 
@@ -70,17 +124,44 @@ impl IrohStore {
     }
 }
 
+/// What iroh-blobs runs before each of its deletions. Says done to the collection whose deletion
+/// came before, and lets one that waits say what to keep.
+async fn offer(turn: &Mutex<Turn>, live: &mut HashSet<iroh_blobs::Hash>) -> ProtectOutcome {
+    let (sweeping, waiting) = {
+        let mut turn = lock(turn);
+        (turn.sweeping.take(), turn.waiting.take())
+    };
+    if let Some(done) = sweeping {
+        let _ = done.send(());
+    }
+    let Some(waiting) = waiting else {
+        return ProtectOutcome::Abort;
+    };
+    let (answer, keep) = oneshot::channel();
+    if waiting.send(answer).is_err() {
+        return ProtectOutcome::Abort;
+    }
+    match keep.await {
+        Ok(Some(keep)) => {
+            live.extend(keep);
+            ProtectOutcome::Continue
+        }
+        _ => ProtectOutcome::Abort,
+    }
+}
+
 #[async_trait]
 impl ContentStore for IrohStore {
     async fn put(&self, blob: Bytes) -> Result<Hash> {
+        let _storing = self.gc.storing().await;
         let (id, len) = (Hash::of(&blob), blob.len() as u64);
         // Not `has`: a damaged blob still counts as complete, and storing it again repairs it.
         let found = self.get(id, len).await;
         if let Ok(Some(_)) = found {
             return Ok(id);
         }
-        // Without garbage collection, the blob stays when this temporary tag goes. A permanent tag
-        // for each blob would only fill the database.
+        // The blob stays when this temporary tag goes, until a collection that does not keep it. A
+        // permanent tag for each blob would only fill the database.
         let _ = self
             .blobs
             .add_bytes(blob)
@@ -128,11 +209,59 @@ impl ContentStore for IrohStore {
 
     async fn serve(&self, to: SendStream, from: RecvStream) -> Result<()> {
         let request = transfer::Request::read(from).await?;
-        match self.has(request.id()).await? {
+        let id = request.id();
+        match !self.gc.refuses(id) && self.has(id).await? {
             true => request.answer(to, &self.blobs).await,
             // To end the stream here means that there is no such blob. iroh-blobs would call it an
             // internal error.
             false => Ok(()),
+        }
+    }
+
+    fn gc(&self) -> Option<&Gc> {
+        Some(&self.gc)
+    }
+
+    async fn retain(&self, planner: Planner) -> Result<()> {
+        let _one = self.collecting.lock().await;
+        let deadline = Instant::now() + IMPORTS;
+        loop {
+            let (waiting, offered) = oneshot::channel();
+            lock(&self.turn).waiting = Some(waiting);
+            let Ok(Ok(answer)) = timeout(OFFER, offered).await else {
+                return Err(StoreError::Collect(
+                    "iroh-blobs has stopped its collections",
+                ));
+            };
+            let Some(collection) = self.gc.begin().await else {
+                let _ = answer.send(None);
+                if Instant::now() > deadline {
+                    return Err(StoreError::Collect("imports did not end"));
+                }
+                continue;
+            };
+            let live = match self.gc.plan(self, planner).await {
+                Ok(live) => live,
+                Err(error) => {
+                    let _ = answer.send(None);
+                    return Err(error);
+                }
+            };
+            let (sweeping, swept) = oneshot::channel();
+            lock(&self.turn).sweeping = Some(sweeping);
+            let live = live.into_iter().map(|id| iroh_blobs::Hash::from(id.0));
+            if answer.send(Some(live.collect())).is_err() {
+                lock(&self.turn).sweeping = None;
+                return Err(StoreError::Collect(
+                    "iroh-blobs has stopped its collections",
+                ));
+            }
+            let swept = timeout(SWEEP, swept).await;
+            drop(collection);
+            return match swept {
+                Ok(Ok(())) => Ok(()),
+                _ => Err(StoreError::Collect("the deletion did not end")),
+            };
         }
     }
 }

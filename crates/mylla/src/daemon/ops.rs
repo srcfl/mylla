@@ -18,7 +18,7 @@ use mylla_core::{
     merge::MAX_TEXT,
     op::{Author, Op, OpKind, Precision},
     path::RelPath,
-    state::{DraftError, FolderState, LocalWrite, LogEntry as Entry},
+    state::{DraftError, FolderState, LocalWrite, LogEntry as Entry, Version},
 };
 use tokio::{
     sync::mpsc,
@@ -31,8 +31,8 @@ use super::{Daemon, Open, lock};
 use crate::{
     api::types::{
         BlameLine, BlameReply, BlameRequest, Caller, DiffReply, DiffRequest, Encoding, ListEntry,
-        ListReply, LogEntry, LogReply, Outcome, ReadReply, ReadRequest, RestoreRequest, Target,
-        WriteReply, WriteRequest,
+        ListReply, LogEntry, LogReply, Outcome, PurgeReply, PurgeRequest, ReadReply, ReadRequest,
+        RestoreRequest, Target, WriteReply, WriteRequest,
     },
     fs,
     index::Index,
@@ -157,6 +157,7 @@ impl From<SyncError> for ApiError {
         match error {
             SyncError::Draft(error) => error.into(),
             SyncError::NotThere => Self::new("unavailable", error.to_string()),
+            SyncError::Purged => Self::new("gone", error.to_string()),
             SyncError::Closed => {
                 Self::new("unavailable", "the folder is closed; restart the daemon")
             }
@@ -173,6 +174,7 @@ impl From<DraftError> for ApiError {
                 Self::invalid(error.to_string())
             }
             DraftError::Behind | DraftError::Forked => Self::new("unavailable", error.to_string()),
+            DraftError::Purged => Self::new("gone", error.to_string()),
         }
     }
 }
@@ -250,10 +252,20 @@ fn kind(op: &Op) -> &'static str {
         OpKind::Move { .. } => "move",
         OpKind::Restore { .. } => "restore",
         OpKind::Merge { .. } => "merge",
+        OpKind::Purge { .. } => "purge",
     }
 }
 
-fn entry(entry: &Entry, n: Option<String>) -> LogEntry {
+/// Why this device cannot show a version, if it cannot (spec §4.8).
+fn gone(engine: &Engine<Index>, version: &Version) -> Option<&'static str> {
+    let content = version.content.as_ref()?;
+    match engine.state().is_purged(content) {
+        true => Some("purged"),
+        false => engine.is_collected(version).then_some("collected"),
+    }
+}
+
+fn entry(entry: &Entry, n: Option<String>, gone: Option<&str>) -> LogEntry {
     let op = entry.op;
     let from = match &op.kind {
         OpKind::Move { from, .. } => Some(from.as_str().to_owned()),
@@ -278,23 +290,28 @@ fn entry(entry: &Entry, n: Option<String>) -> LogEntry {
         why: op.why.clone(),
         reference: op.reference.clone(),
         wall_ms: op.wall_ms,
+        gone: gone.map(Into::into),
     }
 }
 
 /// The history of a path, latest first, each with the number of its version: `v1` is the oldest.
 /// Ops that made the same version, as devices that did the same merge, have the same number.
+/// A purge has the number of the version that it purged.
 fn numbered<'a>(state: &'a FolderState, path: &RelPath) -> Vec<(String, Entry<'a>)> {
     let entries = state.history(path);
     let versions: BTreeSet<_> = entries.iter().map(|e| e.version.id).collect();
     let mut numbers = BTreeMap::new();
     let mut next = versions.len();
-    let numbered = entries.into_iter().map(|e| {
-        let n = *numbers.entry(e.version.id).or_insert_with(|| {
+    let made = entries.iter().filter(|e| e.op.kind.purged().is_none());
+    for entry in made {
+        numbers.entry(entry.version.id).or_insert_with(|| {
             next -= 1;
             next + 1
         });
-        (format!("v{n}"), e)
-    });
+    }
+    let numbered = entries
+        .into_iter()
+        .map(|e| (format!("v{}", numbers[&e.version.id]), e));
     numbered.collect()
 }
 
@@ -672,14 +689,29 @@ impl Daemon {
             let state = engine.state();
             let (path, seen) = seen_at(state, &at);
             let entries = numbered(state, &path);
-            let (_, entry) = find(&entries, &wanted)?;
+            let (n, entry) = find(&entries, &wanted)?;
             let content = entry.version.content.ok_or_else(|| {
                 ApiError::invalid("that version is a deletion; delete the file instead")
             })?;
-            Ok::<_, ApiError>((path, entry.id, content, seen))
+            let gone = gone(engine, entry.version).map(|gone| (n.clone(), gone));
+            Ok::<_, ApiError>((path, entry.id, content, seen, gone))
         });
-        let (path, of, content, seen) = found.await??;
+        let (path, of, content, seen, gone) = found.await??;
         Self::refuse_ignored(&open, &[&name, &path]).await?;
+        // The content must be here before a file shows it again.
+        if let Some((n, gone)) = gone {
+            let what = format!("{}@{n}", path.as_str());
+            if gone == "purged" {
+                return Err(self.gone(&open, &what, gone));
+            }
+            match open.folder.repair(&content).await {
+                Ok(()) => {}
+                Err(SyncError::NotThere | SyncError::Purged) => {
+                    return Err(self.gone(&open, &what, gone));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         let write = LocalWrite {
             kind: OpKind::Restore {
                 path: path.clone(),
@@ -697,6 +729,84 @@ impl Daemon {
         self.finish_write(&open, session, &name, path, write).await
     }
 
+    /// Deletes the content of an old version on every device, for good (spec §4.8).
+    pub async fn purge(&self, request: PurgeRequest) -> Result<PurgeReply, ApiError> {
+        let (open, name) = self.locate(&request.target)?;
+        if open.genesis.owner != self.device() {
+            return Err(ApiError::new(
+                "forbidden",
+                "only the folder's owner can purge content, and this device is not it",
+            ));
+        }
+        if !request.force {
+            refuse_secrets(None, request.why.iter().cloned().collect()).await?;
+        }
+        let wanted = request.version.clone();
+        let found = open.folder.view(move |engine| {
+            let state = engine.state();
+            let (path, _) = seen_at(state, &name);
+            let entries = numbered(state, &path);
+            let (n, entry) = find(&entries, &wanted)?;
+            let version = entry.version;
+            let content = version.content.ok_or_else(|| {
+                ApiError::invalid(format!("{n} is a deletion, which has no content"))
+            })?;
+            if state.is_purged(&content) {
+                return Err(ApiError::conflict(format!("{n} is purged already")));
+            }
+            if state.is_shown(&content) {
+                return Err(ApiError::conflict(format!(
+                    "a file shows what {n} has now; change or delete it first"
+                )));
+            }
+            // An op that put the content there, as a purge must name.
+            let put = |op: &Op| {
+                op.kind
+                    .results()
+                    .any(|r| r == (&version.path, Some(&content)))
+            };
+            let of = entries
+                .iter()
+                .find(|(_, e)| e.version.id == version.id && put(e.op))
+                .map(|(_, e)| e.id);
+            let of = of.ok_or_else(|| ApiError::internal("no op made the version"))?;
+            Ok((version.path.clone(), of, content, version.id))
+        });
+        let (path, of, content, version) = found.await??;
+        let session = session(&request.caller);
+        let write = LocalWrite {
+            kind: OpKind::Purge {
+                path: path.clone(),
+                of,
+                content,
+            },
+            base: Vec::new(),
+            author: self.author(&request.caller, session.as_deref()),
+            precision: Precision::Exact,
+            why: request.why.clone(),
+            reference: None,
+        };
+        let op = open.folder.write(write).await?;
+        Ok(PurgeReply {
+            path: path.as_str().to_owned(),
+            op: op.to_string(),
+            version: version.to_string(),
+        })
+    }
+
+    /// Why a version cannot be shown, as [`gone`] says, for a caller.
+    fn gone(&self, open: &Open, what: &str, gone: &str) -> ApiError {
+        let message = match gone {
+            "purged" => format!("the folder's owner purged {what}; its content is gone for good"),
+            _ => format!(
+                "{what} was replaced more than {} days ago, so devices no longer keep it, and no \
+                 connected device has it",
+                self.retention_days(open)
+            ),
+        };
+        ApiError::new("gone", message)
+    }
+
     pub async fn log(&self, target: Target) -> Result<LogReply, ApiError> {
         let (open, name) = self.locate(&target)?;
         let entries = open.folder.view(move |engine| {
@@ -705,7 +815,7 @@ impl Daemon {
             let entries = numbered(state, &path);
             let entries: Vec<_> = entries
                 .iter()
-                .map(|(n, e)| entry(e, Some(n.clone())))
+                .map(|(n, e)| entry(e, Some(n.clone()), gone(engine, e.version)))
                 .collect();
             (path, entries, hex_versions(&seen))
         });
@@ -770,27 +880,35 @@ impl Daemon {
                     .max_by_key(|v| v.order)
                     .map(|v| v.id),
             };
-            let content = |id: &VersionId| state.version(id).and_then(|v| v.content);
-            Ok::<_, ApiError>((
-                path,
-                from.map(|id| (label(&id), content(&id))),
-                (label(&to), to_version.content),
-            ))
+            let side = |id: &VersionId| {
+                let version = state.version(id).expect("found in the history");
+                (label(id), version.content, gone(engine, version))
+            };
+            Ok::<_, ApiError>((path, from.as_ref().map(side), side(&to)))
         });
-        let (path, from, (to_label, to_content)) = found.await??;
-        let read = async |content: Option<Content>| -> Result<Option<Bytes>, ApiError> {
-            match content {
-                None => Ok(Some(Bytes::new())),
-                Some(content) if content.size >= MAX_TEXT => Ok(None),
-                Some(content) => Ok(Some(open.folder.read(&content, MAX_TEXT).await?)),
+        let (path, from, (to_label, to_content, to_gone)) = found.await??;
+        let read = async |label: &str, content: Option<Content>, gone: Option<&str>| {
+            let what = || format!("{}@{label}", path.as_str());
+            match (content, gone) {
+                (None, _) => Ok(Some(Bytes::new())),
+                // Its blobs may still be here, until the next collection.
+                (Some(_), Some(gone @ "purged")) => Err(self.gone(&open, &what(), gone)),
+                (Some(content), _) if content.size >= MAX_TEXT => Ok(None),
+                (Some(content), gone) => match (open.folder.read(&content, MAX_TEXT).await, gone) {
+                    (Ok(bytes), _) => Ok(Some(bytes)),
+                    (Err(SyncError::NotThere | SyncError::Purged), Some(gone)) => {
+                        Err(self.gone(&open, &what(), gone))
+                    }
+                    (Err(error), _) => Err(ApiError::from(error)),
+                },
             }
         };
         let old = match &from {
-            Some((_, content)) => read(*content).await?,
+            Some((label, content, gone)) => read(label, *content, *gone).await?,
             None => Some(Bytes::new()),
         };
-        let new = read(to_content).await?;
-        let from_label = from.map(|(label, _)| label);
+        let new = read(&to_label, to_content, to_gone).await?;
+        let from_label = from.map(|(label, _, _)| label);
         let names = (
             format!(
                 "{}@{}",
@@ -828,6 +946,14 @@ impl Daemon {
                 (None, Some(shown)) => shown.versions[0],
                 (None, None) => return Err(ApiError::not_found("there is no such file")),
             };
+            let purged = state.version(&target).and_then(|v| v.content);
+            if purged.is_some_and(|content| state.is_purged(&content)) {
+                let found = entries.iter().find(|(_, e)| e.version.id == target);
+                let n = found.map_or("that version", |(n, _)| n.as_str());
+                let message =
+                    format!("the folder's owner purged {n}; its content is gone for good");
+                return Err(ApiError::new("gone", message));
+            }
             Ok((path, target, versions_to_blame(state, &entries)))
         });
         let (path, target, versions) = found.await??;
@@ -1014,7 +1140,9 @@ fn versions_to_blame(state: &FolderState, entries: &[(String, Entry)]) -> ToBlam
             person: op.author.person.clone(),
             session: op.author.session.clone(),
         };
-        versions.insert(entry.version.id, (parents, entry.version.content, who));
+        // What was purged is not read, though it may be here until the next collection.
+        let content = entry.version.content.filter(|c| !state.is_purged(c));
+        versions.insert(entry.version.id, (parents, content, who));
     }
     versions
 }
@@ -1056,7 +1184,7 @@ fn new_ops(
     }
     let entries = new.into_keys().filter_map(|(_, id)| {
         let found = state.entry(&id)?;
-        Some(entry(&found, None))
+        Some(entry(&found, None, None))
     });
     (entries.collect(), seen)
 }

@@ -149,6 +149,8 @@ struct Shared {
     /// Versions that did not fit on the disk, and were not all here. Until they fit, or until the
     /// next start, they are not looked at again: each try would cost as much as the first.
     not_here: std::sync::Mutex<BTreeSet<Content>>,
+    /// How many contents were purged. Changes when the owner purges one (spec §4.8).
+    purges: watch::Sender<usize>,
     cancel: CancellationToken,
 }
 
@@ -193,19 +195,24 @@ pub(crate) struct Now {
 }
 
 impl Folder {
+    /// Opens a folder that keeps the content that was replaced at `cutoff` or later (see
+    /// [`Engine::set_cutoff`]).
     pub(super) async fn open(
         index: Index,
         store: Arc<dyn ContentStore>,
         mut context: Context,
+        cutoff: Option<i64>,
     ) -> Result<Self, SyncError> {
         context.cancel = context.cancel.child_token();
         let key = context.key.clone();
         let load = move || {
             let (state, files) = (index.load()?, index.files()?);
-            Ok::<_, IndexError>(Engine::new(state, files, index, key))
+            let engine = Engine::new(state, files, index, key);
+            Ok::<_, IndexError>(engine.with_cutoff(cutoff))
         };
         let engine = context.tasks.spawn_blocking(load).await;
         let engine = engine.map_err(|_| SyncError::Closed)??;
+        let purged = engine.state().purged().len();
         let (commands, inbox) = mpsc::channel(COMMANDS);
         let (found, found_rx) = Inbox::new();
         let folder = Self(Arc::new(Shared {
@@ -223,6 +230,7 @@ impl Folder {
             found_rx: std::sync::Mutex::new(Some(found_rx)),
             coming: fetch::Coming::default(),
             not_here: std::sync::Mutex::default(),
+            purges: watch::Sender::new(purged),
             cancel: context.cancel.clone(),
         }));
         let driver = Driver {
@@ -261,6 +269,11 @@ impl Folder {
     /// Changes whenever there may be something new to [`view`](Self::view).
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.0.changes.subscribe()
+    }
+
+    /// The number of purged contents, which changes when the owner purges one.
+    pub fn purges(&self) -> watch::Receiver<usize> {
+        self.0.purges.subscribe()
     }
 
     /// Reads something from the engine, between two steps of it. Keep it short: until it is done,
@@ -431,6 +444,14 @@ impl Folder {
     /// 20 seconds. A file that does not fit on the disk of the store fails with
     /// [`NoRoom`](StoreError::NoRoom), unless all of it is here.
     pub async fn repair(&self, content: &Content) -> Result<(), SyncError> {
+        // It must not come back (spec §4.8).
+        let it = *content;
+        if self
+            .view(move |engine| engine.state().is_purged(&it))
+            .await?
+        {
+            return Err(SyncError::Purged);
+        }
         let writers = BTreeSet::new();
         let fetched = self.fetch(content, true, Priority::Asked, &writers);
         match fetched.await? {
@@ -602,6 +623,7 @@ impl Driver {
                 error!(folder = %self.folder.id(), %error, "the folder is closed");
                 break;
             }
+            self.count_purges();
         }
     }
 
@@ -678,6 +700,16 @@ impl Driver {
                 Ok(())
             }
         }
+    }
+
+    /// Tells the folder of new purges.
+    fn count_purges(&self) {
+        let count = self.engine.state().purged().len();
+        self.folder.0.purges.send_if_modified(|before| {
+            let has_changed = *before != count;
+            *before = count;
+            has_changed
+        });
     }
 
     fn step(&mut self, event: Event) -> Result<(), IndexError> {

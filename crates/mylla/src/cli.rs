@@ -22,8 +22,8 @@ use crate::{
         mcp::Mcp,
         types::{
             BlameRequest, Caller, CeremonyReply, DiffRequest, FolderStatus, JoinRequest, LogEntry,
-            Outcome, PairAcceptRequest, PairOfferRequest, RemoveRequest, RestoreRequest,
-            ShareRequest, Target,
+            Outcome, PairAcceptRequest, PairOfferRequest, PurgeRequest, RemoveRequest,
+            RestoreRequest, ShareRequest, Target,
         },
     },
     config,
@@ -117,6 +117,19 @@ enum Command {
         #[arg(long)]
         folder: Option<String>,
         /// Restore even if the reason looks like it has a secret in it.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Deletes the content of an old version on every device, for good: `mylla purge
+    /// notes.md@v3`. For a secret that was written by mistake. Only the folder's owner can, and only
+    /// for a version that no file shows. The history keeps that it was purged, and by whom.
+    Purge {
+        target: String,
+        #[arg(long)]
+        why: Option<String>,
+        #[arg(long)]
+        folder: Option<String>,
+        /// Purge even if the reason looks like it has a secret in it.
         #[arg(long)]
         force: bool,
     },
@@ -428,6 +441,32 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     text.push_str(&format!("  conflict copy: {}\n", shown(copy)));
                 }
                 text
+            })
+        }
+        Command::Purge {
+            target: text,
+            why,
+            folder,
+            force,
+        } => {
+            let Some((path, version)) = text.rsplit_once('@') else {
+                bail!("say which version: mylla purge <path>@<version>, such as notes.md@v3");
+            };
+            let request = PurgeRequest {
+                target: target(folder, path)?,
+                caller: cli_caller(),
+                version: version.into(),
+                why,
+                force,
+            };
+            let reply = client()?.purge(&request).await?;
+            print.out(&reply, || {
+                format!(
+                    "Purged {}@{}: each device deletes its content when it hears of it, and none \
+                     sends it again.\n",
+                    shown(&reply.path),
+                    shown(version)
+                )
             })
         }
     }
@@ -768,6 +807,11 @@ fn log_line(entry: &LogEntry) -> String {
     }
     if !entry.counts {
         text.push_str(", does not count");
+    }
+    match entry.gone.as_deref() {
+        Some("purged") => text.push_str(", content purged"),
+        Some(_) => text.push_str(", content too old to keep"),
+        None => {}
     }
     if let Some(from) = &entry.from {
         text.push_str(&format!("  from {}", shown(from)));

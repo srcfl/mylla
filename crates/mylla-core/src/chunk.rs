@@ -314,6 +314,15 @@ impl Walk {
         }
     }
 
+    /// Goes on without the node that [`next_part`](Self::next_part) asked for, and without what is
+    /// below it, for good: unlike [`skip`](Self::skip), it does not come back to it.
+    pub fn leave(&mut self) {
+        match self.todo.pop() {
+            Some(Todo::Node(..)) => {}
+            _ => panic!("`next_part` asked for no node"),
+        }
+    }
+
     /// Goes through the nodes that were skipped first, once they are here.
     pub fn resume(&mut self) {
         let skipped = std::mem::take(&mut self.skipped).into_iter().rev();

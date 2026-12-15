@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use super::{peers::Peers, wire};
-use crate::store::{ContentStore, Result, StoreError, next_missing, request_and_listen};
+use crate::store::{ContentStore, Gc, Result, StoreError, next_missing, request_and_listen};
 
 /// How many blobs to ask one device for at a time, for one file. Most are 64 KiB, so this is enough
 /// for a fast line with a long way to go.
@@ -421,10 +421,21 @@ async fn fetch_in_windows<T>(
     window: usize,
 ) -> Result<Fetched> {
     let (mut walk, mut result) = (Walk::new(content)?, Fetched::Nothing);
+    let mut since = store.gc().map(Gc::epoch);
     loop {
         let mut parts = next_missing(store, &mut walk, window, repair).await?;
         if parts.is_empty() {
-            return Ok(Fetched::All);
+            // A collection may have deleted a blob that was here when the walk went past it, if
+            // it did not know yet that this file was kept. Then the walk goes again.
+            match (store.gc(), since) {
+                (Some(gc), Some(then)) if !gc.is_quiet_since(then) => {
+                    gc.settled().await;
+                    since = Some(gc.epoch());
+                    walk = Walk::new(content)?;
+                    continue;
+                }
+                _ => return Ok(Fetched::All),
+            }
         }
         while !parts.is_empty() {
             let rest = get_blobs(store, coming, &parts, priority, &mut ready, &sources);
@@ -736,7 +747,12 @@ fn again(workers: &mut [Worker], job: usize, asked: u64) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{
+        collections::BTreeSet,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use futures_util::FutureExt;
 
     use tokio::time::{Instant, sleep};
 
@@ -953,6 +969,83 @@ mod tests {
                 assert!(store.has(Hash::of(chunk)).await.unwrap(), "{window}");
             }
         }
+    }
+
+    /// A collection that does not know of a file yet deletes the blobs of it that were here as
+    /// those of an older version, though the fetch went past them. The fetch looks again, and
+    /// gets them too.
+    #[tokio::test(start_paused = true)]
+    async fn a_collection_during_a_fetch_takes_nothing_from_it() {
+        struct Collecting {
+            other: Other,
+            store: Arc<MemStore>,
+            chunks: BTreeSet<Hash>,
+            collected: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl Source for Collecting {
+            fn requests(&self) -> &Arc<Requests> {
+                self.other.requests()
+            }
+
+            fn priority(&self) -> Priority {
+                self.other.priority()
+            }
+
+            async fn blob(&self, id: Hash, max: u64) -> Result<Option<Bytes>> {
+                if self.chunks.contains(&id) && !self.collected.swap(true, Ordering::Relaxed) {
+                    let plan = Box::new(|| async { Ok(crate::store::Plan::default()) }.boxed());
+                    self.store.retain(plan).await?;
+                }
+                self.other.blob(id, max).await
+            }
+        }
+
+        let mut file = vec![0; 3_000_000];
+        blake3::Hasher::new().finalize_xof().fill(&mut file);
+        let whole = MemStore::default();
+        let content = whole.import(Box::new(std::io::Cursor::new(file.clone())), false);
+        let content = content.await.unwrap();
+        let (other, store) = (Other::new(10), Arc::new(MemStore::default()));
+        let (mut walk, mut chunks) = (Walk::new(&content).unwrap(), BTreeSet::new());
+        while let Some(part) = walk.next_part() {
+            let blob = whole.get(part.id(), u64::MAX).await.unwrap().unwrap();
+            other.has(std::slice::from_ref(&blob)).await;
+            match part {
+                Part::Node(_) => walk.enter(blob).unwrap(),
+                // Half of the chunks are here, but no file that the store keeps has them.
+                Part::Chunk(id) if chunks.len() % 2 == 0 => {
+                    store.put(blob).await.unwrap();
+                    chunks.insert(id);
+                }
+                Part::Chunk(id) => drop(chunks.insert(id)),
+            }
+        }
+        let collecting = Arc::new(Collecting {
+            other,
+            store: store.clone(),
+            chunks,
+            collected: false.into(),
+        });
+        let ready = watch::channel(vec![collecting.clone()]).1;
+        let sources = |all: &Vec<Arc<Collecting>>| -> Vec<Arc<dyn Source>> {
+            all.iter().map(|c| c.clone() as Arc<dyn Source>).collect()
+        };
+        let coming = Coming::default();
+        let fetched = fetch_in_windows(
+            &*store,
+            &coming,
+            &content,
+            false,
+            Priority::Small,
+            ready,
+            sources,
+            8,
+        );
+        assert_eq!(fetched.await.unwrap(), Fetched::All);
+        assert!(collecting.collected.load(Ordering::Relaxed));
+        assert_eq!(store.read(&content, u64::MAX).await.unwrap(), file);
     }
 
     /// Spec §7: what files have in common comes once, also when they are fetched at the same time.

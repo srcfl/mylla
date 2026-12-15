@@ -33,8 +33,9 @@ use tokio_util::sync::CancellationToken;
 pub use self::client::{Client, ClientError};
 use self::types::{
     BlameRequest, CeremonyRequest, DiffRequest, ErrorBody, ErrorReply, JoinRequest,
-    PairAcceptRequest, PairAnswerRequest, PairNextRequest, PairOfferRequest, ReadRequest,
-    RegisterRequest, RemoveRequest, RestoreRequest, ShareRequest, Target, WriteRequest,
+    PairAcceptRequest, PairAnswerRequest, PairNextRequest, PairOfferRequest, PurgeRequest,
+    ReadRequest, RegisterRequest, RemoveRequest, RestoreRequest, ShareRequest, Target,
+    WriteRequest,
 };
 use crate::daemon::{ApiError, Daemon};
 
@@ -46,6 +47,7 @@ impl IntoResponse for ApiError {
         let status = match self.code {
             "invalid" | "secret_in_text" | "ignored" => StatusCode::BAD_REQUEST,
             "not_found" => StatusCode::NOT_FOUND,
+            "gone" => StatusCode::GONE,
             "conflict" | "not_empty" | "last_passkey" => StatusCode::CONFLICT,
             "forbidden" | "sign_in" => StatusCode::FORBIDDEN,
             "unavailable" | "paused" | "waiting" => StatusCode::SERVICE_UNAVAILABLE,
@@ -74,6 +76,7 @@ pub fn router(daemon: Daemon, stop: CancellationToken) -> Router {
         .route("/v0/read", post(read))
         .route("/v0/write", post(write))
         .route("/v0/restore", post(restore))
+        .route("/v0/purge", post(purge))
         .route("/v0/log", post(log))
         .route("/v0/why", post(why))
         .route("/v0/diff", post(diff))
@@ -165,6 +168,13 @@ async fn write(
     Json(r): Json<WriteRequest>,
 ) -> Reply<types::WriteReply> {
     Ok(Json(daemon.write(r).await?))
+}
+
+async fn purge(
+    State(daemon): State<Daemon>,
+    Json(r): Json<PurgeRequest>,
+) -> Reply<types::PurgeReply> {
+    Ok(Json(daemon.purge(r).await?))
 }
 
 async fn restore(

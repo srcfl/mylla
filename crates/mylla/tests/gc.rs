@@ -1,0 +1,387 @@
+//! Garbage collection in every content store (spec §4.8).
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{self, Read},
+    path::Path,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::FutureExt;
+use iroh::endpoint::{RecvStream, SendStream};
+use mylla::store::{self, ContentStore, Disk, Gc, IrohStore, MemStore, Plan, Planner, StoreError};
+use mylla_core::{
+    chunk::{Content, Part, Walk},
+    id::Hash,
+};
+use tempfile::TempDir;
+
+fn noise(seed: &str, len: usize) -> Vec<u8> {
+    let mut data = vec![0; len];
+    blake3::Hasher::new()
+        .update(seed.as_bytes())
+        .finalize_xof()
+        .fill(&mut data);
+    data
+}
+
+async fn stores() -> (TempDir, [Arc<dyn ContentStore>; 2]) {
+    let dir = tempfile::tempdir().unwrap();
+    let iroh = IrohStore::open(dir.path()).await.unwrap();
+    (dir, [Arc::new(MemStore::default()), Arc::new(iroh)])
+}
+
+/// All blobs of a file.
+async fn blobs(store: &dyn ContentStore, content: &Content) -> Vec<Bytes> {
+    let (mut walk, mut blobs) = (Walk::new(content).unwrap(), Vec::new());
+    while let Some(part) = walk.next_part() {
+        let blob = store.get(part.id(), u64::MAX).await.unwrap().unwrap();
+        if let Part::Node(_) = part {
+            walk.enter(blob.clone()).unwrap();
+        }
+        blobs.push(blob);
+    }
+    blobs
+}
+
+/// Stores a file the way a fetch does, one blob at a time, so that no import keeps it.
+async fn fetched(store: &dyn ContentStore, data: &[u8]) -> Content {
+    let other = MemStore::default();
+    let content = other
+        .import(Box::new(io::Cursor::new(data.to_vec())), false)
+        .await
+        .unwrap();
+    for blob in blobs(&other, &content).await {
+        store.put(blob).await.unwrap();
+    }
+    content
+}
+
+fn plan(keep: &[Content], purged: &[Content]) -> Planner {
+    let plan = Plan {
+        keep: keep.iter().copied().collect(),
+        purged: purged.iter().copied().collect(),
+    };
+    Box::new(move || async move { Ok(plan) }.boxed())
+}
+
+/// How many of a file's blobs are here.
+async fn here(store: &dyn ContentStore, of: &[Bytes]) -> usize {
+    let mut count = 0;
+    for blob in of {
+        count += usize::from(store.has(Hash::of(blob)).await.unwrap());
+    }
+    count
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_keeps_what_the_plan_names_and_deletes_the_rest() {
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let data = noise("kept", 3_000_000);
+        let mut edited = data.clone();
+        edited.insert(1_500_000, b'x');
+        let kept = fetched(&**store, &data).await;
+        let old = fetched(&**store, &edited).await;
+        let other = fetched(&**store, &noise("other", 1_000_000)).await;
+        let (old_blobs, other_blobs) = (blobs(&**store, &old).await, blobs(&**store, &other).await);
+        let kept_blobs: BTreeSet<_> = blobs(&**store, &kept).await.into_iter().collect();
+
+        store.retain(plan(&[kept], &[])).await.unwrap();
+        assert_eq!(store.read(&kept, u64::MAX).await.unwrap(), data);
+        assert_eq!(here(&**store, &other_blobs).await, 0);
+        // The old version shares most of its chunks with the one that stays.
+        let shared = old_blobs.iter().filter(|b| kept_blobs.contains(*b)).count();
+        assert!(shared > 10, "{shared} shared");
+        assert_eq!(here(&**store, &old_blobs).await, shared);
+        assert!(store.read(&old, u64::MAX).await.is_err());
+
+        // Nothing is kept for good: the next collection can take the rest.
+        store.retain(plan(&[], &[])).await.unwrap();
+        assert!(store.read(&kept, u64::MAX).await.is_err());
+        // And it comes again from a peer.
+        fetched(&**store, &data).await;
+        assert_eq!(store.read(&kept, u64::MAX).await.unwrap(), data);
+    }
+}
+
+/// An op names imported content only after the import, so it is kept for a while.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_just_imported_is_kept() {
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let data = noise("imported", 2_000_000);
+        let content = store
+            .import(Box::new(io::Cursor::new(data.clone())), true)
+            .await
+            .unwrap();
+        store.retain(plan(&[], &[])).await.unwrap();
+        assert_eq!(store.read(&content, u64::MAX).await.unwrap(), data);
+    }
+}
+
+/// What a failed import stored is named by no file, and the next collection frees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_import_leaves_nothing_after_a_collection() {
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk on fire"))
+        }
+    }
+    let (dir, stores) = stores().await;
+    for store in &stores {
+        let before = store.size().await.unwrap();
+        let source = Box::new(io::Cursor::new(noise("broken", 3_000_000)).chain(Broken));
+        let wasted = store.gc().unwrap().wasted();
+        let error = store.import(source, false).await.unwrap_err();
+        assert_eq!(error.to_string(), "disk on fire");
+        // Whoever collects hears of it.
+        tokio::time::timeout(Duration::from_secs(1), wasted)
+            .await
+            .unwrap();
+        assert!(store.size().await.unwrap() > before + 2_000_000);
+        store.retain(plan(&[], &[])).await.unwrap();
+        assert!(store.size().await.unwrap() < before + 100_000);
+    }
+    assert_eq!(fs::read_dir(dir.path().join("data")).unwrap().count(), 0);
+}
+
+/// A store whose disk holds `limit` bytes.
+struct Small {
+    inner: IrohStore,
+    limit: u64,
+}
+
+#[async_trait]
+impl ContentStore for Small {
+    async fn put(&self, blob: Bytes) -> store::Result<Hash> {
+        self.inner.put(blob).await
+    }
+
+    async fn get(&self, id: Hash, max: u64) -> store::Result<Option<Bytes>> {
+        self.inner.get(id, max).await
+    }
+
+    async fn has(&self, id: Hash) -> store::Result<bool> {
+        self.inner.has(id).await
+    }
+
+    async fn flush(&self) -> store::Result<()> {
+        self.inner.flush().await
+    }
+
+    async fn size(&self) -> store::Result<u64> {
+        self.inner.size().await
+    }
+
+    async fn disk(&self) -> store::Result<Option<Disk>> {
+        let free = self.limit.saturating_sub(self.inner.size().await?);
+        Ok(Some(Disk {
+            free,
+            size: self.limit,
+        }))
+    }
+
+    async fn serve(&self, to: SendStream, from: RecvStream) -> store::Result<()> {
+        self.inner.serve(to, from).await
+    }
+
+    fn gc(&self) -> Option<&Gc> {
+        self.inner.gc()
+    }
+
+    async fn retain(&self, planner: Planner) -> store::Result<()> {
+        self.inner.retain(planner).await
+    }
+}
+
+/// A file that does not fit stops its import when the disk is full, and what it stored goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_that_fills_the_disk_leaves_nothing_after_a_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Small {
+        inner: IrohStore::open(dir.path()).await.unwrap(),
+        limit: 25_000_000,
+    };
+    let before = store.size().await.unwrap();
+    let source = Box::new(io::Cursor::new(noise("large", 40_000_000)));
+    let error = store.import(source, false).await.unwrap_err();
+    assert!(matches!(error, StoreError::NoRoom(_)), "{error:?}");
+    assert!(store.size().await.unwrap() > before + 16_000_000);
+    store.retain(plan(&[], &[])).await.unwrap();
+    assert_eq!(fs::read_dir(dir.path().join("data")).unwrap().count(), 0);
+    // The database does not shrink, but it holds only nodes and small blobs.
+    assert!(store.size().await.unwrap() < before + 1_000_000);
+}
+
+/// Blobs of an import that runs are named by no file yet, so a collection waits for it to end.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collection_waits_for_an_import_that_runs() {
+    /// Sends what it gets, and ends when the sender goes.
+    struct Slow(mpsc::Receiver<Vec<u8>>, Vec<u8>);
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.1.is_empty() {
+                match self.0.recv() {
+                    Ok(more) => self.1 = more,
+                    Err(_) => return Ok(0),
+                }
+            }
+            let len = buf.len().min(self.1.len());
+            buf[..len].copy_from_slice(&self.1[..len]);
+            self.1.drain(..len);
+            Ok(len)
+        }
+    }
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let data = noise("slow", 4_000_000);
+        let (tx, rx) = mpsc::channel();
+        tx.send(data[..2_000_000].to_vec()).unwrap();
+        let importing = {
+            let store = store.clone();
+            tokio::spawn(async move { store.import(Box::new(Slow(rx, Vec::new())), false).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let collecting = {
+            let store = store.clone();
+            tokio::spawn(async move { store.retain(plan(&[], &[])).await })
+        };
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!collecting.is_finished());
+        tx.send(data[2_000_000..].to_vec()).unwrap();
+        drop(tx);
+        let content = importing.await.unwrap().unwrap();
+        collecting.await.unwrap().unwrap();
+        assert_eq!(store.read(&content, u64::MAX).await.unwrap(), data);
+    }
+}
+
+/// A purged file goes, but not what a file that stays has as well, and the store sends none of it
+/// until then.
+#[tokio::test(flavor = "multi_thread")]
+async fn purged_blobs_go_and_are_refused() {
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let secret = noise("secret", 2_000_000);
+        let mut clean = secret.clone();
+        clean.truncate(1_000_000);
+        let secret = fetched(&**store, &secret).await;
+        let clean = fetched(&**store, &clean).await;
+        let (secret_blobs, clean_blobs) = (
+            blobs(&**store, &secret).await,
+            blobs(&**store, &clean).await,
+        );
+        store.retain(plan(&[clean], &[secret])).await.unwrap();
+        let gc = store.gc().unwrap();
+        let (mut refused, mut shared) = (0, 0);
+        for blob in &secret_blobs {
+            let id = Hash::of(blob);
+            match clean_blobs.contains(blob) {
+                true => {
+                    shared += 1;
+                    assert!(!gc.refuses(id) && store.has(id).await.unwrap());
+                }
+                false => {
+                    refused += 1;
+                    assert!(gc.refuses(id) && !store.has(id).await.unwrap());
+                }
+            }
+        }
+        assert!(
+            refused > 10 && shared > 10,
+            "{refused} refused, {shared} shared"
+        );
+        assert!(gc.refuses(secret.tree));
+        // An import of it again is not kept either.
+        let data = noise("secret", 2_000_000);
+        let again = store
+            .import(Box::new(io::Cursor::new(data)), false)
+            .await
+            .unwrap();
+        assert_eq!(again, secret);
+        store.retain(plan(&[clean], &[secret])).await.unwrap();
+        assert_eq!(here(&**store, &secret_blobs).await, shared);
+    }
+}
+
+/// A tree that names one node over and over costs a collection one look at it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_named_many_times_is_marked_once() {
+    let store = MemStore::default();
+    let chunk = store.put(Bytes::from(vec![7; 20_000])).await.unwrap();
+    let mut below = chunk;
+    // Each level names the one below 32 times: 32^5 places, 6 blobs.
+    for level in 0..5u8 {
+        let node: Vec<u8> = [level]
+            .into_iter()
+            .chain((0..32).flat_map(|_| below.0))
+            .collect();
+        below = store.put(node.into()).await.unwrap();
+    }
+    let content = Content {
+        size: 20_000 * 32u64.pow(5),
+        exec: false,
+        tree: below,
+        root: Hash::of(b"whatever"),
+    };
+    let started = std::time::Instant::now();
+    store.retain(plan(&[content], &[])).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(store.has(chunk).await.unwrap() && store.has(below).await.unwrap());
+    assert_eq!(store.size().await.unwrap(), 20_000 + 5 * (1 + 32 * 32));
+}
+
+/// A crash at any moment of a collection leaves every kept blob there: it deletes less, never more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_during_a_collection_keeps_what_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(IrohStore::open(dir.path()).await.unwrap());
+    let data = noise("kept", 2_000_000);
+    let kept = fetched(&*store, &data).await;
+    for n in 0..40 {
+        fetched(&*store, &noise(&format!("garbage {n}"), 300_000)).await;
+    }
+    // A fetch flushes after each window of blobs, and only then are they there after a crash.
+    store.flush().await.unwrap();
+    let collecting = {
+        let store = store.clone();
+        tokio::spawn(async move { store.retain(plan(&[kept], &[])).await })
+    };
+    let mut crashes = Vec::new();
+    while !collecting.is_finished() {
+        crashes.push(crash(dir.path()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    collecting.await.unwrap().unwrap();
+    crashes.push(crash(dir.path()));
+    assert!(crashes.len() > 2, "{} copies", crashes.len());
+    for crashed in &crashes {
+        let store = IrohStore::open(crashed.path()).await.unwrap();
+        assert_eq!(store.read(&kept, u64::MAX).await.unwrap(), data);
+        store.close().await.unwrap();
+    }
+}
+
+/// What a `kill -9` would leave behind: a copy of the directory of an open store.
+fn crash(dir: &Path) -> TempDir {
+    let crashed = tempfile::tempdir().unwrap();
+    for sub in ["", "data"] {
+        fs::create_dir_all(crashed.path().join(sub)).unwrap();
+        let Ok(files) = fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for file in files.flatten() {
+            if file.file_type().is_ok_and(|kind| kind.is_file()) {
+                // A file that goes meanwhile is gone in the copy as well.
+                let _ = fs::copy(file.path(), crashed.path().join(sub).join(file.file_name()));
+            }
+        }
+    }
+    crashed
+}

@@ -347,6 +347,7 @@ fn change(op: Op, lines: Option<(usize, usize)>, copy: Option<String>) -> Change
             to,
         ),
         OpKind::Restore { path, .. } => (What::Restored, path),
+        OpKind::Purge { path, .. } => (What::Purged, path),
     };
     Change {
         agent: op.author.agent,

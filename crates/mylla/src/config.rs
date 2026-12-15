@@ -58,10 +58,17 @@ pub struct Settings {
     pub pair_channel: Option<String>,
     /// How long a pairing code can be used, in seconds. Ten minutes if not set.
     pub pair_code_secs: Option<u64>,
+    /// How many days the content of a version is kept after another replaced it, in every folder
+    /// that does not say otherwise in its `folder.toml`. The content of every file as it is now is
+    /// always kept, and the history of who changed what for ever. 0 keeps all content for ever. A
+    /// seed may keep it longer than laptops do (spec §4.8).
+    pub retention_days: Option<u64>,
 }
 
 /// The port of the passkey page (docs/OPEN-QUESTIONS.md, Q5).
 pub const PASSKEY_PORT: u16 = 47913;
+/// How many days old content is kept, as Myllra keeps attachments (spec §4.8).
+pub const RETENTION_DAYS: u64 = 90;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -121,6 +128,10 @@ impl Settings {
         self.poll_secs
             .map_or(POLL, Duration::from_secs)
             .max(Duration::from_millis(100))
+    }
+
+    pub fn retention_days(&self) -> u64 {
+        self.retention_days.unwrap_or(RETENTION_DAYS)
     }
 
     pub fn passkey_port(&self) -> u16 {
