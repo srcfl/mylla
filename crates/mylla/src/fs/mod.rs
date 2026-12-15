@@ -20,6 +20,7 @@ use mylla_core::{
     chunk::{Content, MAX_FILE},
     engine::{Engine, SMALL},
     files::{Found, Outcome, Room, Skip, Stamp, Step, Swap},
+    id::VersionId,
     path::RelPath,
     state::DraftError,
 };
@@ -39,8 +40,8 @@ pub use self::{
     ignore::{MAX_RULES, RULES},
 };
 use self::{
-    dir::{Dir, is_unfinished, now_ns},
-    ignore::Ignore,
+    dir::{Dir, SwapError, is_unfinished, now_ns},
+    ignore::{Ignore, rules_in},
     watch::{Places, watch},
 };
 use crate::{
@@ -79,6 +80,8 @@ const ROOM: Room = Room {
 };
 /// How many large files are read at a time.
 const LARGE_READERS: usize = 2;
+/// How many versions of the rules are looked at to find those that count.
+const MAX_RULE_VERSIONS: usize = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum MountError {
@@ -177,7 +180,8 @@ impl Mount {
             folder: folder.clone(),
             dir,
             ignore: Arc::default(),
-            rules: String::new(),
+            rules: Vec::new(),
+            rules_heads: Vec::new(),
             places,
             status,
             jobs: JoinSet::new(),
@@ -195,6 +199,7 @@ impl Mount {
             writing: BTreeMap::new(),
             prepared: Vec::new(),
             blocked: BTreeMap::new(),
+            held: BTreeSet::new(),
             forks: BTreeMap::new(),
             old: Vec::new(),
         };
@@ -236,7 +241,9 @@ struct Worker {
     dir: Arc<Dir>,
     ignore: Arc<Ignore>,
     /// What `ignore` was made from.
-    rules: String,
+    rules: Vec<String>,
+    /// The versions of the rules that the folder had when they were last read.
+    rules_heads: Vec<VersionId>,
     places: Arc<Places>,
     status: channel::Sender<Status>,
     jobs: JoinSet<Done>,
@@ -270,6 +277,10 @@ struct Worker {
     /// Steps that only wait for the files to swap names.
     prepared: Vec<Prepared>,
     blocked: BTreeMap<RelPath, Blocked>,
+    /// Files whose names may have changed or not, see [`SwapError::Unsure`]. What is there now could
+    /// be taken for a change or a deletion, so they are neither looked at nor written until the next
+    /// start sorts them out.
+    held: BTreeSet<RelPath>,
     /// Versions that someone should merge.
     forks: BTreeMap<RelPath, Merging>,
     /// Files that have been replaced.
@@ -442,7 +453,7 @@ impl Worker {
             let (dir, cut_off) = (self.dir.clone(), swap.clone());
             match spawn_blocking(move || dir.finish_exchange(&cut_off)).await? {
                 Err(error) if !dir::is_absent(&error) => {
-                    self.leave(&temp, error.into());
+                    self.hold(&swap, error.into());
                     continue;
                 }
                 _ => {}
@@ -451,13 +462,17 @@ impl Worker {
                 Ok(None) => None,
                 Ok(Some(_)) => match read(&self.folder, &self.dir, &temp).await {
                     Seen::File(file) => Some(file),
-                    Seen::Busy | Seen::Problem(_) => {
-                        self.leave(&temp, Problem::LeftOver);
+                    Seen::Busy => {
+                        self.hold(&swap, Problem::Io("it is in use".to_owned()));
+                        continue;
+                    }
+                    Seen::Problem(problem) => {
+                        self.hold(&swap, problem);
                         continue;
                     }
                 },
                 Err(error) => {
-                    self.leave(&temp, error.into());
+                    self.hold(&swap, error.into());
                     continue;
                 }
             };
@@ -500,9 +515,7 @@ impl Worker {
                 (!is_new || engine.is_caught_up(), !engine.ready().is_empty())
             };
             let (is_caught_up, has_others) = self.folder.view(state).await?;
-            if has_others {
-                deadline.get_or_insert(Instant::now() + JOIN_WAIT);
-            }
+            deadline = join_deadline(deadline, has_others, Instant::now());
             let is_over = deadline.is_some_and(|deadline| Instant::now() >= deadline);
             let is_waiting = !is_caught_up && !is_over;
             self.status
@@ -533,7 +546,7 @@ impl Worker {
                 return Ok(());
             };
             if rules != self.rules || !self.has_looked {
-                self.ignore = Arc::new(Ignore::new(&rules));
+                self.ignore = Arc::new(Ignore::all(&rules));
                 self.places.set_ignore(self.ignore.clone());
                 self.rules = rules;
                 self.needs_plan = true;
@@ -549,9 +562,11 @@ impl Worker {
         }
         self.looking = Some(BTreeSet::new());
         let (folder, dir) = (self.folder.clone(), self.dir.clone());
-        let (ignore, reading) = (self.ignore.clone(), self.reading.clone());
-        self.jobs
-            .spawn(async move { Done::Looked(look(folder, dir, ignore, reading, places).await) });
+        let ignore = self.ignore.clone();
+        let left_alone = self.reading.union(&self.held).cloned().collect();
+        self.jobs.spawn(async move {
+            Done::Looked(look(folder, dir, ignore, left_alone, places).await)
+        });
         Ok(())
     }
 
@@ -563,54 +578,87 @@ impl Worker {
         }
     }
 
-    /// Returns the rules, or `None` if they cannot be had now: to go on without them could make
-    /// files public that someone wants to keep to themselves. And what is wrong with them.
-    async fn read_rules(&self) -> Result<(Option<String>, Option<String>), Stop> {
+    /// Returns all versions of the rules that count, or `None` if they cannot be had now: to go on
+    /// without them could make files public that someone wants to keep to themselves. And what is
+    /// wrong with them.
+    ///
+    /// The file on disk counts, or the folder's version if there is no such file. It may be gone for
+    /// a moment only, or not be there yet. If the folder has several versions, because two devices
+    /// changed the rules at the same time, all of them count until someone settles that. A deletion
+    /// does not let in what the rules kept out, since it can be a file that is gone for a moment on
+    /// any device: the version before it counts. An empty file lets it in.
+    async fn read_rules(&mut self) -> Result<(Option<Vec<String>>, Option<String>), Stop> {
         let dir = self.dir.clone();
         let read = move || {
             let mut rules = Vec::new();
             let (file, _) = dir.read(RULES)?;
-            file.take(MAX_RULES).read_to_end(&mut rules)?;
-            Ok::<_, io::Error>(rules)
+            file.take(MAX_RULES + 1).read_to_end(&mut rules)?;
+            Ok::<_, io::Error>(rules_in(&rules, rules.len() as u64))
         };
-        let (rules, problem) = match spawn_blocking(read).await? {
-            Ok(rules) => (Ok(rules), None),
-            // The folder may have rules that are not on disk yet.
-            Err(error) if dir::is_absent(&error) => (self.shared_rules(false).await?, None),
-            // Something else has the name, such as a directory. The folder may still have rules.
+        let (on_disk, problem) = match spawn_blocking(read).await? {
+            Ok(rules) => (Some(rules), None),
+            Err(error) if dir::is_absent(&error) => (None, None),
+            // Something else has the name, such as a directory.
             Err(error) if error.kind() == ErrorKind::InvalidInput => {
-                let problem = format!("{RULES} is not a file");
-                (self.shared_rules(false).await?, Some(problem))
+                (None, Some(format!("{RULES} is not a file")))
             }
-            // Then the folder's rules are the best that we have.
-            Err(error) => {
-                let problem = format!("cannot read {RULES}: {error}");
-                (self.shared_rules(true).await?, Some(problem))
-            }
+            Err(error) => (None, Some(format!("cannot read {RULES}: {error}"))),
         };
-        Ok(match rules {
-            Ok(rules) => (Some(String::from_utf8_lossy(&rules).into_owned()), problem),
-            Err(error) => (None, Some(format!("cannot get {RULES}: {error}"))),
-        })
+        let is_needed = on_disk.is_none();
+        let (shared, is_deleted) = match self.shared_rules(is_needed).await? {
+            Ok(shared) => shared,
+            Err(error) => return Ok((None, Some(format!("cannot get {RULES}: {error}")))),
+        };
+        let problem = problem.or_else(|| {
+            let is_kept = is_needed && is_deleted && !shared.is_empty();
+            let problem = "was deleted, so its last version counts. An empty file lets in the rest";
+            is_kept.then(|| format!("{RULES} {problem}"))
+        });
+        let all: BTreeSet<_> = on_disk.into_iter().chain(shared).collect();
+        Ok((Some(all.into_iter().collect()), problem))
     }
 
-    /// The rules that the folder has. Unless `always`, there are none if this device has had the
-    /// file: then someone has just removed it.
-    async fn shared_rules(&self, always: bool) -> Result<Result<Vec<u8>, String>, Stop> {
+    /// The versions of the rules that the folder has: all of them if there are several, and else the
+    /// one there is if `is_needed`. And whether one of them is a deletion.
+    async fn shared_rules(
+        &mut self,
+        is_needed: bool,
+    ) -> Result<Result<(Vec<String>, bool), String>, Stop> {
         let find = move |engine: &Engine<_>| {
             let path = RelPath::parse(RULES).expect("it is a good name");
-            let is_new = always || !engine.files().entries.contains_key(&path);
-            let tree = is_new.then(|| engine.state().tree())?;
-            engine.state().version(&tree.get(&path)?[0])?.content
+            let state = engine.state();
+            let heads = state.heads(&path);
+            let ids = heads.iter().map(|head| head.id).collect();
+            let is_deleted = heads.iter().any(|head| head.content.is_none());
+            if !is_needed && heads.len() < 2 {
+                return (ids, Vec::new(), is_deleted);
+            }
+            // For a deletion, the versions that it replaced.
+            let mut contents = BTreeSet::new();
+            let mut next: Vec<_> = heads.iter().map(|head| head.id).collect();
+            let mut seen = BTreeSet::new();
+            while let Some(id) = next.pop().filter(|_| seen.len() < MAX_RULE_VERSIONS) {
+                let Some(version) = state.version(&id).filter(|_| seen.insert(id)) else {
+                    continue;
+                };
+                match version.content {
+                    Some(content) => drop(contents.insert(content)),
+                    None => next.extend(&version.parents),
+                }
+            }
+            (ids, contents.into_iter().collect::<Vec<_>>(), is_deleted)
         };
-        let Some(content) = self.folder.view(find).await? else {
-            return Ok(Ok(Vec::new()));
-        };
-        Ok(match self.folder.read_start(&content, MAX_RULES).await {
-            Ok(rules) => Ok(rules.into()),
-            Err(SyncError::Closed) => return Err(SyncError::Closed.into()),
-            Err(error) => Err(error.to_string()),
-        })
+        let (heads, contents, is_deleted) = self.folder.view(find).await?;
+        let mut all = Vec::new();
+        for content in contents {
+            match self.folder.read_start(&content, MAX_RULES).await {
+                Ok(rules) => all.push(rules_in(&rules, content.size)),
+                Err(SyncError::Closed) => return Err(SyncError::Closed.into()),
+                Err(error) => return Ok(Err(error.to_string())),
+            }
+        }
+        self.rules_heads = heads;
+        Ok(Ok((all, is_deleted)))
     }
 
     async fn done(&mut self, done: Done) -> Result<(), Stop> {
@@ -754,7 +802,9 @@ impl Worker {
     async fn remove_leftovers(&mut self, temps: Vec<String>) -> Result<(), Stop> {
         let swaps = self.folder.view(|engine| engine.files().swaps.clone());
         let swaps = swaps.await?;
-        for temp in temps.into_iter().filter(|temp| !swaps.contains_key(temp)) {
+        // The old file of a swap that is held can have another name.
+        let is_swap = |temp: &String| swaps.contains_key(dir::without_out(temp));
+        for temp in temps.into_iter().filter(|temp| !is_swap(temp)) {
             let is_known = is_unfinished(&temp)
                 || match read(&self.folder, &self.dir, &temp).await {
                     Seen::File(file) => {
@@ -859,7 +909,7 @@ impl Worker {
         }
         self.needs_plan = false;
         let mut room = ROOM;
-        let mut later: BTreeSet<_> = self.reading.clone();
+        let mut later: BTreeSet<_> = self.reading.union(&self.held).cloned().collect();
         for (path, size) in &self.writing {
             let room = match *size <= SMALL {
                 true => &mut room.small,
@@ -872,9 +922,10 @@ impl Worker {
             self.blocked.iter().partition(|(path, it)| is_due(path, it));
         let due: Vec<_> = due.into_iter().map(|(path, _)| path.clone()).collect();
         later.extend(blocked.into_iter().map(|(path, _)| path.clone()));
-        // On a Mac, the name on disk can have another form.
-        let skipped = self.status.borrow().skipped.clone().into_keys();
-        later.extend(skipped.filter_map(|name| RelPath::parse(&name).ok()));
+        // On a Mac, the name on disk can have another form. On Linux, it can be another file.
+        let skipped = self.status.borrow().skipped.clone().into_iter();
+        let skipped = skipped.filter(|(_, problem)| *problem != Problem::OtherForm);
+        later.extend(skipped.filter_map(|(name, _)| RelPath::parse(&name).ok()));
         let ignore = self.ignore.clone();
         let mut forks = std::mem::take(&mut self.forks);
         let plan = self.folder.change(move |engine, _| {
@@ -900,10 +951,22 @@ impl Worker {
             for fork in forks.values_mut() {
                 fork.is_over = has_waited(fork);
             }
-            Ok(((steps, forks), Vec::new()))
+            let rules = RelPath::parse(RULES).expect("it is a good name");
+            let rules = engine
+                .state()
+                .heads(&rules)
+                .iter()
+                .map(|head| head.id)
+                .collect();
+            Ok(((steps, forks, rules), Vec::new()))
         });
-        let (steps, forks) = plan.await?;
+        let (steps, forks, rules_heads) = plan.await?;
         self.forks = forks;
+        // The rules have to be read again, also if their file on disk stays the same.
+        if rules_heads != self.rules_heads {
+            self.rules_heads = rules_heads;
+            self.places.add([RULES.to_owned()]);
+        }
         for step in steps {
             let path = step.path.clone();
             let size = step.after.as_ref().map_or(0, |(_, content)| content.size);
@@ -951,22 +1014,29 @@ impl Worker {
         let (mut done, mut failed) = (Vec::new(), Vec::new());
         for (result, swap) in spawn_blocking(swap).await? {
             let ready = prepared.remove(&swap.temp);
-            let Err(error) = result else {
-                self.blocked.remove(&swap.path);
-                if self.reading.contains(&swap.path) {
-                    self.stale.insert(swap.path.clone());
-                }
-                if let Some(changed) = &mut self.looking {
-                    changed.insert(swap.path.clone());
-                }
-                if swap.spelling == RULES {
-                    self.places.add([RULES.to_owned()]);
-                }
-                done.push((swap.temp.clone(), ready.and_then(|ready| ready.stamp)));
-                if swap.before.is_some() {
+            let error = match result {
+                Ok(()) => {
+                    self.blocked.remove(&swap.path);
+                    if self.reading.contains(&swap.path) {
+                        self.stale.insert(swap.path.clone());
+                    }
+                    if let Some(changed) = &mut self.looking {
+                        changed.insert(swap.path.clone());
+                    }
+                    if swap.spelling == RULES {
+                        self.places.add([RULES.to_owned()]);
+                    }
+                    done.push((swap.temp.clone(), ready.and_then(|ready| ready.stamp)));
+                    // Also a new file, which leaves no other: until then, a crash that undoes the
+                    // swap can be sorted out.
                     self.old.push(Old::new(swap));
+                    continue;
                 }
-                continue;
+                Err(SwapError::Unsure(error)) => {
+                    self.hold(&swap, error.into());
+                    continue;
+                }
+                Err(SwapError::NotDone(error)) => error,
             };
             // Someone has changed or removed it just now, or has put something else there.
             let problem = match error.kind() {
@@ -991,11 +1061,25 @@ impl Worker {
 
     /// Takes those that are no longer blocked out of the status.
     fn show_blocked(&self) {
-        let blocked = &self.blocked;
+        let (blocked, held) = (&self.blocked, &self.held);
         self.status.send_if_modified(|status| {
             let before = status.blocked.len();
-            status.blocked.retain(|path, _| blocked.contains_key(path));
+            status
+                .blocked
+                .retain(|path, _| blocked.contains_key(path) || held.contains(path));
             status.blocked.len() != before
+        });
+    }
+
+    /// Leaves a file alone until the next start, see [`held`](Self::held).
+    fn hold(&mut self, swap: &Swap, problem: Problem) {
+        warn!(folder = %self.folder.id(), %problem, "a file is left alone until the next start");
+        self.held.insert(swap.path.clone());
+        self.writing.remove(&swap.path);
+        self.blocked.remove(&swap.path);
+        let problem = Problem::Unsure(problem.to_string());
+        self.status.send_modify(|status| {
+            status.blocked.insert(swap.path.clone(), problem);
         });
     }
 
@@ -1116,6 +1200,15 @@ impl Worker {
     }
 }
 
+/// Until when a device that joins waits for the folder's ops: for [`JOIN_WAIT`] once another device
+/// is there, and for as long as none is.
+fn join_deadline(deadline: Option<Instant>, has_others: bool, now: Instant) -> Option<Instant> {
+    match has_others {
+        true => Some(deadline.unwrap_or(now + JOIN_WAIT)),
+        false => None,
+    }
+}
+
 /// Replaces what is shown, and returns whether that has changed.
 fn show<T: PartialEq>(shown: &mut T, now: T) -> bool {
     let has_changed = *shown != now;
@@ -1128,12 +1221,13 @@ fn is_under(name: &str, place: &str) -> bool {
     rest.is_some_and(|rest| place.is_empty() || rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Finds out what has changed at these places, and reads the small files among that.
+/// Finds out what has changed at these places, and reads the small files among that. Those that are
+/// `left_alone` are neither read nor gone.
 async fn look(
     folder: Folder,
     dir: Arc<Dir>,
     ignore: Arc<Ignore>,
-    reading: BTreeSet<RelPath>,
+    left_alone: BTreeSet<RelPath>,
     places: BTreeSet<String>,
 ) -> Result<Looked, SyncError> {
     let (list_dir, list_ignore, list_places) = (dir.clone(), ignore.clone(), places.clone());
@@ -1153,7 +1247,7 @@ async fn look(
     // What is ignored now stays as it is, also in the folder.
     suspects
         .gone
-        .retain(|path| !ignore.is_ignored(path.as_str(), false) && !reading.contains(path));
+        .retain(|path| !ignore.is_ignored(path.as_str(), false) && !left_alone.contains(path));
     let mut looked = Looked {
         places,
         found: BTreeMap::new(),
@@ -1168,7 +1262,7 @@ async fn look(
         let Some(stamp) = sizes.get(&spelling) else {
             continue;
         };
-        if reading.contains(&path) {
+        if left_alone.contains(&path) {
             continue;
         }
         if stamp.size > MAX_FILE {
@@ -1184,7 +1278,11 @@ async fn look(
                 spelling,
                 gone,
             };
-            large.insert(stamp.inode, suspect);
+            // A file can have several names.
+            large
+                .entry(stamp.inode)
+                .or_insert_with(Vec::new)
+                .push(suspect);
         }
     }
     // A large file that was moved has to come together with what it was before.
@@ -1213,12 +1311,13 @@ async fn look(
             looked.again.push((name, BUSY));
             continue;
         }
-        match entry.and_then(|(_, inode)| large.get_mut(&inode)) {
+        let suspects = entry.and_then(|(_, inode)| large.get_mut(&inode));
+        match suspects.and_then(|suspects| suspects.first_mut()) {
             Some(suspect) => suspect.gone.push(path),
             None => drop(looked.found.insert(path, None)),
         }
     }
-    looked.large = large.into_values().collect();
+    looked.large = large.into_values().flatten().collect();
 
     let mut small = small.into_iter();
     let mut readers = JoinSet::new();
@@ -1391,9 +1490,19 @@ mod tests {
         text: &'static str,
         swap: impl FnOnce(&Path, &Path),
     ) -> String {
+        crash_after_a_swap_of("a.md", folder, root, text, swap).await
+    }
+
+    async fn crash_after_a_swap_of(
+        name: &str,
+        folder: &Folder,
+        root: &Path,
+        text: &'static str,
+        swap: impl FnOnce(&Path, &Path),
+    ) -> String {
         let text = text.as_bytes();
         let content = folder.store().import(Box::new(text), false).await.unwrap();
-        let path = RelPath::parse("a.md").unwrap();
+        let path = RelPath::parse(name).unwrap();
         let base = folder.view({
             let path = path.clone();
             move |engine| engine.state().heads(&path).iter().map(|it| it.id).collect()
@@ -1414,7 +1523,7 @@ mod tests {
         {
             sleep(Duration::from_millis(5)).await;
         }
-        let temp = ".mylla~crash".to_owned();
+        let temp = dir::temp_name(name);
         fs::write(root.join(&temp), text).unwrap();
         let will_swap = {
             let temp = temp.clone();
@@ -1425,8 +1534,90 @@ mod tests {
             })
         };
         assert_eq!(will_swap.await.unwrap().len(), 1);
-        swap(&root.join("a.md"), &root.join(&temp));
+        swap(&root.join(name), &root.join(&temp));
         temp
+    }
+
+    /// The first of three steps, where the file system cannot swap names in one.
+    fn step_one(a: &Path, temp: &Path) {
+        fs::rename(a, format!("{}-out", temp.display())).unwrap();
+    }
+
+    /// A swap that the start cannot sort out: here, nothing in the directory can be renamed. Until
+    /// that changes, the file is left alone. Otherwise its name would be free, and that would be
+    /// taken for a deletion.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_swap_that_cannot_be_sorted_out_holds_its_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("files");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        let (node, folder) = folder(dir.path()).await;
+        fs::write(root.join("sub/a.md"), "one\n").unwrap();
+        let mount = Mount::open(&folder, &root, Options::default());
+        let mount = mount.await.unwrap();
+        mount
+            .status()
+            .wait_for(|status| status.is_ready)
+            .await
+            .unwrap();
+        while ops(&folder).await < 1 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        mount.close().await;
+
+        let temp = crash_after_a_swap_of("sub/a.md", &folder, &root, "two\n", step_one).await;
+        let mode = |mode| fs::Permissions::from_mode(mode);
+        /// So that the directory can be removed, also if the test fails.
+        struct Writable(PathBuf);
+        impl Drop for Writable {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _writable = Writable(root.join("sub"));
+        fs::set_permissions(root.join("sub"), mode(0o555)).unwrap();
+        let mount = Mount::open(&folder, &root, Options::default());
+        let mount = mount.await.unwrap();
+        let mut status = mount.status();
+        status.wait_for(|status| status.is_ready).await.unwrap();
+        let path = RelPath::parse("sub/a.md").unwrap();
+        let problem = status.borrow().blocked.get(&path).cloned();
+        assert!(matches!(problem, Some(Problem::Unsure(_))), "{problem:?}");
+        fs::write(root.join("b.md"), "b\n").unwrap();
+        while ops(&folder).await < 3 {
+            sleep(Duration::from_millis(5)).await;
+        }
+        sleep(Duration::from_millis(500)).await;
+        // Nobody has deleted it.
+        assert_eq!(ops(&folder).await, 3);
+        mount.close().await;
+
+        fs::set_permissions(root.join("sub"), mode(0o755)).unwrap();
+        let mount = Mount::open(&folder, &root, Options::default());
+        let mount = mount.await.unwrap();
+        let read = || fs::read_to_string(root.join("sub/a.md")).ok();
+        until("written", || read().as_deref() == Some("two\n")).await;
+        until("removed", || !root.join(&temp).exists()).await;
+        assert!(!root.join(format!("{temp}-out")).exists());
+        assert_eq!(ops(&folder).await, 3);
+        assert!(mount.status().borrow().blocked.is_empty());
+        mount.close().await;
+        node.close().await;
+    }
+
+    #[test]
+    fn a_device_that_joins_waits_for_as_long_as_it_is_alone() {
+        let now = Instant::now();
+        assert_eq!(join_deadline(None, false, now), None);
+        let deadline = join_deadline(None, true, now);
+        assert_eq!(deadline, Some(now + JOIN_WAIT));
+        let later = now + JOIN_WAIT / 2;
+        assert_eq!(join_deadline(deadline, true, later), deadline);
+        // The other one has left before this one had the folder's ops.
+        assert_eq!(join_deadline(deadline, false, later), None);
+        let again = join_deadline(None, true, later);
+        assert_eq!(again, Some(later + JOIN_WAIT));
     }
 
     #[tokio::test(flavor = "multi_thread")]

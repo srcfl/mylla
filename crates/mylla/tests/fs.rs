@@ -371,7 +371,8 @@ async fn a_directory_that_is_moved_moves() {
     let files = same(&a, &b).await;
     let names: Vec<_> = files.keys().map(String::as_str).collect();
     assert_eq!(names, ["new/1.md", "new/sub/2.md"]);
-    assert!(!b.at("old").exists(), "empty directories go");
+    // After the files.
+    until("empty directories gone", async || !b.at("old").exists()).await;
     let ops = a.ops().await;
     let moves = ops
         .iter()
@@ -457,12 +458,15 @@ async fn secrets_and_what_the_rules_say_stay_here() {
     b.close().await;
 }
 
-/// Only the first 64 KiB of the rules count, also for a device that has them from others.
+/// Only the first 64 KiB of the rules count, also for a device that has them from others. A line that
+/// is cut off there does not count either: `later.md.bak` is not `later.md`.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_start_of_the_rules_counts() {
     let mut a = Device::new(0, &[0, 1]).await;
     a.mount().await;
-    let rules = format!("drafts/\n#{}\nnotes.md\n", "-".repeat(MAX_RULES as usize));
+    let comment = format!("#{}\n", "-".repeat(MAX_RULES as usize - 18));
+    let rules = format!("drafts/\n{comment}later.md.bak\nnotes.md\n");
+    assert!(rules[..MAX_RULES as usize].ends_with("\nlater.md"));
     a.write(".myllaignore", &rules);
     a.write("drafts/a.md", "not yet");
     a.write("notes.md", "for everyone");
@@ -477,9 +481,126 @@ async fn only_the_start_of_the_rules_counts() {
     assert_eq!(b.status().bad_rules, Vec::<String>::new());
     b.write("later.md", "later");
     until("there", async || a.read("later.md").is_some()).await;
+    a.write("later.md", "from a");
+    until("there", async || b.read("later.md").unwrap() == "from a").await;
     let names: BTreeSet<_> = b.ops().await.iter().flat_map(paths).collect();
     let expected = [".myllaignore", "later.md", "notes.md"];
     assert_eq!(names, expected.map(String::from).into());
+    a.close().await;
+    b.close().await;
+}
+
+/// The rules are gone for a moment, as when a program saves them by moving the old file away first.
+/// That is a deletion, and it reaches the other device as well. Meanwhile, the version before it
+/// still counts on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_that_are_gone_for_a_moment_still_count() {
+    let (a, b) = Device::pair().await;
+    a.write(".myllaignore", "drafts/\n");
+    until("there", async || b.read(".myllaignore").is_some()).await;
+    a.write("drafts/a.md", "not yet");
+    b.write("drafts/b.md", "not yet");
+    sleep(Duration::from_millis(500)).await;
+    fs::rename(a.at(".myllaignore"), a.at("rules.bak")).unwrap();
+    until("gone", async || b.read(".myllaignore").is_none()).await;
+    until("explained", async || b.status().bad_rules.len() == 1).await;
+    sleep(Duration::from_millis(500)).await;
+    fs::rename(a.at("rules.bak"), a.at(".myllaignore")).unwrap();
+    until("back", async || b.read(".myllaignore").is_some()).await;
+    until("explained", async || b.status().bad_rules.is_empty()).await;
+    a.write("notes.md", "for everyone");
+    until("there", async || b.read("notes.md").is_some()).await;
+    sleep(Duration::from_millis(500)).await;
+    for device in [&a, &b] {
+        let names: BTreeSet<_> = device.ops().await.iter().flat_map(paths).collect();
+        let expected = [".myllaignore", "notes.md", "rules.bak"];
+        assert_eq!(names, expected.map(String::from).into());
+    }
+    a.close().await;
+    b.close().await;
+}
+
+/// On Linux, two files can have names that differ only in their Unicode form, which are one name in
+/// a folder. Only the one in the usual form (NFC) counts. Otherwise each look would take the other
+/// one for a change.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_in_two_unicode_forms() {
+    let (nfc, nfd) = ("caf\u{e9}.md", "cafe\u{301}.md");
+    let (a, b) = Device::pair().await;
+    a.write(nfd, "decomposed");
+    until("there", async || b.read(nfc).is_some()).await;
+    a.write(nfc, "composed");
+    until("written", async || b.read(nfc).unwrap() == "composed").await;
+    // Saved again.
+    a.write(nfd, "decomposed, again");
+    until("skipped", async || a.status().skipped.contains_key(nfd)).await;
+    a.write("other.md", "other");
+    until("there", async || b.read("other.md").is_some()).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(b.read(nfc).unwrap(), "composed");
+    assert_eq!(a.ops().await.len(), 3);
+    a.close().await;
+    b.close().await;
+}
+
+/// Two names of one large file are both read in one look.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_files_with_two_names() {
+    let mut a = Device::new(0, &[0]).await;
+    let large: String = (0..200_000).map(|i| format!("{i:09}\n")).collect();
+    a.write("large.txt", &large);
+    let old = std::time::SystemTime::now() - Duration::from_secs(10);
+    File::options()
+        .write(true)
+        .open(a.at("large.txt"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    fs::hard_link(a.at("large.txt"), a.at("link.txt")).unwrap();
+    a.mount().await;
+    let start = Instant::now();
+    until("written", async || a.ops().await.len() == 2).await;
+    assert!(start.elapsed() < Duration::from_secs(10));
+    a.close().await;
+}
+
+/// Two devices add a rule each at the same time. Such changes are not merged, and only one of them
+/// is shown as the rules. All of them count until someone settles it, or a device would publish what
+/// its own rule kept out.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_that_were_changed_at_the_same_time_all_count() {
+    let (a, b) = Device::pair().await;
+    a.write(".myllaignore", "# rules\n");
+    until("there", async || b.read(".myllaignore").is_some()).await;
+    let (a_dir, b_dir) = (a.close().await, b.close().await);
+
+    let (mut a, mut b) = (Device::open(0, a_dir).await, Device::open(1, b_dir).await);
+    a.mount().await;
+    b.mount().await;
+    for (device, name) in [(&a, "mine-a"), (&b, "mine-b")] {
+        device.write(".myllaignore", &format!("# rules\n{name}/\n"));
+        until("written", async || device.ops().await.len() == 2).await;
+        device.write(&format!("{name}/secret.md"), "mine");
+    }
+    a.knows(&b);
+    b.knows(&a);
+    for device in [&a, &b] {
+        until("shown", async || {
+            let names = device.contents().into_keys();
+            names
+                .filter(|name| name.starts_with(".myllaignore"))
+                .count()
+                == 2
+        })
+        .await;
+    }
+    sleep(Duration::from_secs(2)).await;
+    for device in [&a, &b] {
+        let names: BTreeSet<_> = device.ops().await.iter().flat_map(paths).collect();
+        assert_eq!(names, [".myllaignore"].map(String::from).into());
+    }
+    assert!(a.read("mine-b/secret.md").is_none());
+    assert!(b.read("mine-a/secret.md").is_none());
     a.close().await;
     b.close().await;
 }

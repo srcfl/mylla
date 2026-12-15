@@ -817,7 +817,7 @@ impl World {
                 continue;
             }
             // Someone saves just then, often the same file.
-            if !self.is_calm && self.rng.random_ratio(1, 8) {
+            if !self.is_calm && self.rng.random_ratio(1, 4) {
                 match self.rng.random() {
                     true => self.save(i),
                     false => self.save_as(i, &swap.spelling),
@@ -854,6 +854,18 @@ impl World {
             let Ok(()) = self.peers[i]
                 .engine
                 .swapped(vec![(swap.temp.clone(), stamp)]);
+            // The directory was not synced, and the crash undoes the swap.
+            if !self.is_calm && self.rng.random_ratio(1, 60) {
+                self.saw("crash undid a swap");
+                let dir = &mut self.peers[i].dir;
+                match (&swap.before, swap.after.is_empty()) {
+                    (Some(_), false) => dir.swap(&swap.temp, name),
+                    (Some(_), true) => assert!(dir.rename(&swap.temp, name)),
+                    (None, _) => assert!(dir.rename(name, &swap.temp)),
+                }
+                self.restart(i);
+                return true;
+            }
             if has_crashed(self) {
                 return true;
             }
@@ -937,6 +949,8 @@ impl World {
             if is_kept {
                 self.remove(i, &temp);
                 let Ok(()) = self.peers[i].engine.removed(&[temp]);
+            } else {
+                self.saw("waits to be removed");
             }
         }
         self.remove_leftovers(i);
@@ -1377,6 +1391,7 @@ fn devices_agree_and_no_write_is_lost() {
         "merge",
         "overlap",
         "crash while writing files",
+        "crash undid a swap",
         "in the way",
         "waits to be removed",
         "same files",

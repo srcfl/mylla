@@ -6,12 +6,15 @@
 //!
 //! 1. Write the new content to a temporary file next to the real one, and sync it.
 //! 2. [`will_swap`](Engine::will_swap), so that a crash from here on can be sorted out later.
-//! 3. Let the two files swap names, in one step. A new file only gets its name, and a file that goes
-//!    only gets the temporary name.
+//! 3. Let the two files swap names, in one step, and sync the directory. A new file only gets its
+//!    name, and a file that goes only gets the temporary name. If the names may have changed and
+//!    this cannot be finished, stop there and leave the file alone: the next start sorts it out.
 //! 4. [`swapped`](Engine::swapped).
 //! 5. Look at the file that has the temporary name now. If it is not what we expected, then someone
 //!    saved it at the last moment, and [`came_out`](Engine::came_out) makes a version of it.
-//! 6. Remove it, and then [`removed`](Engine::removed).
+//! 6. Remove it, and then [`removed`](Engine::removed). Call that also if there is no such file, as
+//!    for a new one, but only once the swap survives a crash. Until then, a crash that undoes it
+//!    is sorted out by [`recover`](Engine::recover).
 //!
 //! If step 3 does not work out, [`removed`](Engine::removed) comes first and then the temporary file
 //! goes. Otherwise, a crash in between could look as if it had worked.
@@ -894,7 +897,7 @@ impl<S: OpStore> Engine<S> {
 
     /// Notes that files have swapped names. Each comes with the stamp of the file that has the real
     /// name now, and the time when that file had been written. For a file that had to go, there is
-    /// none.
+    /// none. The swaps are known until [`removed`](Self::removed).
     pub fn swapped(
         &mut self,
         swapped: Vec<(String, Option<(Stamp, i64)>)>,
@@ -905,11 +908,16 @@ impl<S: OpStore> Engine<S> {
                 continue;
             };
             self.show(&mut change, &swap, stamp);
-            if swap.before.is_none() {
-                change.forget_swap(&mut self.files, &temp);
-            }
         }
         self.store.save(&[], &change)
+    }
+
+    /// Whether the disk table says that a swap has been taken.
+    fn shows_after(&self, swap: &Swap) -> bool {
+        match self.files.entries.get(&swap.path) {
+            Some(entry) => !swap.after.is_empty() && entry.versions == swap.after,
+            None => swap.after.is_empty(),
+        }
     }
 
     fn show(&mut self, change: &mut FilesChange, swap: &Swap, stamp: Option<(Stamp, i64)>) {
@@ -1007,6 +1015,19 @@ impl<S: OpStore> Engine<S> {
                 exec: content.exec,
             });
             self.show(&mut work.files, &swap, stamp.map(|stamp| (stamp, 0)));
+        }
+        // The crash has undone a swap that was noted, since the directory had not been synced. The
+        // file that was there before is back, and the write has to be done again. Without a
+        // temporary file, someone may have removed the new one.
+        let is_undone = match temp {
+            Some(_) => !has_swapped,
+            None => swap.after.is_empty() && is_there,
+        };
+        if is_undone && self.shows_after(&swap) {
+            match swap.before.clone() {
+                Some(before) => work.files.entry(&mut self.files, before),
+                None => work.files.forget(&mut self.files, &swap.path),
+            }
         }
         if let Some(temp) = temp {
             self.imported(&temp.content);

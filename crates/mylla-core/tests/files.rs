@@ -103,6 +103,15 @@ impl Machine {
         }
     }
 
+    /// What a crash does to a swap in a directory that was not synced.
+    fn unswap(&mut self, swap: &Swap) {
+        match (&swap.before, swap.after.is_empty()) {
+            (Some(_), false) => self.dir.swap(&swap.temp, &swap.spelling),
+            (Some(_), true) => assert!(self.dir.rename(&swap.temp, &swap.spelling)),
+            (None, _) => assert!(self.dir.rename(&swap.spelling, &swap.temp)),
+        }
+    }
+
     fn swapped(&mut self, swap: &Swap) {
         let file = self.dir.get(&swap.spelling).map(|file| file.stamp());
         let stamp = file.map(|stamp| (stamp, self.dir.now_ns));
@@ -842,6 +851,9 @@ mod steps {
 
     /// The process can end between any two steps. Then nothing is lost, and nothing that Mylla wrote
     /// is taken for a change by someone.
+    ///
+    /// At the last point, the swap was noted, but the crash undid it: the directory had not been
+    /// synced.
     #[test]
     fn a_crash_at_any_point() {
         // A new file, a changed one, one that goes, and one that becomes executable.
@@ -849,8 +861,9 @@ mod steps {
         let cases = cases.flat_map(|what| DISKS.map(|disk| (what, disk)));
         // Where there is no executable bit, nothing changes on disk.
         let cases = cases.filter(|(what, (disk, _))| disk.keeps_exec || *what != "executable");
+        const UNDONE: usize = 5;
         for (what, disk) in cases {
-            for point in 0..5 {
+            for point in 0..=UNDONE {
                 for saves in [false, true] {
                     let [mut a, mut b] = two_on(disk, "a.md", "1\n2\n3\n");
                     match what {
@@ -879,7 +892,9 @@ mod steps {
                     if point > 2 {
                         a.swapped(&swap);
                     }
-                    if point > 3 {
+                    if point == UNDONE {
+                        a.unswap(&swap);
+                    } else if point > 3 {
                         let file = a.dir.read(&swap.temp);
                         if let Some(file) = file {
                             let text = a.dir.get(&swap.temp).unwrap().text.clone();
@@ -913,6 +928,32 @@ mod steps {
                 }
             }
         }
+    }
+
+    /// Someone removes a file that Mylla has just written, and then the process ends before Mylla
+    /// is done with it. The file stays removed.
+    #[test]
+    fn a_new_file_that_is_removed_at_once() {
+        let [mut a, mut b] = two_with("a.md", "1");
+        b.dir.write("b.md", "new");
+        b.look();
+        sync(&mut a, &mut b);
+        let step = a.plan().remove(0);
+        let swap = a.write_temp(step);
+        let Ok(_) = a.engine.will_swap(vec![swap.clone()]);
+        a.swap(&swap);
+        a.swapped(&swap);
+        assert!(a.dir.remove("b.md"));
+        let ops = a.engine.store().ops.len();
+        a.restart();
+        let made = a.look();
+        assert!(
+            matches!(kinds(&made)[..], [OpKind::Delete { .. }]),
+            "{made:?}"
+        );
+        a.settle();
+        assert_eq!(a.texts(), [("a.md", "1")]);
+        assert_eq!(a.ops_since(ops).len(), 1);
     }
 
     #[test]

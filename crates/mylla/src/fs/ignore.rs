@@ -20,7 +20,8 @@ const DEFAULTS: [&str; 3] = ["node_modules/", ".DS_Store", "target/"];
 
 pub struct Ignore {
     always: Gitignore,
-    rules: Gitignore,
+    /// One for each version of the rules that counts.
+    rules: Vec<Gitignore>,
     /// Lines that mean nothing.
     pub errors: Vec<String>,
 }
@@ -33,6 +34,12 @@ impl Default for Ignore {
 
 impl Ignore {
     pub fn new(rules: &str) -> Self {
+        Self::all(&[rules])
+    }
+
+    /// Several versions of the rules, as when two devices have changed them at the same time. What
+    /// one of them ignores is ignored.
+    pub fn all(versions: &[impl AsRef<str>]) -> Self {
         let mut errors = Vec::new();
         let mut build = |lines: &mut dyn Iterator<Item = &str>, ignores_case| {
             let mut builder = GitignoreBuilder::new("");
@@ -40,8 +47,9 @@ impl Ignore {
                 .case_insensitive(ignores_case)
                 .expect("no pattern has been added yet");
             for line in lines {
-                let added = builder.add_line(None, line).map(drop);
-                errors.extend(added.err().map(|error| error.to_string()));
+                let error = builder.add_line(None, line).err();
+                let error = error.map(|error| error.to_string());
+                errors.extend(error.filter(|error| !errors.contains(error)));
             }
             builder.build().unwrap_or_else(|error| {
                 errors.push(error.to_string());
@@ -50,11 +58,30 @@ impl Ignore {
         };
         // On a Mac, `.ENV` is the same file.
         let always = build(&mut ALWAYS.into_iter(), true);
-        let rules = build(&mut DEFAULTS.into_iter().chain(rules.lines()), false);
+        let mut rules: Vec<_> = versions
+            .iter()
+            .map(|rules| {
+                build(
+                    &mut DEFAULTS.into_iter().chain(rules.as_ref().lines()),
+                    false,
+                )
+            })
+            .collect();
+        if rules.is_empty() {
+            rules.push(build(&mut DEFAULTS.into_iter(), false));
+        }
         Self {
             always,
             rules,
             errors,
+        }
+    }
+
+    /// What no rule can let in: a directory that has nothing else is empty.
+    pub fn always() -> Self {
+        Self {
+            rules: vec![Gitignore::empty()],
+            ..Self::default()
         }
     }
 
@@ -66,8 +93,22 @@ impl Ignore {
                 Match::Ignore(_)
             )
         };
-        !path.is_empty() && (is_ignored(&self.always) || is_ignored(&self.rules))
+        !path.is_empty() && (is_ignored(&self.always) || self.rules.iter().any(is_ignored))
     }
+}
+
+/// The rules at the start of a file of `size` bytes. Only the first [`MAX_RULES`] count, and if that
+/// cuts off a line, the rest of it does not count either.
+pub fn rules_in(start: &[u8], size: u64) -> String {
+    let start = &start[..start.len().min(MAX_RULES as usize)];
+    let end = match size > MAX_RULES {
+        true => start
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1),
+        false => start.len(),
+    };
+    String::from_utf8_lossy(&start[..end]).into_owned()
 }
 
 #[cfg(test)]
@@ -136,6 +177,42 @@ mod tests {
     fn no_rule_lets_secrets_in() {
         let rules = "!.env\n!.env*\n!*.pem\n!.git\n!*\n!**\n!/.env\n";
         check(rules, &[".env", "a.pem", ".git/config", "a/.env.x"], &[]);
+    }
+
+    #[test]
+    fn several_versions_of_the_rules() {
+        let ignore = Ignore::all(&["a/\n!target/\n", "b/\n", "a{\n", "a{\n"]);
+        for path in ["a/x", "b/x", "target/x", ".env", "node_modules/x"] {
+            assert!(ignore.is_ignored(path, false), "{path}");
+        }
+        assert!(!ignore.is_ignored("c/x", false));
+        assert_eq!(ignore.errors.len(), 1, "{:?}", ignore.errors);
+        let none = Ignore::all(&[] as &[&str]);
+        assert!(none.is_ignored("target/x", false));
+        assert!(!none.is_ignored("a/x", false));
+    }
+
+    #[test]
+    fn what_no_rule_can_let_in() {
+        let ignore = Ignore::always();
+        for path in [".env", "a.pem", ".git/config"] {
+            assert!(ignore.is_ignored(path, false), "{path}");
+        }
+        for path in ["target/x", "node_modules/x", ".DS_Store", "a.md"] {
+            assert!(!ignore.is_ignored(path, false), "{path}");
+        }
+    }
+
+    /// A line that the limit cuts off is not a rule. `later.md.bak` would be `later.md`.
+    #[test]
+    fn only_whole_lines_count() {
+        let mut rules = vec![b'#'; MAX_RULES as usize - 9];
+        rules.extend(b"\nlater.md.bak\n");
+        assert_eq!(rules_in(&rules, rules.len() as u64).lines().count(), 1);
+        let short = b"a/\nb/";
+        assert_eq!(rules_in(short, short.len() as u64), "a/\nb/");
+        assert_eq!(rules_in(b"a/\nb/", MAX_RULES + 1), "a/\n");
+        assert_eq!(rules_in(b"b/", MAX_RULES + 1), "");
     }
 
     #[test]
