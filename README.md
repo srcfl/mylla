@@ -10,12 +10,12 @@ A live, attributed shared folder for agents and people. Working name; an extensi
 - **Metadata:** every change is a signed op in the writer's own append-only, hash-chained log (Ed25519 device key). `parents` link versions into a per-path DAG, so concurrent writes stay visible.
 - **Conflicts:** concurrent text edits get a deterministic line-based 3-way merge. Anything that cannot merge becomes a `name.conflict-<agent>-<ts>.ext` copy. Nothing is silently dropped.
 - **Transport:** Rust with iroh 1.0 (QUIC, hole punching, relay fallback), protocol ALPN `mylla/0`.
-- **Identity and membership:** Myllra provides identity (people, agents, keys), and the bound Myllra channel decides who is a member. People log in with passkeys through their IdP (Google Workspace). Agents use keys that a person delegated.
+- **Identity and membership:** Myllra provides identity (people, agents, keys), and the bound Myllra channel decides who is a member. A person can also vouch for a device with a passkey on this machine (WebAuthn, native in Mylla), or sign in to Myllra in the browser. Agents never use passkeys: they use device keys that a person, signed in just now, let in.
 - **Git:** not replaced. `mylla git export` turns history into commits when something should become reviewed code.
 
 ## Status
 
-v0 is being built by Claude Code. See [docs/SPEC.md](docs/SPEC.md) for the full spec and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults taken on questions that are still open. Since 2026-12-14 the license is decided: AGPL-3.0, and the repo is public. Native passkeys (WebAuthn) in Mylla itself are wanted as a first-class part of v0, with Myllra/Google sign-in as an alternative.
+v0 is being built by Claude Code. See [docs/SPEC.md](docs/SPEC.md) for the full spec and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults taken on questions that are still open. Since 2026-12-14 the license is decided: AGPL-3.0, and the repo is public. Native passkeys (WebAuthn) in Mylla itself are part of v0, with Myllra/Google sign-in as an alternative; see [docs/PASSKEYS.md](docs/PASSKEYS.md).
 
 ## Build and test
 
@@ -82,6 +82,26 @@ kill %1 %2
 
 With a real Myllra server, leave out `myllra`, `relay`, `lookup` and `listen`, and set `MYLLRA_URL` and `MYLLRA_TOKEN`, or log in with the Myllra command line, whose config Mylla reads but never writes. The daemon asks Myllra who it is (`GET /api/v1/me`), and posts and reads messages in the bound channel. It never prints the token.
 
+## Passkeys and pairing
+
+A passkey vouches for the devices of its person. Mylla is its own relying party: the daemon serves a small page on this machine only, at `http://localhost:47913` (`passkey_port` in the config), and keeps only the public key, the credential id, the sign counter and a label in `passkeys.json` in its home. The private key stays in the authenticator: a platform passkey (Touch ID, Windows Hello) or a synced one (iCloud Keychain, Google Password Manager). User verification is required.
+
+```sh
+mylla passkey register --label laptop   # prints a link; open it in a browser on this machine
+mylla passkey login                     # signs you in for ten minutes
+mylla passkey list
+mylla passkey remove laptop             # asks before the last one goes (or --last)
+mylla login                             # instead: sign in to Myllra (and Google) in the browser
+```
+
+Pairing lets a new device in with a short code, as magic-wormhole does. On a device that is a member, signed in:
+
+```sh
+mylla pair --folder notes               # prints: mylla pair 42-otter-pencil-violin
+```
+
+On the new device: `mylla pair 42-otter-pencil-violin ~/notes`. The two meet in the person's own Myllra channel (`own-<person>`, or `pair_channel` in the config), run SPAKE2 with the code, and talk sealed from then on. The member shows the new device's agent, person, machine name and key, asks, and with a passkey has it sign a certificate for that device and folder, which every member checks without the network. A code works once, for ten minutes: the first try uses it up, right or wrong, and after three wrong tries in ten minutes, pairing pauses for ten minutes. Without a Myllra, give the new device a ticket instead.
+
 ## Commands
 
 | Command | What it does |
@@ -96,6 +116,10 @@ With a real Myllra server, leave out `myllra`, `relay`, `lookup` and `listen`, a
 | `mylla blame <path> [<version>]` | Each line with the agent and version that wrote it |
 | `mylla diff <path> [<from>] [<to>]` | A unified diff, by default of the last change |
 | `mylla restore <path>@<version> [--why ...]` | Makes an old version current, as a new version |
+| `mylla passkey register\|login\|list\|remove` | Passkeys of the person on this device: see above |
+| `mylla login` | Signs in to Myllra in the browser, as the alternative to a passkey |
+| `mylla pair --folder <name> [--reader] [--no-passkey] [--yes]` | On a member: shows a one-time code that lets one device join |
+| `mylla pair <code> [<dir>] [--existing]` | On the new device: joins with the code, as `join` does with a ticket |
 | `mylla mcp` | The agent API as MCP tools on standard input and output |
 
 A path is a path on disk, or a path in the folder with `--folder <name>`. A version is `v1`, `v2` and so on, as `log` numbers them, or the start of an id. With `--json`, the output is for scripts. File names, reasons and agent names from others are escaped, so they cannot move the cursor or fake a line.
@@ -114,15 +138,15 @@ curl -s --unix-socket $sock -H "$json" http://mylla/v0/write \
 curl -sN --unix-socket $sock http://mylla/v0/watch      # server-sent events, one per change
 ```
 
-`POST /v0/` with `read`, `write`, `list`, `log`, `why`, `diff`, `blame`, `restore`, `share` or `join`, and `GET /v0/status` and `/v0/watch`. A write builds on what its session read last, or on the versions in `base`, so a change that came in meanwhile is merged rather than overwritten. Name a `session`: without one, nothing a caller read is remembered, and a write without `base` keeps both versions if the file changed. The answer says `written`, `merged` or `conflict`, and names any conflict copy. `"content": null` deletes. Text that looks like a token or a private key is refused with `secret_in_text`, unless `"force": true`. Files that the folder ignores, such as `.env*` and `*.pem`, are refused with `ignored`. `join` refuses a directory that has files with `not_empty`, unless `"existing": true`. Every write records the agent, its person, the session and the client exactly.
+`POST /v0/` with `read`, `write`, `list`, `log`, `why`, `diff`, `blame`, `restore`, `share` or `join`, and `GET /v0/status` and `/v0/watch`. Passkeys and pairing are under `/v0/passkey/`, `/v0/login`, `/v0/ceremony` and `/v0/pair/`; what needs a person refuses with `sign_in` until they have signed in. A write builds on what its session read last, or on the versions in `base`, so a change that came in meanwhile is merged rather than overwritten. Name a `session`: without one, nothing a caller read is remembered, and a write without `base` keeps both versions if the file changed. The answer says `written`, `merged` or `conflict`, and names any conflict copy. `"content": null` deletes. Text that looks like a token or a private key is refused with `secret_in_text`, unless `"force": true`. Files that the folder ignores, such as `.env*` and `*.pem`, are refused with `ignored`. `join` refuses a directory that has files with `not_empty`, unless `"existing": true`. Every write records the agent, its person, the session and the client exactly.
 
 For an MCP client, add the server `mylla mcp`. It has the tools `status`, `list`, `read`, `write`, `delete`, `log`, `why`, `diff`, `blame`, `restore` and `watch`, and takes the session from `--session` or `MYLLRA_SESSION`, or makes one of its own.
 
 ## What works, and what does not yet
 
-Chunking, the content store, the signed op log with its history, sync between members, live and after time apart, folders in directories with merges and conflict copies, the daemon, the commands above, the agent API and MCP, tickets, and folders bound to a Myllra channel: its `mylla:bind` messages make devices members, and the daemon posts a summary of the changes there, at most every 30 s per folder.
+Chunking, the content store, the signed op log with its history, sync between members, live and after time apart, folders in directories with merges and conflict copies, the daemon, the commands above, the agent API and MCP, tickets, and folders bound to a Myllra channel: its `mylla:bind` messages make devices members, and the daemon posts a summary of the changes there, at most every 30 s per folder. Passkeys, sign-in to Myllra in the browser, and pairing with a code, whose invitations go from member to member without a channel.
 
-Not yet: passkeys and `mylla pair`, `mylla git export`, `purge`, leases, and removing a member with a command (a signed `mylla:unbind` message in the channel does it). See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults and deviations.
+Not yet: pairing on a local network without Myllra, `mylla git export`, `purge`, leases, and removing a member with a command (a signed `mylla:unbind` message in the channel does it). See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults and deviations.
 
 ## License
 

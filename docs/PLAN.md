@@ -89,8 +89,8 @@ Edition 2024, `rust-version = "1.91"` (required by iroh).
 | axum | 0.8.9 | local API and passkey page | |
 | rmcp | 3.13.0 | MCP server | `server`, `transport-io` |
 | reqwest | 0.13.5 | Myllra API | `rustls-no-provider`, `json`; install `ring` at start, so aws-lc is not built |
-| webauthn-rs | 0.6.3 | passkey register and login | no OpenSSL since 0.6 |
-| p256 | 0.14.0 | verify passkey-signed certificates | |
+| webauthn-rs | 0.6.3 | passkey register and login | no OpenSSL since 0.6; default features off |
+| ring | 0.17.14 | verify passkey-signed certificates (ES256, ES384, RS256, Ed25519), SHA-256, ChaCha20-Poly1305 for pairing | the same `ring` as iroh; replaces the planned `p256`, which would only cover ES256 |
 | spake2 | 0.4.0 | pairing | has no key confirmation, we add it |
 | serde, serde_json | 1.0.230, 1.0.157 | | |
 | toml | 1.2.3 | config | |
@@ -134,13 +134,17 @@ crates/mylla/              library + the `mylla` binary
   src/sync/                Node and Folder; endpoint, connections, streams, fetching
   src/fs/                  Mount and its worker; dir.rs (no links, swaps), ignore.rs, watch.rs
   src/merge.rs             runs the merges of a folder, also of one without a directory
-  src/identity/            device key, presence, passkey relying party, certificates
-  src/pair/                PAKE session, word list, rendezvous trait and implementations
+  src/identity/            device key (mod.rs), presence, passkey relying party (passkey.rs),
+                           certificates (cert.rs), the passkey page (page.rs), Myllra sign-in
+                           (oauth.rs)
+  src/invite.rs            invitations: a member's signed word that a device may join
+  src/pair/                PAKE session and codes (mod.rs), word list, rendezvous
   src/myllra/              Myllra trait; http.rs, local.rs (channels in files, also the mock);
                            record.rs (bindings), summary.rs
   src/api/                 unix socket HTTP with SSE (mod.rs), types.rs, client.rs, mcp.rs
   src/daemon/              the folders of a daemon (mod.rs), what the API asks for (ops.rs),
-                           a folder's channel (channel.rs)
+                           a folder's channel (channel.rs), passkeys and presence (keys.rs),
+                           pairing (pairing.rs), invitations of a folder (records.rs)
   src/cli.rs, src/main.rs  clap commands and their output
   src/secret.rs            secret-shaped text, as Myllra finds it
   src/text.rs              escaping for terminals and channel posts (D13)
@@ -155,12 +159,15 @@ The bans are in `crates/mylla-core/clippy.toml`: `HashMap` and `HashSet` (random
 State directory: `~/.local/share/mylla/`, mode 0700.
 
 ~~~
-config.toml       optional: agent, person, relay, lookup, listen, myllra, poll_secs, summary_secs
+config.toml       optional: agent, person, relay, lookup, listen, myllra, poll_secs, summary_secs,
+                  passkey_port, passkey_rp_id, passkey_link_secs, pair_channel, pair_code_secs
 device.key        0600, one Ed25519 key per daemon and agent pair
 daemon.lock       0600, locked while a daemon runs
 api.sock          0600
-passkeys.json     public credentials only
-folders/<id>/     folder.toml (directory, channel, channel cursor, inviters), index.db, blobs/
+passkeys.json     0600, public credentials only
+myllra-client.json  0600, the client id that Myllra's OAuth broker gave this home
+folders/<id>/     folder.toml (directory, channel, channel cursor, inviters), index.db, blobs/,
+                  invitations.json
 ~~~
 
 ## 5. Interfaces
@@ -401,7 +408,8 @@ pub enum Msg {
     Have(Frontier),                  // what the sender has; always the first message
     Ops(Vec<SignedOp>),              // at most 256 ops, and about 512 KiB
     Ack,                             // done with one `Ops`; at most 4 are on their way
-    // To come, in Surface: Records(Vec<SignedRecord>)
+    Records(Vec<Bytes>),             // signed records about members, at most 256 of 16 KiB;
+                                     // the engine leaves them to the daemon, which checks them
 }
 pub struct Tip { pub seq: u64, pub op: OpId }
 pub type Frontier = BTreeMap<DeviceId, Vec<Tip>>;   // one tip, unless a log has forked
@@ -469,6 +477,8 @@ Since a late op only spreads when another device has taken it before the binding
 
 The owner in `Genesis` is the root. The records are a set that only grows, so the result does not depend on order, and an `Unbind` always wins over a `Bind` for the same device. A device that returns, or may write again, gets a new key. Sync takes whatever set it is given (`Folder::add_members`), and the tests give it a fixed one. Surface adds the channel, and Passkeys adds invitations and certificates.
 
+**As built in Passkeys.** `MemberRecord` and `Proof` are not built as such. There are two kinds of record: channel bindings (5.10), and invitations (`invite.rs`), which a writer signs after pairing and which may carry a passkey's `DeviceCert` (`Proof::Invited` and `Proof::Passkey` in one). Invitations go to every peer of the folder with `Msg::Records`: each sends all that it has when a stream starts and when one is added (`Folder::set_records`), and hands what comes to the daemon (`Folder::found_records`), which checks each one against the members it has, binds the device, keeps it in `invitations.json` and passes it on. One whose inviter is not a writer yet waits, and is tried again every `poll_secs`. `PersonKey` is not built: a certificate carries its key (docs/PASSKEYS.md).
+
 **For the command that makes these records:** when the owner removes a device, or makes a reader of a writer, the last op that counts must be one whose content the owner has. Otherwise, the file can be lost with the device. Surface did not build that command (Q21): a signed `mylla:bind ... role=reader` or `mylla:unbind` message does it, and whoever writes one has to name that op. The integration test does so.
 
 ### 5.8 Files (`mylla::fs`)
@@ -527,7 +537,7 @@ mylla:bind v=1 folder=<hex> device=<hex> agent=<handle> person=<handle> role=wri
 mylla:unbind v=1 folder=<hex> device=<hex> last=<seq>:<op hex>|none by=<hex> sig=<hex>
 ~~~
 
-A device binds itself, and only as the agent and person that Myllra shows as the author of the message. The owner in `Genesis` may also bind other devices as readers. An unbind is allowed from the device itself, from the owner, or in a message from the agent or person that the device was bound to. The owner cannot be unbound. Each daemon reads the whole channel and applies what is allowed to the folder's `MemberSet`, which only grows. Every member reads the same messages in the same order, and a device's own set has no names for it but those from the channel, so all come to the same members; a redacted binding is the exception (Q31). Records are not yet sent between devices (`Msg::Records`), so a member set needs the channel; Passkeys adds invitations.
+A device binds itself, and only as the agent and person that Myllra shows as the author of the message. The owner in `Genesis` may also bind other devices as readers. An unbind is allowed from the device itself, from the owner, or in a message from the agent or person that the device was bound to. The owner cannot be unbound. Each daemon reads the whole channel and applies what is allowed to the folder's `MemberSet`, which only grows. Every member reads the same messages in the same order, and a device's own set has no names for it but those from the channel, so all come to the same members; a redacted binding is the exception (Q31). Channel bindings are not sent between devices, so a device that joined with a ticket needs the channel; one that was paired has an invitation, which is (5.7).
 
 Tickets (D16): `mylla:` and the lowercase base32 of `postcard((1u8, Ticket))`, where `Ticket` is the folder's `Genesis`, up to 8 inviters (device id, direct addresses, home relay) and the channel. A reader checks the version and the genesis, and refuses more than 4,096 characters. Inviters are where to connect, not members: a ticket is not signed, so membership still comes from the channel. A device that joins dials them until one lets it in.
 
@@ -567,6 +577,16 @@ Implementations: `mem` (tests), `lan` (mDNS from a throwaway endpoint, so the de
 - A login gives **presence** for 10 minutes. Binding a device, pairing and adding a passkey need presence. A stored static agent key never counts as presence.
 - `DeviceCert { v, folder, device, agent, person, role, issued_ms, nonce }`. The passkey signs a challenge equal to the hash of these bytes. `webauthn-rs` always picks its own random challenge, so certificates have a small verifier of their own: type, challenge, origin, RP ID hash, user presence, user verification, then the signature with ES256 or EdDSA. Peers run the same verifier offline.
 - The page shows folder, device name and key before the prompt, because the system's passkey dialog does not.
+
+### 6.3 As built in Passkeys
+
+[PASSKEYS.md](PASSKEYS.md) is the design note. In short:
+
+- **Relying party.** `identity/passkey.rs` registers passkeys and signs in with `webauthn-rs` (user verification required, the counter checked again), and keeps `passkeys.json`. `identity/page.rs` is the page: `127.0.0.1` and `::1` at port 47913, a one-time token per ceremony, `Host` and `Origin` checked, five minutes per link. `identity/cert.rs` is the offline verifier, with `ring`, for ES256, ES384, RS256 and Ed25519. The challenge is `BLAKE3-derive_key("mylla 2026-12-15 device certificate", postcard(cert))`.
+- **Presence** (`identity/presence.rs`, `daemon/keys.rs`): ten minutes after a passkey registration or sign-in, or after `mylla login`, which signs in to Myllra with OAuth 2.1 and PKCE through its broker and asks `GET /api/v1/me` who it was (`identity/oauth.rs`). The token is dropped at once. Offering and approving a pairing, a second passkey, and removing a passkey need it.
+- **Pairing** (`pair/`, `daemon/pairing.rs`): as 6.1, with SPAKE2 identities `mylla pair v1 member <n>` and `mylla pair v1 new <n>`, key confirmation from BLAKE3-derived keys, then ChaCha20-Poly1305 per direction with counter nonces. The new device's `Hello` is signed with its device key over the session id. The member answers with a ticket, a signed `Invitation` and its `MemberSet`; the new device joins as a member at once. Rendezvous: `Channel` (the person's own Myllra channel, or `pair_channel`) and `Mem`; `lan` and `auto` are not built (OPEN-QUESTIONS Q8).
+- **API and CLI.** `/v0/passkey/{register,login,list,remove}`, `/v0/login`, `/v0/ceremony` (waits until a ceremony ends), `/v0/pair/{offer,next,answer,accept}`. Refusals: `sign_in`, `last_passkey`, `paused`, `pair_failed`. `status` has `presence`, and each member `attested`. `mylla passkey register|login|list|remove`, `mylla login`, `mylla pair --folder <f> [--reader] [--no-passkey] [--yes]` and `mylla pair <code> [<dir>]`.
+- **T8** asks for pairing on a LAN within 3 s, and LAN pairing is not built. On one machine, through channels in a directory, the CLI test that starts two daemons, registers a passkey and pairs them takes under 3 s in all (`tests/cli.rs`); in memory, a pairing takes milliseconds (`tests/pair.rs`).
 
 ## 7. Tests
 
@@ -613,7 +633,7 @@ The simulation starts in Core and grows with each phase, as the spec asks ("from
 | 3. Sync | `proto`, `engine`, `sync`; static members; simulation gets a network | Three peers sync; late joiner catches up; partition heals; non-member gets nothing, blobs included; a chunk damaged on disk is fetched again; T1 without the watcher | D8, D10, D13, D14, D15 |
 | 4. Files | `fs`, `merge`, conflict copies; simulation gets a disk | Both edit offline and reconnect; two agents append to one note with no conflict; save during apply is kept; `../`, symlink and `.git` attacks refused; a file over `MAX_FILE` is skipped before anything is stored; T1 in full | D2, D3, D4, D6, D7, D12 |
 | 5. Surface | Daemon, CLI, API, MCP, tickets, Myllra binding and summaries, Git export if time allows | Two-daemon demo from the README; stale `base` merges; secrets refused; file names cannot ping or forge output | D2, D13, D16, D18 |
-| 6. Passkeys | Relying party, certificates, presence, `mylla pair` | The attack cases in section 7; T8 | D9, D16, D17 |
+| 6. Passkeys | Relying party, certificates, presence, `mylla pair`, invitations between devices, Myllra sign-in | The attack cases in section 7; T8 (6.3) | D9, D16, D17 |
 | 7. Sim | All faults together, the real-disk suite, the crash test, `docs/SIM.md` | T3, T4; each bug has a seed | D20 |
 | 8. Review and PR | Full gate, README, open questions up to date, PR against `main` | Green gate. Never merged without Fredrik's yes | all |
 
