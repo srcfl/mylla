@@ -202,7 +202,14 @@ struct Shown {
 }
 
 fn shown_at(state: &FolderState, name: &RelPath) -> Option<Shown> {
-    let tree = state.tree();
+    shown_in(state, &state.tree(), name)
+}
+
+fn shown_in(
+    state: &FolderState,
+    tree: &BTreeMap<RelPath, Vec<VersionId>>,
+    name: &RelPath,
+) -> Option<Shown> {
     let versions = tree.get(name)?.clone();
     let first = state.version(&versions[0])?;
     Some(Shown {
@@ -210,6 +217,26 @@ fn shown_at(state: &FolderState, name: &RelPath) -> Option<Shown> {
         content: first.content?,
         versions,
     })
+}
+
+/// The deletions among the heads of a path.
+fn deletions(state: &FolderState, path: &RelPath) -> Vec<VersionId> {
+    let heads = state.heads(path).into_iter();
+    heads
+        .filter(|head| head.content.is_none())
+        .map(|head| head.id)
+        .collect()
+}
+
+/// The path that `name` shows, and what a caller that looks at it sees, and so what its write
+/// replaces when it names no other base: the versions of the file shown there or, where none is,
+/// the deletions at that path (docs/PLAN.md, 5.2). Never a version that is shown only as a conflict
+/// copy under another name, which the caller did not see (decision D2).
+fn seen_at(state: &FolderState, name: &RelPath) -> (RelPath, Vec<VersionId>) {
+    match shown_at(state, name) {
+        Some(shown) => (shown.path, shown.versions),
+        None => (name.clone(), deletions(state, name)),
+    }
 }
 
 fn hex_versions(versions: &[VersionId]) -> Vec<String> {
@@ -436,11 +463,7 @@ impl Daemon {
             match shown_at(state, &at) {
                 Some(shown) => Ok(shown),
                 // A write after this builds on the deletion.
-                None => Err(state
-                    .heads(&at)
-                    .iter()
-                    .map(|head| head.id)
-                    .collect::<Vec<_>>()),
+                None => Err(deletions(state, &at)),
             }
         });
         let shown = match found.await? {
@@ -507,30 +530,38 @@ impl Daemon {
         let at = name.clone();
         let current = open.folder.view(move |engine| {
             let state = engine.state();
-            let shown = shown_at(state, &at);
+            let tree = state.tree();
+            let shown = shown_in(state, &tree, &at);
             let exec = shown.as_ref().is_some_and(|shown| shown.content.exec);
-            let path = shown.map_or(at, |shown| shown.path);
-            let heads = state.heads(&path);
+            let path = shown
+                .as_ref()
+                .map_or(at.clone(), |shown| shown.path.clone());
             // A writer that sees no file has seen the deletion (docs/PLAN.md, 5.2).
-            let deleted = match heads.iter().all(|head| head.content.is_none()) {
-                true => heads.iter().map(|head| head.id).collect(),
-                false => Vec::new(),
+            let deleted = match shown {
+                Some(_) => Vec::new(),
+                None => deletions(state, &path),
             };
-            (path, exec, deleted)
+            // What stays at the path when a conflict copy of it is deleted: the file shown there,
+            // or else its deletion.
+            let stays = (path != at).then(|| match shown_in(state, &tree, &path) {
+                Some(file) if file.path == path => (Some(file.content), file.versions),
+                _ => (None, deletions(state, &path)),
+            });
+            (path, exec, deleted, stays)
         });
-        let (path, exec, deleted) = current.await?;
+        let (path, exec, deleted, stays) = current.await?;
         // A deletion may clean up what got in before; anything else stays out.
         if bytes.is_some() {
             Self::refuse_ignored(&open, &[&name, &path]).await?;
         }
-        let base = match &request.base {
+        let mut base = match &request.base {
             Some(base) => parse_versions(base)?,
             // A session that never read the file wrote it without knowing what it was. If it has
             // content, both are kept.
             None => self.recall(&open, session, &name).unwrap_or(deleted),
         };
-        let kind = match bytes {
-            Some(bytes) => {
+        let kind = match (bytes, stays) {
+            (Some(bytes), _) => {
                 let source = Box::new(Cursor::new(bytes));
                 let content = open.folder.store().import(source, exec).await?;
                 OpKind::Put {
@@ -538,7 +569,20 @@ impl Daemon {
                     content,
                 }
             }
-            None => OpKind::Delete { path: path.clone() },
+            // Deleting a conflict copy settles the conflict (decision D4): what stays at the path
+            // is written again, over the copy and over itself, as when the copy is deleted on
+            // disk. A deletion of the path itself would hide that file instead.
+            (None, Some((stays, replaced))) => {
+                base.extend(replaced);
+                match stays {
+                    Some(content) => OpKind::Put {
+                        path: path.clone(),
+                        content,
+                    },
+                    None => OpKind::Delete { path: path.clone() },
+                }
+            }
+            (None, None) => OpKind::Delete { path: path.clone() },
         };
         let write = LocalWrite {
             kind,
@@ -626,16 +670,15 @@ impl Daemon {
         let wanted = request.version.clone();
         let found = open.folder.view(move |engine| {
             let state = engine.state();
-            let path = shown_at(state, &at).map_or(at, |shown| shown.path);
+            let (path, seen) = seen_at(state, &at);
             let entries = numbered(state, &path);
             let (_, entry) = find(&entries, &wanted)?;
             let content = entry.version.content.ok_or_else(|| {
                 ApiError::invalid("that version is a deletion; delete the file instead")
             })?;
-            let heads: Vec<_> = state.heads(&path).iter().map(|head| head.id).collect();
-            Ok::<_, ApiError>((path, entry.id, content, heads))
+            Ok::<_, ApiError>((path, entry.id, content, seen))
         });
-        let (path, of, content, heads) = found.await??;
+        let (path, of, content, seen) = found.await??;
         Self::refuse_ignored(&open, &[&name, &path]).await?;
         let write = LocalWrite {
             kind: OpKind::Restore {
@@ -643,8 +686,9 @@ impl Daemon {
                 of,
                 content,
             },
-            // Without the versions that the caller saw, it restores over what the file shows.
-            base: base.unwrap_or(heads),
+            // Without the versions that the caller saw, it restores over what the file shows, and
+            // not over a conflict copy of it.
+            base: base.unwrap_or(seen),
             author: self.author(&request.caller, session),
             precision: Precision::Exact,
             why: request.why.clone(),
@@ -657,14 +701,13 @@ impl Daemon {
         let (open, name) = self.locate(&target)?;
         let entries = open.folder.view(move |engine| {
             let state = engine.state();
-            let path = shown_at(state, &name).map_or(name, |shown| shown.path);
+            let (path, seen) = seen_at(state, &name);
             let entries = numbered(state, &path);
             let entries: Vec<_> = entries
                 .iter()
                 .map(|(n, e)| entry(e, Some(n.clone())))
                 .collect();
-            let heads: Vec<_> = state.heads(&path).iter().map(|head| head.id).collect();
-            (path, entries, hex_versions(&heads))
+            (path, entries, hex_versions(&seen))
         });
         let (path, entries, base) = entries.await?;
         if entries.is_empty() {

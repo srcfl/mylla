@@ -455,6 +455,135 @@ async fn a_blind_write_keeps_both_files() {
     a.stop().await;
 }
 
+/// Every file in the list, with its content.
+async fn files(client: &Client) -> std::collections::BTreeMap<String, String> {
+    let mut files = std::collections::BTreeMap::new();
+    for file in client.list(None, "").await.unwrap().files {
+        let text = content(client, &file.path).await.unwrap();
+        files.insert(file.path, text);
+    }
+    files
+}
+
+/// A session that finds a file deleted has seen the deletion, and not a change that is shown only
+/// as a conflict copy under another name: its next write keeps that change (decision D2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_after_a_deletion_keeps_a_change_that_nobody_saw() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    a.client
+        .write(&write("d.md", "base\n", "s0"))
+        .await
+        .unwrap();
+    a.client.read(&read("d.md", "s1")).await.unwrap();
+    a.client.read(&read("d.md", "s2")).await.unwrap();
+    let edit = write("d.md", "base\nedit by s2\n", "s2");
+    a.client.write(&edit).await.unwrap();
+    let mut delete = write("d.md", "", "s1");
+    delete.content = None;
+    a.client.write(&delete).await.unwrap();
+    let before = files(&a.client).await;
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert!(!before.contains_key("d.md"), "{before:?}");
+
+    let error = a.client.read(&read("d.md", "s3")).await.unwrap_err();
+    assert_eq!(error.code(), "not_found", "{error}");
+    let reply = a
+        .client
+        .write(&write("d.md", "new by s3\n", "s3"))
+        .await
+        .unwrap();
+    assert_ne!(reply.outcome, Outcome::Written, "{reply:?}");
+    let after = files(&a.client).await;
+    assert!(
+        after.values().any(|text| text.contains("edit by s2")),
+        "{after:?}"
+    );
+    assert!(after["d.md"].contains("new by s3"), "{after:?}");
+    a.stop().await;
+}
+
+/// Deleting a conflict copy through the API settles the conflict: the file next to it stays where
+/// it is (decision D4), as when the copy is deleted on disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_a_conflict_copy_keeps_the_file() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    a.client
+        .write(&write("p.md", "one\n", "first"))
+        .await
+        .unwrap();
+    a.client
+        .write(&write("p.md", "two\n", "second"))
+        .await
+        .unwrap();
+    let before = files(&a.client).await;
+    assert_eq!(before.len(), 2, "{before:?}");
+    let copy = before.keys().find(|name| *name != "p.md").unwrap().clone();
+    let kept = before["p.md"].clone();
+
+    a.client.read(&read(&copy, "fixer")).await.unwrap();
+    let mut delete = write(&copy, "", "fixer");
+    delete.content = None;
+    let reply = a.client.write(&delete).await.unwrap();
+    assert_eq!(reply.outcome, Outcome::Written, "{reply:?}");
+    assert_eq!(reply.path, "p.md");
+    assert!(reply.conflict_copies.is_empty(), "{reply:?}");
+    let after = files(&a.client).await;
+    assert_eq!(after, [("p.md".to_owned(), kept.clone())].into());
+    until("the copy is gone from disk", || async {
+        let names: Vec<_> = fs::read_dir(&a.files).unwrap().flatten().collect();
+        names.len() == 1 && fs::read_to_string(a.files.join("p.md")).ok() == Some(kept.clone())
+    })
+    .await;
+
+    // A deletion with nothing to settle is one.
+    a.client.read(&read("p.md", "fixer")).await.unwrap();
+    let mut delete = write("p.md", "", "fixer");
+    delete.content = None;
+    let reply = a.client.write(&delete).await.unwrap();
+    assert_eq!(reply.outcome, Outcome::Written, "{reply:?}");
+    assert!(files(&a.client).await.is_empty());
+    a.stop().await;
+}
+
+/// A restore without `base` replaces what the file shows, and not a version that is shown only as
+/// a conflict copy (OPEN-QUESTIONS Q30). `log` gives the same as its `base`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_keeps_a_conflict_copy() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    a.client.write(&write("r.md", "v1\n", "s")).await.unwrap();
+    a.client.write(&write("r.md", "v2\n", "s")).await.unwrap();
+    a.client
+        .write(&write("r.md", "bob's work\n", "bob"))
+        .await
+        .unwrap();
+    let before = files(&a.client).await;
+    assert_eq!(before.len(), 2, "{before:?}");
+    assert_eq!(before["r.md"], "bob's work\n");
+    let log = a.client.log(&target("r.md")).await.unwrap();
+    let shown = a.client.list(None, "").await.unwrap().files;
+    let shown = shown.into_iter().find(|f| f.path == "r.md").unwrap();
+    assert_eq!(log.base, shown.base);
+
+    let restore = RestoreRequest {
+        target: target("r.md"),
+        caller: caller("s"),
+        version: "v1".into(),
+        why: None,
+        base: None,
+        force: false,
+    };
+    let reply = a.client.restore(&restore).await.unwrap();
+    assert_eq!(reply.outcome, Outcome::Conflict, "{reply:?}");
+    let after = files(&a.client).await;
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after["r.md"], "v1\n");
+    assert!(after.values().any(|text| text == "v2\n"), "{after:?}");
+    a.stop().await;
+}
+
 /// Spec §4.7: secret-shaped text is refused unless forced, and the error never shows it.
 #[tokio::test(flavor = "multi_thread")]
 async fn secrets_are_refused_unless_forced() {
@@ -1165,8 +1294,14 @@ async fn a_write_over_many_versions_of_a_file_is_made() {
     let reply = a.client.write(&write("n.md", "new\n", "s")).await.unwrap();
     assert_eq!(reply.outcome, Outcome::Written, "{reply:?}");
 
+    // Twenty that each saw that version, and not each other.
+    let over = WriteRequest {
+        base: Some(vec![reply.version.clone()]),
+        caller: blind.caller.clone(),
+        ..write("n.md", "same\n", "")
+    };
     for _ in 0..20 {
-        a.client.write(&blind).await.unwrap();
+        a.client.write(&over).await.unwrap();
     }
     let restore = RestoreRequest {
         target: target("n.md"),

@@ -8,9 +8,13 @@
 //! another person, or a reader.
 //!
 //! An invitation for a device that is bound already adds to what it is bound as, as a binding in
-//! the channel does ([`MemberSet::bind`]): a reader stays one, and the greater names count. Only
-//! the device can ask for anything else, and then every member ends with the same set, in whatever
-//! order the invitations come (decision D9).
+//! the channel does ([`MemberSet::bind`]): a reader stays one, and the greater names count. But an
+//! invitation never makes a reader of a device that is bound as a writer: its claim as a reader can
+//! only be from a pairing that it left before it joined, and would hide all that it wrote since.
+//! Only the device can ask for anything else. An honest member passes on no invitation that would
+//! change what it knows the device as, so every member ends with the same set, in whatever order
+//! the invitations come (decision D9), unless two members let one device in as two roles at once
+//! (OPEN-QUESTIONS Q39).
 //!
 //! An invitation may carry a certificate from the person's passkey ([`PasskeyCert`]). Then any peer
 //! can check, without the network, that a human with that passkey vouched for the device, and not
@@ -165,8 +169,10 @@ impl Invitation {
     ///   invites devices of its own person, so that it cannot bind a device as someone else's.
     ///
     /// A device that is bound already is bound as both, as [`MemberSet::bind`] says. That cannot
-    /// make a reader of a writer, or rename it, against its will: it signed the names and the role
-    /// itself. Whether a passkey vouched for the device does not matter here.
+    /// rename it against its will: it signed the names itself. Nor does an invitation make a
+    /// reader of a device that is bound as a writer, although it signed that role too: in a
+    /// pairing that it left before it joined, as with an old claim. Whether a passkey vouched for
+    /// the device does not matter here.
     pub fn admit(&self, genesis: &Genesis, members: &MemberSet) -> Result<Member, Refused> {
         if self.folder != genesis.id() {
             return Err(Refused::OtherFolder);
@@ -175,9 +181,14 @@ impl Invitation {
             return Err(Refused::Itself);
         }
         let by_owner = self.by == genesis.owner;
+        // A reader that never wrote: never a device that is bound as a writer, from an old claim,
+        // as that would hide all that it wrote since.
+        let is_writer = members
+            .get(self.device)
+            .is_some_and(|member| member.role == Role::Writer);
         match self.role {
             Role::Writer => {}
-            Role::Reader(None) if by_owner => {}
+            Role::Reader(None) if by_owner && !is_writer => {}
             Role::Reader(_) => return Err(Refused::Role),
         }
         if !members.is_writer(self.by) {
@@ -452,34 +463,36 @@ mod tests {
         assert_eq!(Invitation::open(&forged.sign(&key(4))), None);
     }
 
-    /// A device that claimed two roles, as in two pairings at once, is bound as both, in whatever
-    /// order they come: as a reader, the same on every peer.
+    /// A device that claimed two roles, in two pairings one after the other, is a reader only if
+    /// that came first: an old claim as a reader would hide all that the writer wrote since
+    /// (OPEN-QUESTIONS Q39). The greater names count in any order.
     #[test]
-    fn invitations_for_one_device_count_the_same_in_any_order() {
+    fn a_claim_as_a_reader_does_not_demote_a_writer() {
         let (genesis, mut members) = team();
         members.bind(key(4).id(), member(Role::Writer, "alice", "alice-codex"));
         let writer = named(4, 5, "alice", "alice-phone", Role::Writer);
         let reader = named(1, 5, "alice", "alice-phone", Role::Reader(None));
         let renamed = named(4, 5, "alice", "alice-zphone", Role::Writer);
-        let orders = [
-            [&writer, &reader, &renamed],
-            [&reader, &renamed, &writer],
-            [&renamed, &writer, &reader],
-        ];
-        let after: Vec<MemberSet> = orders
-            .iter()
-            .map(|order| {
-                let mut after = members.clone();
-                for invitation in order {
-                    let member = invitation.admit(&genesis, &after).unwrap();
+        let phone = |order: &[&Invitation]| {
+            let mut after = members.clone();
+            for invitation in order {
+                if let Ok(member) = invitation.admit(&genesis, &after) {
                     after.bind(invitation.device, member);
                 }
-                after
-            })
-            .collect();
-        assert!(after.iter().all(|set| *set == after[0]));
-        let phone = after[0].get(key(5).id()).unwrap();
-        assert_eq!(*phone, member(Role::Reader(None), "alice", "alice-zphone"));
+            }
+            after.get(key(5).id()).cloned().unwrap()
+        };
+        let as_writer = member(Role::Writer, "alice", "alice-zphone");
+        assert_eq!(phone(&[&writer, &reader, &renamed]), as_writer);
+        assert_eq!(phone(&[&renamed, &writer, &reader]), as_writer);
+        let as_reader = member(Role::Reader(None), "alice", "alice-zphone");
+        assert_eq!(phone(&[&reader, &renamed, &writer]), as_reader);
+        let mut bound = members.clone();
+        bound.bind(writer.device, writer.member());
+        assert_eq!(reader.admit(&genesis, &bound), Err(Refused::Role));
+        // Removed as a writer: still not a reader that never wrote.
+        bound.remove(writer.device, None);
+        assert_eq!(reader.admit(&genesis, &bound), Err(Refused::Role));
     }
 
     /// A writer cannot bind a new device as another person's agent; the owner can, as it says

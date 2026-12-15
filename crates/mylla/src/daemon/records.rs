@@ -21,7 +21,7 @@ use bytes::Bytes;
 use data_encoding::BASE64URL_NOPAD;
 use mylla_core::{
     id::{DeviceId, Hash},
-    member::MemberSet,
+    member::{Member, MemberSet, Role},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -56,6 +56,13 @@ pub(super) struct Records {
     /// ([`vouched`](crate::invite::vouched)). All of them are kept, so that every device with the
     /// same invitations says the same.
     pub(super) certified: BTreeMap<DeviceId, BTreeSet<(DeviceId, String)>>,
+}
+
+impl Records {
+    /// Whether an invitation has been taken here.
+    pub(super) fn has(&self, id: &Hash) -> bool {
+        self.ids.contains(id)
+    }
 }
 
 /// Where invitations come from.
@@ -162,12 +169,16 @@ impl Daemon {
             let room = MAX_KEPT.saturating_sub(records.kept.len());
             (room, records.persons.clone())
         };
-        // In rounds, since one may invite the inviter of another.
+        // In rounds, since one may invite the inviter of another. Writers first: an invitation
+        // makes no reader of a writer, so of two for one device, the writer's counts here as
+        // where it came first (OPEN-QUESTIONS Q39).
+        let mut order: Vec<_> = candidates.iter().collect();
+        order.sort_by_key(|(_, candidate)| candidate.invitation.role != Role::Writer);
         let mut admitted: Vec<Hash> = Vec::new();
         let mut added = MemberSet::new(&open.genesis);
         'rounds: loop {
             let mut progress = false;
-            for (id, candidate) in &candidates {
+            for &(id, candidate) in &order {
                 if admitted.contains(id) {
                     continue;
                 }
@@ -267,6 +278,9 @@ impl Daemon {
     ) -> Result<(), String> {
         let members = open.folder.view(|e| e.state().members().clone()).await;
         let members = members.map_err(|error| error.to_string())?;
+        if known_otherwise(&members, invitation.device, &invitation.member()) {
+            return Err("the folder knows the device as something else by now".into());
+        }
         invitation
             .admit(&open.genesis, &members)
             .map_err(|why| why.to_string())?;
@@ -277,6 +291,14 @@ impl Daemon {
         }
         Ok(())
     }
+}
+
+/// Whether the folder knows a device as other than `member`: then an invitation for it would
+/// demote or rename it, which could hide all that it wrote, or let a removed device back in. A
+/// device that is bound as the same can be invited again, as after a pairing that it left.
+pub(super) fn known_otherwise(members: &MemberSet, device: DeviceId, member: &Member) -> bool {
+    let as_before = members.is_member(device) && !members.would_change(device, member);
+    members.knows(device) && !as_before
 }
 
 /// Takes what peers send until the daemon stops, and tries waiting invitations again now and
@@ -313,31 +335,32 @@ mod tests {
     use crate::{daemon::Options, invite::claim};
 
     fn invitation(by: &DeviceKey, folder: FolderId, device: &DeviceKey, person: &str) -> Bytes {
+        as_role(by, folder, device, person, Role::Writer)
+    }
+
+    fn as_role(
+        by: &DeviceKey,
+        folder: FolderId,
+        device: &DeviceKey,
+        person: &str,
+        role: Role,
+    ) -> Bytes {
         let agent = format!("{person}-claude");
         Invitation {
             folder,
             device: device.id(),
             agent: agent.clone(),
             person: person.into(),
-            role: Role::Writer,
+            role,
             by: by.id(),
             issued_ms: 1,
-            claim: claim(device, folder, &agent, person, Role::Writer),
+            claim: claim(device, folder, &agent, person, role),
             cert: None,
         }
         .sign(by)
     }
 
-    fn key(n: u32) -> DeviceKey {
-        let mut seed = [7; 32];
-        seed[..4].copy_from_slice(&n.to_le_bytes());
-        DeviceKey::from_bytes(&seed)
-    }
-
-    /// A writer that mints invitations for keys of its own fills only its own person's part of
-    /// the invitations that a folder keeps.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn one_person_fills_only_its_own_part() {
+    async fn alone() -> (tempfile::TempDir, Daemon) {
         let dir = tempfile::tempdir().unwrap();
         let (home, files) = (dir.path().join("home"), dir.path().join("files"));
         for dir in [&home, &files] {
@@ -348,6 +371,44 @@ mod tests {
         fs::write(home.join("config.toml"), config).unwrap();
         let daemon = Daemon::start(&home, Options::default()).await.unwrap();
         daemon.share(&files, None).await.unwrap();
+        (dir, daemon)
+    }
+
+    fn key(n: u32) -> DeviceKey {
+        let mut seed = [7; 32];
+        seed[..4].copy_from_slice(&n.to_le_bytes());
+        DeviceKey::from_bytes(&seed)
+    }
+
+    /// A device that claimed both roles, with an invitation for each: a peer that gets both at
+    /// once counts it as a writer, as one that got the writer's first does. Taken at once, they are
+    /// looked at in the order of their ids, which differs with each folder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_two_roles_at_once_the_writer_counts() {
+        for reader_first in [true, false, true, false] {
+            let (_dir, daemon) = alone().await;
+            let open = daemon.folders().pop().unwrap();
+            let (folder, owner, phone) = (open.id(), &daemon.0.key, key(1));
+            let mut both = vec![
+                as_role(owner, folder, &phone, "alice", Role::Reader(None)),
+                as_role(owner, folder, &phone, "alice", Role::Writer),
+            ];
+            if !reader_first {
+                both.reverse();
+            }
+            let bound = daemon.take_invitations(&open, both, Source::Peers).await;
+            assert_eq!(bound.unwrap(), [phone.id()]);
+            let members = open.folder.view(|e| e.state().members().clone()).await;
+            assert!(members.unwrap().is_writer(phone.id()));
+            daemon.close().await;
+        }
+    }
+
+    /// A writer that mints invitations for keys of its own fills only its own person's part of
+    /// the invitations that a folder keeps.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_person_fills_only_its_own_part() {
+        let (_dir, daemon) = alone().await;
         let open = daemon.folders().pop().unwrap();
         let (folder, owner) = (open.id(), &daemon.0.key);
 

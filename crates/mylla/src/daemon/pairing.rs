@@ -17,12 +17,19 @@ use mylla_core::{
 };
 use rand::random;
 use tokio::{
+    select,
     sync::{oneshot, watch},
     time::{Instant, timeout, timeout_at},
 };
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use tracing::{debug, info};
 
-use super::{ApiError, Daemon, Open, keys::now_ms, lock, records::Source};
+use super::{
+    ApiError, Daemon, Open,
+    keys::now_ms,
+    lock,
+    records::{Source, known_otherwise},
+};
 use crate::{
     api::types::{PairAcceptReply, PairOfferReply, PairState},
     identity::cert::{DeviceCert, VERSION as CERT_VERSION, fingerprint},
@@ -87,6 +94,70 @@ fn step(state: &watch::Sender<PairState>, change: impl FnOnce(&mut PairState)) {
         change(now);
         now.step += 1;
     });
+}
+
+/// What the new device tells the member when it stops before it joined.
+const STOPPED: &str = "the device stopped before it joined";
+/// How long the new device tries to tell the member whether it joined.
+const TELL: Duration = Duration::from_secs(20);
+
+/// What the new device owes the member once it has said who it is: whether it joined. If the
+/// pairing ends before it says so, as when the caller goes away (Ctrl-C) or the daemon stops, a
+/// task says that it did not, so that the member binds nothing. In a Myllra channel nothing else
+/// would tell the member that this side has gone (docs/PASSKEYS.md). Until then, the daemon waits
+/// for it when it stops.
+struct Owed {
+    session: Option<Session>,
+    tasks: TaskTracker,
+    _running: TaskTrackerToken,
+}
+
+impl Owed {
+    fn new(daemon: &Daemon, session: Session) -> Self {
+        Self {
+            session: Some(session),
+            tasks: daemon.0.tasks.clone(),
+            _running: daemon.0.tasks.token(),
+        }
+    }
+
+    fn session(&mut self) -> &mut Session {
+        self.session.as_mut().expect("held until it is said")
+    }
+
+    async fn say(mut self, joined: Joined) {
+        if let Some(session) = self.session.take() {
+            tell(session, joined).await;
+        }
+    }
+
+    /// The member has ended the pairing: it waits for nothing.
+    fn forget(mut self) {
+        self.session = None;
+    }
+}
+
+impl Drop for Owed {
+    fn drop(&mut self) {
+        if let Some(session) = self.session.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let stopped = Joined::No(STOPPED.into());
+            self.tasks.spawn_on(tell(session, stopped), &runtime);
+        }
+    }
+}
+
+fn stopped() -> ApiError {
+    ApiError::new("unavailable", "the daemon stopped")
+}
+
+async fn tell(mut session: Session, joined: Joined) {
+    match timeout(TELL, session.send(&joined)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => debug!(%error, "cannot tell the member whether this device joined"),
+        Err(_) => debug!("cannot tell the member in time whether this device joined"),
+    }
 }
 
 /// A folder that this device is pairing into, until the pairing ends.
@@ -308,9 +379,7 @@ impl Daemon {
             person: hello.person.clone(),
             agent: hello.agent.clone(),
         };
-        let as_before =
-            members.is_member(hello.device) && !members.would_change(hello.device, &member);
-        if members.knows(hello.device) && !as_before {
+        if known_otherwise(&members, hello.device, &member) {
             return refuse(&mut session, "the device is in the folder already").await;
         }
         if self.device() != open.genesis.owner && hello.person != self.me().person {
@@ -328,7 +397,8 @@ impl Daemon {
             claim: hello.claim.clone(),
             cert: None,
         };
-        // Asked before the person is, and again before the invitation is given.
+        // Asked before the person is, again before the invitation is given, and once more before
+        // it is taken.
         let cannot =
             |why: String| PairError::Refused(format!("this device cannot invite now: {why}"));
         if let Err(why) = self.may_invite(open, &invitation).await {
@@ -377,7 +447,10 @@ impl Daemon {
         // If this fails, the device never had the invitation.
         session.send(&welcome).await?;
         // Only a device that has joined is bound. If it does not say, it may have: then it needs
-        // to be let in, and if it has not, it can pair again as the same.
+        // to be let in, and if it has not, it can pair again as the same. Not as a reader: its
+        // claim for that role may be old, from a pairing that it left before it could say, and
+        // then it would hide all that the device wrote since (OPEN-QUESTIONS Q39). A device that
+        // stops says so (`Owed`), so silence means that it crashed or the way is broken.
         let unsure = match timeout(JOINED, session.recv::<Joined>()).await {
             Ok(Ok(Joined::Yes)) => false,
             Ok(Ok(Joined::No(why))) => {
@@ -386,12 +459,27 @@ impl Daemon {
                     said(&why)
                 )));
             }
+            _ if role != Role::Writer => {
+                return Err(PairError::Refused(
+                    "the device did not say that it joined, so it is not let in as a reader; if \
+                     it has not joined, pair it again"
+                        .into(),
+                ));
+            }
             _ => true,
         };
+        // Asked again: meanwhile, the device may have joined as something else, through another
+        // pairing.
+        if let Err(why) = self.may_invite(open, &invitation).await {
+            return Err(cannot(why));
+        }
+        // A device that is bound already syncs as soon as it has joined, and may have passed the
+        // invitation on by now: then it counts as taken here too.
+        let id = Invitation::id(&bytes);
         let invited = self
             .take_invitations(open, vec![bytes], Source::Paired)
             .await;
-        if !invited.is_ok_and(|devices| devices.contains(&hello.device)) {
+        if invited.is_err() || !lock(&open.records).has(&id) {
             return Err(PairError::Refused(
                 "this device can no longer let the device in; pair it with another member".into(),
             ));
@@ -535,7 +623,7 @@ impl Daemon {
                 .map(|place| (guard, place)),
             Err(error) => Err(error),
         };
-        let (_pairing, place) = match place {
+        let (pairing, place) = match place {
             Ok(place) => place,
             Err(error) => {
                 let _ = session.send(&Join::No(error.message.clone())).await;
@@ -551,44 +639,61 @@ impl Daemon {
             &machine_name(),
         );
         session.send(&Join::Hello(hello)).await?;
-        let answer = timeout(ANSWER + ANSWER_WAY, session.recv::<Answer>())
-            .await
-            .map_err(|_| PairError::NoAnswer)??;
-        let (ticket, invitation, members) = match answer {
+        let mut owed = Owed::new(self, session);
+        let answer = select! {
+            answer = timeout(ANSWER + ANSWER_WAY, owed.session().recv::<Answer>()) => answer,
+            () = self.0.cancel.cancelled() => return Err(stopped()),
+        };
+        let (ticket, invitation, members) = match answer.map_err(|_| PairError::NoAnswer)?? {
             Answer::Welcome {
                 ticket,
                 invitation,
                 members,
             } => (ticket, invitation, members),
             Answer::Refused(why) => {
+                owed.forget();
                 return Err(PairError::Refused(said(&why)).into());
             }
         };
-        let ticket: Ticket = ticket
-            .parse()
-            .map_err(|_| ApiError::from(PairError::Damaged))?;
-        let (opened, checked) =
-            Invitation::open(&invitation).ok_or(ApiError::from(PairError::Damaged))?;
-        let fits = opened.device == self.device()
-            && opened.folder == folder
-            && ticket.genesis == joining.genesis
-            && opened.role == joining.role
-            && opened.agent == me.agent
-            && opened.person == me.person;
-        if !fits {
-            return Err(PairError::Damaged.into());
-        }
-        let invited = Some((members, opened.clone(), Bytes::from(invitation)));
-        let joined = self
-            .join_with(ticket, place.as_deref(), existing, invited)
-            .await;
-        // The member binds this device only once it hears that it has joined.
-        let said = match &joined {
-            Ok(_) => Joined::Yes,
-            Err(error) => Joined::No(error.message.clone()),
+        let fits = match (ticket.parse::<Ticket>(), Invitation::open(&invitation)) {
+            (Ok(ticket), Some((opened, checked)))
+                if opened.device == self.device()
+                    && opened.folder == folder
+                    && ticket.genesis == joining.genesis
+                    && opened.role == joining.role
+                    && opened.agent == me.agent
+                    && opened.person == me.person =>
+            {
+                Some((ticket, opened, checked))
+            }
+            _ => None,
         };
-        let _ = session.send(&said).await;
-        let joined = joined?;
+        let Some((ticket, opened, checked)) = fits else {
+            let no = Joined::No("the answer does not fit the code".into());
+            owed.say(no).await;
+            return Err(PairError::Damaged.into());
+        };
+        // From here on, the join goes through and the member hears how it went, also if the caller
+        // goes away meanwhile: the member binds this device only once it hears that it has joined.
+        let invited = Some((members, opened.clone(), Bytes::from(invitation)));
+        let daemon = self.clone();
+        let joined = self.0.tasks.spawn(async move {
+            let _pairing = pairing;
+            let joined = match daemon.0.cancel.is_cancelled() {
+                true => Err(stopped()),
+                false => {
+                    let joining = daemon.join_with(ticket, place.as_deref(), existing, invited);
+                    joining.await
+                }
+            };
+            let said = match &joined {
+                Ok(_) => Joined::Yes,
+                Err(error) => Joined::No(error.message.clone()),
+            };
+            owed.say(said).await;
+            joined
+        });
+        let joined = joined.await.map_err(ApiError::internal)??;
         debug!(%folder, "joined with a code");
         Ok(PairAcceptReply {
             folder: joined.folder,

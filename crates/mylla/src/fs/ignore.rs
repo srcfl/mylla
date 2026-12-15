@@ -85,7 +85,8 @@ impl Ignore {
         }
     }
 
-    /// Also if it is in a directory that is ignored.
+    /// Also if it is in a directory that is ignored. Never the rules themselves: ignored, they
+    /// would stop syncing, and the other devices would publish what they keep out.
     pub fn is_ignored(&self, path: &str, is_dir: bool) -> bool {
         let is_ignored = |rules: &Gitignore| {
             matches!(
@@ -93,7 +94,9 @@ impl Ignore {
                 Match::Ignore(_)
             )
         };
-        !path.is_empty() && (is_ignored(&self.always) || self.rules.iter().any(is_ignored))
+        !path.is_empty()
+            && path != RULES
+            && (is_ignored(&self.always) || self.rules.iter().any(is_ignored))
     }
 }
 
@@ -190,6 +193,29 @@ mod tests {
         let none = Ignore::all(&[] as &[&str]);
         assert!(none.is_ignored("target/x", false));
         assert!(!none.is_ignored("a/x", false));
+    }
+
+    /// Ignored, the rules would stop syncing, in both directions, and the other devices would
+    /// publish what they keep out.
+    #[test]
+    fn the_rules_never_ignore_themselves() {
+        for rules in [
+            ".*\n",
+            "*\n!*.md\n",
+            "/*\n!/notes/\n",
+            ".myllaignore\n",
+            "*\n",
+        ] {
+            let ignore = Ignore::new(rules);
+            assert!(!ignore.is_ignored(RULES, false), "{rules:?}");
+            assert!(!ignore.is_ignored(RULES, true), "{rules:?}");
+        }
+        let both = Ignore::all(&[".*\n", "*\n!*.md\n"]);
+        assert!(!both.is_ignored(RULES, false));
+        // Only the file at the top.
+        let ignore = Ignore::new(".*\n");
+        assert!(ignore.is_ignored("a/.myllaignore", false));
+        assert!(ignore.is_ignored(".other", false));
     }
 
     #[test]

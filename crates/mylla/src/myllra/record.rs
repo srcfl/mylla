@@ -181,7 +181,8 @@ fn read_tip(text: &str) -> Option<Option<Tip>> {
 /// Adds what a record says to `members`, if the one who posted and signed it may say it.
 ///
 /// - A device binds itself, with the agent that posted the message and that agent's person.
-/// - The owner makes a device a reader.
+/// - The owner makes a device a reader. That adds the role alone: the names in such a binding do
+///   not count, since nobody but the device can say whose agent it is.
 /// - A device is unbound by itself, by the owner, or by a message from the agent or the person it
 ///   was bound to, as for a device that is lost.
 pub fn apply(
@@ -207,10 +208,17 @@ pub fn apply(
             if !is_self && !by_owner {
                 return Err(Refused::NotAllowed);
             }
+            // Names come only from the device's own binding, whose author Myllra names. The
+            // owner's adds the role alone: empty names never win over others (`MemberSet::bind`),
+            // so it can neither pass a key of its own off as someone else's agent, nor rename one.
+            let (person, agent) = match is_self {
+                true => (person.clone(), agent.clone()),
+                false => (String::new(), String::new()),
+            };
             let member = Member {
                 role: *role,
-                person: person.clone(),
-                agent: agent.clone(),
+                person,
+                agent,
             };
             members.bind(device, member);
         }
@@ -220,7 +228,8 @@ pub fn apply(
             }
             let bound = members.get(device);
             let is_theirs = bound.is_some_and(|member| {
-                member.agent == author.agent || member.person == author.person
+                let same = |ours: &str, theirs: &str| !ours.is_empty() && ours == theirs;
+                same(&member.agent, &author.agent) || same(&member.person, &author.person)
             });
             if signed.by != device && signed.by != genesis.owner && !is_theirs {
                 return Err(Refused::NotAllowed);
@@ -399,6 +408,78 @@ mod tests {
         assert_eq!(
             apply(&mut members, &genesis, Some(&alice), &signed),
             Err(Refused::Owner)
+        );
+    }
+
+    /// Names come only from the device's own binding, which Myllra says who posted. The owner's
+    /// binding of another device adds the role alone: it can neither make a key of its own pass for
+    /// carol's, nor give bob's device other names, in whatever order the bindings come.
+    #[test]
+    fn the_owner_gives_no_names() {
+        let genesis = genesis();
+        let alice = who("alice-claude", "alice");
+        let owners = |n: u8, agent: &str, person: &str, role: Role| {
+            let text = bind(n, agent, person, role).sign(genesis.id(), &key(1));
+            parse(&text.unwrap()).unwrap()
+        };
+        // A key that only the owner holds, bound as carol's reader with ops that count.
+        let mut members = MemberSet::new(&genesis);
+        let last = Some(Tip {
+            seq: 2,
+            op: OpId(Hash([9; 32])),
+        });
+        let fake = owners(3, "carol-claude", "carol", Role::Reader(last));
+        apply(&mut members, &genesis, Some(&alice), &fake).unwrap();
+        let bound = members.get(key(3).id()).unwrap();
+        assert_eq!(
+            (bound.role, bound.person.as_str()),
+            (Role::Reader(last), "")
+        );
+        assert_eq!(bound.agent, "");
+
+        // Bob's device, made a reader under names that would win.
+        let bob = who("bob-claude", "bob");
+        let own = bind(2, "bob-claude", "bob", Role::Writer).sign(genesis.id(), &key(2));
+        let own = parse(&own.unwrap()).unwrap();
+        let renamed = owners(2, "zed-claude", "zed", Role::Reader(None));
+        for order in [[&own, &renamed], [&renamed, &own]] {
+            let mut members = MemberSet::new(&genesis);
+            for signed in order {
+                let author = if signed.by == key(2).id() {
+                    &bob
+                } else {
+                    &alice
+                };
+                apply(&mut members, &genesis, Some(author), signed).unwrap();
+            }
+            let bound = members.get(key(2).id()).unwrap();
+            assert_eq!(bound.role, Role::Reader(None));
+            assert_eq!(
+                (bound.person.as_str(), bound.agent.as_str()),
+                ("bob", "bob-claude")
+            );
+            // So zed's agents cannot unbind it.
+            let unbind = Record::Unbind {
+                device: key(2).id(),
+                last: None,
+            };
+            let signed = parse(&unbind.sign(genesis.id(), &key(5)).unwrap()).unwrap();
+            let zed = who("zed-claude", "zed");
+            assert_eq!(
+                apply(&mut members, &genesis, Some(&zed), &signed),
+                Err(Refused::NotAllowed)
+            );
+        }
+        // Nor can someone without names unbind a device that has none.
+        let unbind = Record::Unbind {
+            device: key(3).id(),
+            last: None,
+        };
+        let signed = parse(&unbind.sign(genesis.id(), &key(5)).unwrap()).unwrap();
+        let nobody = who("", "");
+        assert_eq!(
+            apply(&mut members, &genesis, Some(&nobody), &signed),
+            Err(Refused::NotAllowed)
         );
     }
 

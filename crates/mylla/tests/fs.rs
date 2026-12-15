@@ -458,6 +458,38 @@ async fn secrets_and_what_the_rules_say_stay_here() {
     b.close().await;
 }
 
+/// Rules that would ignore everything but notes, `.myllaignore` with it. The rules still go to the
+/// other device, and keep its private files there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn rules_that_ignore_everything_still_sync_themselves() {
+    let mut a = Device::new(0, &[0, 1]).await;
+    a.mount().await;
+    a.write("notes.md", "for everyone");
+    until("written", async || a.ops().await.len() == 1).await;
+    a.write(".myllaignore", "*\n!*.md\n");
+    until("written", async || a.ops().await.len() == 2).await;
+    a.write("private.txt", "mine");
+    a.write(".myllaignore", "*\n!*.md\n# changed\n");
+    until("written", async || a.ops().await.len() == 3).await;
+
+    let mut b = Device::new(1, &[0, 1]).await;
+    b.write("b-private.txt", "mine too");
+    a.knows(&b);
+    b.knows(&a);
+    b.mount().await;
+    until("there", async || b.read(".myllaignore").is_some()).await;
+    until("there", async || b.read("notes.md").is_some()).await;
+    sleep(Duration::from_secs(1)).await;
+    for device in [&a, &b] {
+        let names: BTreeSet<_> = device.ops().await.iter().flat_map(paths).collect();
+        assert_eq!(names, [".myllaignore", "notes.md"].map(String::from).into());
+    }
+    assert!(a.read("b-private.txt").is_none());
+    assert!(b.read("private.txt").is_none());
+    a.close().await;
+    b.close().await;
+}
+
 /// Only the first 64 KiB of the rules count, also for a device that has them from others. A line that
 /// is cut off there does not count either: `later.md.bak` is not `later.md`.
 #[tokio::test(flavor = "multi_thread")]

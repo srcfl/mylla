@@ -253,14 +253,20 @@ async fn pair_answer(
     Ok(Json(daemon.pair_answer(&r.offer, r.yes).await?))
 }
 
+/// Waits up to eleven minutes for the member's answer, so it ends when the server stops. The
+/// member then hears that this device did not join.
 async fn pair_accept(
     State(daemon): State<Daemon>,
+    Extension(Stop(stop)): Extension<Stop>,
     Json(r): Json<PairAcceptRequest>,
 ) -> Reply<types::PairAcceptReply> {
     let path = r.path.as_deref().map(Path::new);
     let parent = r.parent.as_deref().map(Path::new);
     let accepted = daemon.pair_accept(&r.code, path, parent, r.existing);
-    Ok(Json(accepted.await?))
+    match stop.run_until_cancelled(accepted).await {
+        Some(accepted) => Ok(Json(accepted?)),
+        None => Err(ApiError::new("unavailable", "the daemon stopped")),
+    }
 }
 
 #[derive(Deserialize)]

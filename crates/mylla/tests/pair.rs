@@ -17,9 +17,10 @@ use mylla::{
         },
     },
     daemon::{Daemon, Options, SOCKET},
+    myllra::{Identity, Local},
     pair::{
-        Answer, Hello, Join, Joining, as_new,
-        rendezvous::{MeetError, Mem},
+        Answer, Hello, Join, Joined, Joining, Session, as_new,
+        rendezvous::{Channel, MeetError, Mem, Rendezvous},
         words::WORDS,
     },
 };
@@ -69,6 +70,27 @@ impl Device {
     }
 
     async fn start_as(agent: &str, person: &str, mem: &Mem, more: &str) -> Self {
+        Self::start_meeting(agent, person, Arc::new(mem.clone()), more).await
+    }
+
+    /// A daemon of alice's whose pairings meet in a channel of a Myllra in `channels`, as with a
+    /// real one, where nothing tells one side that the other has gone.
+    async fn start_in(agent: &str, channels: &std::path::Path) -> Self {
+        let me = Identity {
+            agent: agent.into(),
+            person: "alice".into(),
+        };
+        let myllra = Arc::new(Local::new(channels, me).unwrap());
+        let channel = Channel::new(myllra, "own-alice".into(), Duration::from_millis(20));
+        Self::start_meeting(agent, "alice", Arc::new(channel), "").await
+    }
+
+    async fn start_meeting(
+        agent: &str,
+        person: &str,
+        rendezvous: Arc<dyn Rendezvous>,
+        more: &str,
+    ) -> Self {
         let dir = tempdir();
         let home = dir.path().join("home");
         fs::create_dir(&home).unwrap();
@@ -79,14 +101,18 @@ impl Device {
         fs::write(home.join("config.toml"), config).unwrap();
         let files = dir.path().join("files");
         fs::create_dir(&files).unwrap();
-        Self::open(dir, mem).await
+        Self::meet_in(dir, rendezvous).await
     }
 
     /// Starts the daemon in a directory from [`start_as`](Self::start_as).
     async fn open(dir: TempDir, mem: &Mem) -> Self {
+        Self::meet_in(dir, Arc::new(mem.clone())).await
+    }
+
+    async fn meet_in(dir: TempDir, rendezvous: Arc<dyn Rendezvous>) -> Self {
         let home = dir.path().join("home");
         let options = Options {
-            rendezvous: Some(Arc::new(mem.clone())),
+            rendezvous: Some(rendezvous),
             ..Options::default()
         };
         let daemon = Daemon::start(&home, options).await.unwrap();
@@ -467,7 +493,7 @@ async fn failed(client: &Client, offer: &str) -> String {
             return now.message.unwrap_or_default();
         }
         assert!(
-            start.elapsed() < Duration::from_secs(60),
+            now.state != "done" && start.elapsed() < Duration::from_secs(60),
             "never failed: {now:?}"
         );
         step = now.step;
@@ -689,7 +715,7 @@ async fn a_device_that_cannot_join_is_not_bound() {
     let _ = stopped.await;
     one.client.pair_answer(&offer.offer, true).await.unwrap();
     let why = failed(&one.client, &offer.offer).await;
-    assert!(why.contains("gone"), "{why}");
+    assert!(why.contains("gone") || why.contains("stopped"), "{why}");
     assert_eq!(one.members().await.len(), 2);
 
     // Without a directory: one with the folder's name, which is in three's directory already.
@@ -728,9 +754,9 @@ async fn a_device_that_cannot_join_is_not_bound() {
     }
 }
 
-/// The new device's side of a pairing that takes the answer and then goes, without saying whether
-/// it joined, as when its process stops then.
-async fn take_the_answer_and_go(mem: &Mem, member: &Device, new: &Device, reader: bool) {
+/// The new device's side of a pairing, by hand with its key: it says hello to a code from
+/// `member`, and its human is asked. Returns the offer and the session.
+async fn say_hello(mem: &Mem, member: &Device, new: &Device, reader: bool) -> (String, Session) {
     let request = PairOfferRequest {
         reader,
         no_passkey: true,
@@ -749,52 +775,48 @@ async fn take_the_answer_and_go(mem: &Mem, member: &Device, new: &Device, reader
         }
     };
     let joining: Joining = session.recv().await.unwrap();
-    let hello = Hello::new(&key, &session, &joining, &me.agent, &me.person, "gone");
+    let hello = Hello::new(&key, &session, &joining, &me.agent, &me.person, "by hand");
     session.send(&Join::Hello(hello)).await.unwrap();
     next_until(&member.client, &offer.offer, "asking").await;
-    member.client.pair_answer(&offer.offer, true).await.unwrap();
+    (offer.offer, session)
+}
+
+/// The new device's side of a pairing that takes the answer and then goes, without saying whether
+/// it joined, as when its process is killed then. Returns how the pairing ended for the member.
+async fn take_the_answer_and_go(
+    mem: &Mem,
+    member: &Device,
+    new: &Device,
+    reader: bool,
+) -> PairState {
+    let (offer, mut session) = say_hello(mem, member, new, reader).await;
+    member.client.pair_answer(&offer, true).await.unwrap();
     let answer: Answer = session.recv().await.unwrap();
     assert!(matches!(answer, Answer::Welcome { .. }));
     drop(session);
-    let done = next_until(&member.client, &offer.offer, "done").await;
-    let message = done.message.unwrap_or_default();
-    assert!(message.contains("did not say"), "{message}");
+    let start = Instant::now();
+    let mut step = 0;
+    loop {
+        let now = member.client.pair_next(&offer, step).await.unwrap();
+        if now.state == "done" || now.state == "failed" {
+            return now;
+        }
+        assert!(start.elapsed() < Duration::from_secs(60), "never ended");
+        step = now.step;
+    }
 }
 
-/// A device that got its invitation but did not say whether it joined is bound, as it may have
-/// joined. If it did not, it can pair again as the same, or join with a ticket, and then it is
-/// what every member sees it as.
+/// A device that got its invitation as a writer but did not say whether it joined is bound, as it
+/// may have joined. If it did not, it can pair again as the same, and then it is what every member
+/// sees it as. As a reader, it is not bound: its claim for that role may be an old one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_that_did_not_say_that_it_joined_can_still_join() {
     let mem = Mem::default();
     let one = Device::start("alice-claude", &mem, "").await;
     let two = Device::start("alice-codex", &mem, "").await;
     let three = Device::start("alice-cursor", &mem, "").await;
-    let share = ShareRequest {
-        path: one.files.display().to_string(),
-        channel: None,
-    };
-    let ticket = one.client.share(&share).await.unwrap().ticket;
+    one.share().await;
     one.sign_in("laptop").await;
-
-    // Invited as a reader, it joins with the ticket, and then sees itself as one too.
-    take_the_answer_and_go(&mem, &one, &two, true).await;
-    assert_eq!(one.role_of(&two).await.as_deref(), Some("reader"));
-    let join = JoinRequest {
-        ticket: ticket.clone(),
-        path: Some(two.files.display().to_string()),
-        existing: false,
-    };
-    two.client.join(&join).await.unwrap();
-    until("the device sees that it is a reader", || async {
-        two.role_of(&two).await.as_deref() == Some("reader")
-    })
-    .await;
-    assert_eq!(one.role_of(&two).await.as_deref(), Some("reader"));
-
-    // Invited as a writer, it pairs again as a writer, and not as anything else.
-    take_the_answer_and_go(&mem, &one, &three, false).await;
-    assert_eq!(one.role_of(&three).await.as_deref(), Some("writer"));
     let plain = PairOfferRequest {
         no_passkey: true,
         ..PairOfferRequest::default()
@@ -803,6 +825,27 @@ async fn a_device_that_did_not_say_that_it_joined_can_still_join() {
         reader: true,
         ..plain.clone()
     };
+
+    // Invited as a reader, it is not let in, and it pairs again.
+    let ended = take_the_answer_and_go(&mem, &one, &two, true).await;
+    assert_eq!(ended.state, "failed", "{ended:?}");
+    let message = ended.message.unwrap_or_default();
+    assert!(message.contains("not let in as a reader"), "{message}");
+    assert_eq!(one.role_of(&two).await, None);
+    let done = pair(&one, &two, &reader).await;
+    assert_eq!(done.message, None);
+    until("the device sees that it is a reader", || async {
+        two.role_of(&two).await.as_deref() == Some("reader")
+    })
+    .await;
+    assert_eq!(one.role_of(&two).await.as_deref(), Some("reader"));
+
+    // Invited as a writer, it pairs again as a writer, and not as anything else.
+    let ended = take_the_answer_and_go(&mem, &one, &three, false).await;
+    assert_eq!(ended.state, "done", "{ended:?}");
+    let message = ended.message.unwrap_or_default();
+    assert!(message.contains("did not say"), "{message}");
+    assert_eq!(one.role_of(&three).await.as_deref(), Some("writer"));
     let offer = one.client.pair_offer(&reader).await.unwrap();
     let refused = three
         .client
@@ -820,6 +863,129 @@ async fn a_device_that_did_not_say_that_it_joined_can_still_join() {
     for device in [one, two, three] {
         device.close().await;
     }
+}
+
+/// A device said hello to a code for a reader, and then nothing, as when it crashed: it signed a
+/// claim as a reader. It paired again, as a writer, and wrote. A yes to the old pairing must not
+/// make a reader of it, which would hide all that it wrote, on every device and on its own disk
+/// (OPEN-QUESTIONS Q39). Neither before the member gives the invitation, nor after the device says
+/// that it joined with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_claim_as_a_reader_does_not_demote_a_writer() {
+    let mem = Mem::default();
+    let one = Device::start("alice-claude", &mem, "").await;
+    let two = Device::start("alice-codex", &mem, "").await;
+    let three = Device::start("alice-cursor", &mem, "").await;
+    one.share().await;
+    one.sign_in("laptop").await;
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+
+    let (old, mut session) = say_hello(&mem, &one, &two, true).await;
+    pair(&one, &two, &plain).await;
+    fs::write(two.files.join("d.txt"), "mine\n").unwrap();
+    until("d.txt is at one's", || async {
+        fs::read_to_string(one.files.join("d.txt")).is_ok()
+    })
+    .await;
+    one.client.pair_answer(&old, true).await.unwrap();
+    let why = failed(&one.client, &old).await;
+    assert!(why.contains("something else"), "{why}");
+    let answer: Answer = session.recv().await.unwrap();
+    assert!(matches!(answer, Answer::Refused(_)), "{answer:?}");
+    drop(session);
+
+    // Three gets the invitation of the old pairing, joins as a writer through another, and then
+    // says that it joined with the old one.
+    let (old, mut session) = say_hello(&mem, &one, &three, true).await;
+    one.client.pair_answer(&old, true).await.unwrap();
+    let answer: Answer = session.recv().await.unwrap();
+    assert!(matches!(answer, Answer::Welcome { .. }), "{answer:?}");
+    pair(&one, &three, &plain).await;
+    fs::write(three.files.join("e.txt"), "mine too\n").unwrap();
+    until("e.txt is at one's", || async {
+        fs::read_to_string(one.files.join("e.txt")).is_ok()
+    })
+    .await;
+    session.send(&Joined::Yes).await.unwrap();
+    let why = failed(&one.client, &old).await;
+    assert!(why.contains("something else"), "{why}");
+
+    sleep(Duration::from_secs(2)).await;
+    for device in [&one, &two, &three] {
+        assert_eq!(device.role_of(&two).await.as_deref(), Some("writer"));
+        assert_eq!(device.role_of(&three).await.as_deref(), Some("writer"));
+        for file in ["d.txt", "e.txt"] {
+            let read = fs::read_to_string(device.files.join(file));
+            assert!(read.is_ok(), "{file}: {read:?}");
+        }
+    }
+    for device in [one, two, three] {
+        device.close().await;
+    }
+}
+
+/// The new device stops while the member asks, as with Ctrl-C or when its daemon stops. In a
+/// Myllra channel nothing tells the member that the other side has gone, so the device says that
+/// it did not join, and nothing is bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_stops_while_asked_is_not_bound_through_a_channel() {
+    let channels = tempdir();
+    let one = Device::start_in("alice-claude", channels.path()).await;
+    let two = Device::start_in("alice-codex", channels.path()).await;
+    one.share().await;
+    one.sign_in("laptop").await;
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    let accept_in = |offer: &str, device: &Device| {
+        let (client, request) = (device.client.clone(), accept(offer, Some(&device.files)));
+        tokio::spawn(async move { client.pair_accept(&request).await })
+    };
+
+    // Ctrl-C.
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let stopped = accept_in(&offer.code, &two);
+    next_until(&one.client, &offer.offer, "asking").await;
+    stopped.abort();
+    let _ = stopped.await;
+    one.client.pair_answer(&offer.offer, true).await.unwrap();
+    let why = failed(&one.client, &offer.offer).await;
+    assert!(why.contains("stopped"), "{why}");
+    assert_eq!(one.members().await.len(), 1);
+
+    // The daemon stops.
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let stopped = accept_in(&offer.code, &two);
+    next_until(&one.client, &offer.offer, "asking").await;
+    let dir = two.stop().await;
+    assert!(stopped.await.unwrap().is_err());
+    one.client.pair_answer(&offer.offer, true).await.unwrap();
+    let why = failed(&one.client, &offer.offer).await;
+    assert!(why.contains("stopped"), "{why}");
+    assert_eq!(one.members().await.len(), 1);
+
+    // It can pair once it is back.
+    let me = Identity {
+        agent: "alice-codex".into(),
+        person: "alice".into(),
+    };
+    let myllra = Arc::new(Local::new(channels.path(), me).unwrap());
+    let channel = Channel::new(myllra, "own-alice".into(), Duration::from_millis(20));
+    let two = Device::meet_in(dir, Arc::new(channel)).await;
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let accepted = accept_in(&offer.code, &two);
+    next_until(&one.client, &offer.offer, "asking").await;
+    one.client.pair_answer(&offer.offer, true).await.unwrap();
+    let done = next_until(&one.client, &offer.offer, "done").await;
+    assert_eq!(done.message, None);
+    accepted.await.unwrap().unwrap();
+    assert_eq!(one.role_of(&two).await.as_deref(), Some("writer"));
+    one.close().await;
+    two.close().await;
 }
 
 /// A device that joined with a ticket, and whose binding the others have not read, does not know
