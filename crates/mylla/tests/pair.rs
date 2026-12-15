@@ -56,16 +56,28 @@ struct Device {
 }
 
 impl Device {
-    /// A daemon without Myllra, whose pairings meet in `mem`.
+    /// A daemon of alice's without Myllra, whose pairings meet in `mem`.
     async fn start(agent: &str, mem: &Mem, more: &str) -> Self {
+        Self::start_as(agent, "alice", mem, more).await
+    }
+
+    async fn start_as(agent: &str, person: &str, mem: &Mem, more: &str) -> Self {
         let dir = tempdir();
         let home = dir.path().join("home");
         fs::create_dir(&home).unwrap();
         let config = format!(
-            "agent = \"{agent}\"\nperson = \"alice\"\nrelay = \"off\"\nlookup = \"off\"\n\
+            "agent = \"{agent}\"\nperson = \"{person}\"\nrelay = \"off\"\nlookup = \"off\"\n\
              listen = \"127.0.0.1:0\"\npoll_secs = 1\nmyllra = \"off\"\npasskey_port = 0\n{more}"
         );
         fs::write(home.join("config.toml"), config).unwrap();
+        let files = dir.path().join("files");
+        fs::create_dir(&files).unwrap();
+        Self::open(dir, mem).await
+    }
+
+    /// Starts the daemon in a directory from [`start_as`](Self::start_as).
+    async fn open(dir: TempDir, mem: &Mem) -> Self {
+        let home = dir.path().join("home");
         let options = Options {
             rendezvous: Some(Arc::new(mem.clone())),
             ..Options::default()
@@ -79,9 +91,7 @@ impl Device {
         });
         let client = Client::new(&socket).unwrap();
         until("answers", || async { client.status().await.is_ok() }).await;
-        let files = dir.path().join("files");
-        fs::create_dir(&files).unwrap();
-        let files = files.canonicalize().unwrap();
+        let files = dir.path().join("files").canonicalize().unwrap();
         Self {
             _dir: dir,
             daemon,
@@ -93,19 +103,51 @@ impl Device {
     }
 
     async fn close(self) {
+        self.stop().await;
+    }
+
+    /// Stops the daemon, and gives back its directory.
+    async fn stop(self) -> TempDir {
         self.stop.cancel();
         self.daemon.close().await;
         self.served.await.unwrap();
+        self._dir
     }
 
-    /// Registers a passkey, which also signs the person in.
+    /// Registers a passkey. That does not sign the person in.
     async fn register(&self, soft: &mut SoftPasskey, label: &str) {
         let started = self.client.register_passkey(label).await.unwrap();
         let used = use_link(&started.url, soft).await;
         assert!(used.status().is_success(), "{:?}", used.text().await);
         let outcome = self.client.ceremony(&started.ceremony).await.unwrap();
         assert!(outcome.done, "{}", outcome.message);
-        assert!(outcome.presence.is_some());
+        assert!(outcome.presence.is_none());
+    }
+
+    /// Signs the person in with a passkey.
+    async fn login(&self, soft: &mut SoftPasskey) {
+        let started = self.client.login_passkey().await.unwrap();
+        let used = use_link(&started.url, soft).await;
+        assert!(used.status().is_success(), "{:?}", used.text().await);
+        let outcome = self.client.ceremony(&started.ceremony).await.unwrap();
+        assert!(outcome.done, "{}", outcome.message);
+        assert_eq!(outcome.presence.unwrap().via, "passkey");
+    }
+
+    /// Registers a first passkey and signs in with it.
+    async fn sign_in(&self, label: &str) -> SoftPasskey {
+        let mut soft = SoftPasskey::new(true);
+        self.register(&mut soft, label).await;
+        self.login(&mut soft).await;
+        soft
+    }
+
+    async fn share(&self) -> String {
+        let share = ShareRequest {
+            path: self.files.display().to_string(),
+            channel: None,
+        };
+        self.client.share(&share).await.unwrap().folder
     }
 
     async fn members(&self) -> Vec<(String, bool)> {
@@ -196,22 +238,26 @@ async fn a_passkey_vouches_for_a_paired_device_and_the_others_learn_of_it() {
     let refused = one.client.pair_offer(&offer).await.unwrap_err();
     assert_eq!(refused.code(), "sign_in", "{refused}");
 
-    // The first passkey needs nobody to be signed in, and signs the person in.
+    // The first passkey needs nobody to be signed in, and does not sign the person in: an agent
+    // could have registered it.
     let mut soft = SoftPasskey::new(true);
     one.register(&mut soft, "laptop").await;
+    let refused = one.client.pair_offer(&offer).await.unwrap_err();
+    assert_eq!(refused.code(), "sign_in", "{refused}");
     let passkeys = one.client.passkeys().await.unwrap();
     assert_eq!(passkeys.len(), 1);
     assert_eq!(passkeys[0].label, "laptop");
     let file = fs::read_to_string(one.daemon.home().join("passkeys.json")).unwrap();
     assert!(!file.to_lowercase().contains("private"), "{file}");
-
-    // The last passkey goes only if that is said.
+    // A second one now needs the person, and so does a removal.
+    let refused = one.client.register_passkey("phone").await.unwrap_err();
+    assert_eq!(refused.code(), "sign_in", "{refused}");
     let remove = RemoveRequest {
         passkey: "laptop".into(),
         last: false,
     };
     let refused = one.client.remove_passkey(&remove).await.unwrap_err();
-    assert_eq!(refused.code(), "last_passkey");
+    assert_eq!(refused.code(), "sign_in", "{refused}");
 
     // A sign-in, and its link works once.
     let started = one.client.login_passkey().await.unwrap();
@@ -225,6 +271,10 @@ async fn a_passkey_vouches_for_a_paired_device_and_the_others_learn_of_it() {
     assert!(outcome.done, "{}", outcome.message);
     assert_eq!(outcome.presence.unwrap().via, "passkey");
     assert!(asked(&started.url).await.is_none());
+
+    // The last passkey goes only if that is said.
+    let refused = one.client.remove_passkey(&remove).await.unwrap_err();
+    assert_eq!(refused.code(), "last_passkey");
 
     // Pairing: the member shows a code, and the new device types it.
     let offer = one.client.pair_offer(&offer).await.unwrap();
@@ -261,8 +311,7 @@ async fn a_passkey_vouches_for_a_paired_device_and_the_others_learn_of_it() {
 
     // The new device invites a third with a passkey of its own. The first learns of it from the
     // second, without a channel.
-    let mut other = SoftPasskey::new(true);
-    two.register(&mut other, "phone").await;
+    let mut other = two.sign_in("phone").await;
     let offer = two
         .client
         .pair_offer(&PairOfferRequest::default())
@@ -291,14 +340,13 @@ async fn a_passkey_vouches_for_a_paired_device_and_the_others_learn_of_it() {
     })
     .await;
 
-    // The invitations are kept: after a restart, the members are the same.
-    let home = one.daemon.home().to_owned();
-    let invitations = fs::read_to_string(
-        home.join("folders")
-            .join(&shared.folder)
-            .join("invitations.json"),
-    );
-    assert!(invitations.unwrap().contains("invitations"));
+    // The invitations are kept: after a restart, the members are the same, and so is what
+    // vouches for them, also on the device that was invited.
+    let before = (one.members().await, two.members().await);
+    assert_eq!(before.0.len(), 3);
+    let one = Device::open(one.stop().await, &mem).await;
+    let two = Device::open(two.stop().await, &mem).await;
+    assert_eq!((one.members().await, two.members().await), before);
     for device in [one, two, three] {
         device.close().await;
     }
@@ -321,13 +369,8 @@ async fn codes_run_out_are_used_once_and_wrong_tries_pause_pairing() {
     )
     .await;
     let two = Device::start("alice-codex", &mem, "").await;
-    let share = ShareRequest {
-        path: one.files.display().to_string(),
-        channel: None,
-    };
-    one.client.share(&share).await.unwrap();
-    let mut soft = SoftPasskey::new(true);
-    one.register(&mut soft, "").await;
+    one.share().await;
+    one.sign_in("").await;
 
     // A passkey link that nobody uses runs out, and its challenge with it.
     let started = one.client.login_passkey().await.unwrap();
@@ -373,4 +416,177 @@ async fn codes_run_out_are_used_once_and_wrong_tries_pause_pairing() {
     assert!(two.client.status().await.unwrap().folders.is_empty());
     one.close().await;
     two.close().await;
+}
+
+/// Pairs `new` into the only folder of `member`, which says yes, without a passkey.
+async fn pair(member: &Device, new: &Device, request: &PairOfferRequest) -> PairState {
+    let offer = member.client.pair_offer(request).await.unwrap();
+    let accepted = tokio::spawn({
+        let (client, request) = (new.client.clone(), accept(&offer.code, Some(&new.files)));
+        async move { client.pair_accept(&request).await }
+    });
+    next_until(&member.client, &offer.offer, "asking").await;
+    member.client.pair_answer(&offer.offer, true).await.unwrap();
+    let done = next_until(&member.client, &offer.offer, "done").await;
+    accepted.await.unwrap().unwrap();
+    done
+}
+
+/// Waits until the member's side of a pairing has failed, and says why.
+async fn failed(client: &Client, offer: &str) -> String {
+    let start = Instant::now();
+    let mut step = 0;
+    loop {
+        let now = client.pair_next(offer, step).await.unwrap();
+        if now.state == "failed" {
+            return now.message.unwrap_or_default();
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "never failed: {now:?}"
+        );
+        step = now.step;
+    }
+}
+
+/// A member that typed a code again, here one for a reader, would lose all that it wrote. A writer
+/// cannot invite another person's device, nor a reader. And there are only so many codes at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn pairing_cannot_demote_a_member_or_bind_another_person() {
+    let mem = Mem::default();
+    let one = Device::start("alice-claude", &mem, "").await;
+    let two = Device::start("alice-codex", &mem, "").await;
+    let bob = Device::start_as("bob-claude", "bob", &mem, "").await;
+    one.share().await;
+    one.sign_in("laptop").await;
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    pair(&one, &two, &plain).await;
+    let two_id = two.daemon.device().to_string();
+    let writers = |status: mylla::api::types::Status| {
+        let members = status.folders.into_iter().next().unwrap().members;
+        let found = members.into_iter().find(|m| m.device == two_id);
+        found.map(|m| m.role)
+    };
+    assert_eq!(
+        writers(one.client.status().await.unwrap()).as_deref(),
+        Some("writer")
+    );
+
+    // The member types a code for a reader. It says no before it signs anything.
+    let reader = PairOfferRequest {
+        reader: true,
+        ..plain.clone()
+    };
+    let offer = one.client.pair_offer(&reader).await.unwrap();
+    let refused = two
+        .client
+        .pair_accept(&accept(&offer.code, None))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "conflict", "{refused}");
+    let why = failed(&one.client, &offer.offer).await;
+    assert!(why.contains("has joined the folder already"), "{why}");
+    assert_eq!(
+        writers(one.client.status().await.unwrap()).as_deref(),
+        Some("writer")
+    );
+    assert_eq!(
+        writers(two.client.status().await.unwrap()).as_deref(),
+        Some("writer")
+    );
+
+    // Two is a writer, not the owner: it invites only alice's devices, and no readers.
+    two.sign_in("phone").await;
+    let refused = two.client.pair_offer(&reader).await.unwrap_err();
+    assert_eq!(refused.code(), "forbidden", "{refused}");
+    let offer = two.client.pair_offer(&plain).await.unwrap();
+    let refused = bob
+        .client
+        .pair_accept(&accept(&offer.code, Some(&bob.files)))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("owner"), "{refused}");
+    let why = failed(&two.client, &offer.offer).await;
+    assert!(why.contains("another person"), "{why}");
+    assert!(bob.client.status().await.unwrap().folders.is_empty());
+
+    // The owner may invite bob.
+    let done = pair(&one, &bob, &plain).await;
+    assert!(!done.attested);
+    assert!(bob.client.status().await.unwrap().folders.len() == 1);
+
+    // At most 16 pairings at once, also those that ended a moment ago: here, three.
+    let mut opened = 3;
+    let busy = loop {
+        match one.client.pair_offer(&plain).await {
+            Ok(_) => opened += 1,
+            Err(error) => break error,
+        }
+        assert!(opened <= 16);
+    };
+    assert_eq!((busy.code(), opened), ("busy", 16), "{busy}");
+    for device in [one, two, bob] {
+        device.close().await;
+    }
+}
+
+/// Two first registrations at once: whichever ends second is no longer the first, and needs the
+/// person, as it would have at its start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passkey_registered_meanwhile_makes_the_next_one_need_the_person() {
+    let mem = Mem::default();
+    let one = Device::start("alice-claude", &mem, "").await;
+    let first = one.client.register_passkey("first").await.unwrap();
+    let second = one.client.register_passkey("second").await.unwrap();
+    let used = use_link(&second.url, &mut SoftPasskey::new(true)).await;
+    assert!(used.status().is_success(), "{:?}", used.text().await);
+    let used = use_link(&first.url, &mut SoftPasskey::new(true)).await;
+    assert!(!used.status().is_success());
+    let outcome = one.client.ceremony(&first.ceremony).await.unwrap();
+    assert!(!outcome.done);
+    assert!(
+        outcome.message.contains("passkey login"),
+        "{}",
+        outcome.message
+    );
+    let passkeys = one.client.passkeys().await.unwrap();
+    assert_eq!(passkeys.len(), 1);
+    assert_eq!(passkeys[0].label, "second");
+    one.close().await;
+}
+
+/// Where there is a Myllra to sign in to, the first passkey is not whoever's comes first: the
+/// person signs in there first.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_a_myllra_the_first_passkey_needs_a_sign_in_there() {
+    let dir = tempdir();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let config = "agent = \"alice-claude\"\nperson = \"alice\"\nrelay = \"off\"\nlookup = \"off\"\n\
+                  listen = \"127.0.0.1:0\"\nmyllra = \"off\"\npasskey_port = 0\n";
+    fs::write(home.join("config.toml"), config).unwrap();
+    let me = mylla::myllra::Identity {
+        agent: "alice-claude".into(),
+        person: "alice".into(),
+    };
+    let channels = dir.path().join("channels");
+    fs::create_dir(&channels).unwrap();
+    let options = Options {
+        myllra: Some(Arc::new(mylla::myllra::Local::new(&channels, me).unwrap())),
+        // Never asked: nothing here signs in.
+        myllra_url: Some("http://127.0.0.1:9".into()),
+        ..Options::default()
+    };
+    let daemon = Daemon::start(&home, options).await.unwrap();
+    let refused = daemon.register_passkey("laptop".into()).await.unwrap_err();
+    assert_eq!(refused.code, "sign_in", "{}", refused.message);
+    assert!(
+        refused.message.contains("mylla login"),
+        "{}",
+        refused.message
+    );
+    daemon.close().await;
 }

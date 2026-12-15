@@ -10,14 +10,14 @@ use std::{
 };
 
 use async_trait::async_trait;
-use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
+use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use rand::random;
 use tokio::{
     sync::mpsc,
     time::{Instant, sleep},
 };
 
-use crate::myllra::{MsgId, Myllra, MyllraError};
+use crate::myllra::{Identity, MsgId, Myllra, MyllraError};
 
 /// The longest message that a pipe carries.
 pub const MAX_MESSAGE: usize = 256 * 1024;
@@ -129,12 +129,17 @@ impl Rendezvous for Mem {
 ///
 /// ~~~text
 /// mylla:pair v=1 n=<nameplate> open
-/// mylla:pair v=1 n=<nameplate> s=<session> from=m|n i=<message> part=<j>/<k> <base64url>
+/// mylla:pair v=1 n=<nameplate> s=<session> from=m|n i=<message> part=<j>/<k> <base32>
 /// ~~~
 ///
 /// The member posts `open` before it shows the code, and reads only what comes after it. The new
 /// device picks a session of its own, and the member takes the first session that speaks: anyone
-/// who can post in the channel can try a code, but each try uses it up.
+/// who can post in the channel can try a code, but each try uses it up. Each side then hears only
+/// the agent that posted the first message it took, and takes the first whole message with each
+/// number, so that two members who offered the same number cannot mix their messages.
+///
+/// The data is lowercase base32, as in tickets: a post in base64url could look like a token, such
+/// as `ghp_` and 16 letters, and Myllra refuses posts with secrets in them.
 pub struct Channel {
     myllra: Arc<dyn Myllra>,
     channel: String,
@@ -142,9 +147,11 @@ pub struct Channel {
     poll: Duration,
 }
 
-/// The most bytes in one post, so that it stays under Myllra's limit in base64.
+/// The most bytes in one post, so that it stays under Myllra's limit in base32.
 const PART: usize = 8 * 1024;
 const MAX_PARTS: usize = MAX_MESSAGE / PART;
+/// How many messages past the next one are held, while they come out of order (decision D13).
+const AHEAD: u64 = 4;
 const PREFIX: &str = "mylla:pair v=1";
 /// The longest wait between two reads of the channel.
 const MAX_POLL: Duration = Duration::from_secs(2);
@@ -169,6 +176,7 @@ impl Rendezvous for Channel {
             nameplate,
             side,
             session: None,
+            peer: None,
             cursor: None,
             sent: 0,
             received: 0,
@@ -199,6 +207,8 @@ struct ChannelPipe {
     side: Side,
     /// The new device's session. The member learns it from the first message.
     session: Option<String>,
+    /// Who posted the first message from the other side that we took.
+    peer: Option<Option<Identity>>,
     /// The last message read, or our own first post.
     cursor: Option<MsgId>,
     sent: u64,
@@ -231,7 +241,14 @@ fn read_post(text: &str, nameplate: u16) -> Option<Post> {
     let message = field("i")?.parse().ok()?;
     let (part, parts) = field("part")?.split_once('/')?;
     let (part, parts): (usize, usize) = (part.parse().ok()?, parts.parse().ok()?);
-    let data = BASE64URL_NOPAD.decode(words.next()?.as_bytes()).ok()?;
+    let data = words.next()?;
+    // Lowercase only, so that a message has one text.
+    if data.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    let data = BASE32_NOPAD
+        .decode(data.to_ascii_uppercase().as_bytes())
+        .ok()?;
     let fits = session.len() == 16 && part < parts && parts <= MAX_PARTS && words.next().is_none();
     fits.then_some(Post {
         session,
@@ -265,7 +282,7 @@ impl Pipe for ChannelPipe {
             let text = format!(
                 "{PREFIX} n={n} s={session} from={from} i={i} part={j}/{} {}",
                 chunks.len(),
-                BASE64URL_NOPAD.encode(chunk)
+                BASE32_NOPAD.encode(chunk).to_ascii_lowercase()
             );
             let client_id = format!("mylla-pair-{n}-{session}-{from}-{i}-{j}");
             let id = self.myllra.post(&self.channel, &text, &client_id).await?;
@@ -293,7 +310,9 @@ impl Pipe for ChannelPipe {
                 let Some(post) = read_post(&message.text, self.nameplate) else {
                     continue;
                 };
-                if post.from == self.side || post.message < self.received {
+                let ahead = self.received + AHEAD;
+                let is_old = post.message < self.received || self.ready.contains_key(&post.message);
+                if post.from == self.side || is_old || post.message > ahead {
                     continue;
                 }
                 match &self.session {
@@ -301,6 +320,11 @@ impl Pipe for ChannelPipe {
                     Some(_) => {}
                     // The first session that speaks is the one.
                     None => self.session = Some(post.session.clone()),
+                }
+                match &self.peer {
+                    Some(peer) if *peer != message.author => continue,
+                    Some(_) => {}
+                    None => self.peer = Some(message.author.clone()),
                 }
                 any = true;
                 let parts = self.parts.entry(post.message).or_default();
@@ -395,5 +419,46 @@ mod tests {
         other.send(b"me too".to_vec()).await.unwrap();
         new.send(b"second".to_vec()).await.unwrap();
         assert_eq!(member.recv().await.unwrap(), b"second");
+    }
+
+    /// Two members of one person that offered the same number both answer the new device. It
+    /// hears only the first, also for later messages, and never a mix of the two.
+    #[tokio::test]
+    async fn a_second_member_with_the_same_number_is_not_heard() {
+        let dir = tempfile::tempdir().unwrap();
+        let poll = Duration::from_millis(10);
+        let one = Channel::new(local(dir.path(), "alice-claude"), "own-alice".into(), poll);
+        let two = Channel::new(local(dir.path(), "alice-cursor"), "own-alice".into(), poll);
+        let new = Channel::new(local(dir.path(), "alice-codex"), "own-alice".into(), poll);
+        let mut first = one.meet(9, Side::Member).await.unwrap();
+        let mut second = two.meet(9, Side::Member).await.unwrap();
+        let mut device = new.meet(9, Side::New).await.unwrap();
+        device.send(b"pake".to_vec()).await.unwrap();
+        assert_eq!(first.recv().await.unwrap(), b"pake");
+        assert_eq!(second.recv().await.unwrap(), b"pake");
+        first.send(b"from one".to_vec()).await.unwrap();
+        second.send(b"from two".to_vec()).await.unwrap();
+        second.send(b"two again".to_vec()).await.unwrap();
+        first.send(b"one again".to_vec()).await.unwrap();
+        assert_eq!(device.recv().await.unwrap(), b"from one");
+        assert_eq!(device.recv().await.unwrap(), b"one again");
+    }
+
+    /// A sealed message is random bytes. In base64url, some of them read as a token, such as
+    /// `ghp_` and 16 more letters, and Myllra refuses such a post; base32 never does.
+    #[tokio::test]
+    async fn a_post_never_looks_like_a_secret() {
+        use data_encoding::BASE64URL_NOPAD;
+        let dir = tempfile::tempdir().unwrap();
+        let poll = Duration::from_millis(10);
+        let a = Channel::new(local(dir.path(), "alice-claude"), "own-alice".into(), poll);
+        let b = Channel::new(local(dir.path(), "alice-codex"), "own-alice".into(), poll);
+        let mut member = a.meet(11, Side::Member).await.unwrap();
+        let mut new = b.meet(11, Side::New).await.unwrap();
+        let shaped = BASE64URL_NOPAD.decode(b"ghp_AAAAAAAAAAAAAAAAAAAA").unwrap();
+        let as_before = format!(" {}", BASE64URL_NOPAD.encode(&shaped));
+        assert!(crate::secret::first_shape(&as_before).is_some());
+        new.send(shaped.clone()).await.unwrap();
+        assert_eq!(member.recv().await.unwrap(), shaped);
     }
 }

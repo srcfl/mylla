@@ -487,7 +487,11 @@ fn passkeys_and_pairing_from_the_command_line() {
     use_link(&wait_for(&lines, link), &mut soft);
     let registered = finished(child);
     assert!(registered.contains("registered passkey"), "{registered}");
-    assert!(registered.contains("may invite devices"), "{registered}");
+    assert!(registered.contains("mylla passkey login"), "{registered}");
+    let (child, lines) = spawn(&alice, &["passkey", "login"]);
+    use_link(&wait_for(&lines, link), &mut soft);
+    let signed_in = finished(child);
+    assert!(signed_in.contains("may invite devices"), "{signed_in}");
     let listed = alice.ok(&["passkey", "list"]);
     assert!(
         listed.contains("laptop") && listed.contains("http://localhost:"),

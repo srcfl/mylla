@@ -11,7 +11,7 @@ mod pairing;
 mod records;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -44,7 +44,7 @@ use crate::{
     fs::{Mount, MountError, Options as MountOptions, Pending, Status as Files},
     identity,
     index::{Index, IndexError},
-    invite::Invitation,
+    invite::{self, Invitation},
     myllra::{self, Identity, Local, Myllra},
     pair::rendezvous::Rendezvous,
     store::IrohStore,
@@ -90,6 +90,8 @@ pub struct Options {
     pub agent: Option<String>,
     /// Use this Myllra instead of the one in the config. For tests.
     pub myllra: Option<Arc<dyn Myllra>>,
+    /// With `myllra`, the server that `mylla login` would sign in to. For tests.
+    pub myllra_url: Option<String>,
     /// Pair through this instead of a Myllra channel. For tests.
     pub rendezvous: Option<Arc<dyn Rendezvous>>,
 }
@@ -227,7 +229,7 @@ impl Daemon {
             person: settings.person.clone().unwrap_or_default(),
         };
         let (myllra, myllra_url) = match options.myllra {
-            Some(myllra) => (Some(myllra), None),
+            Some(myllra) => (Some(myllra), options.myllra_url),
             None => (
                 connect(&settings, &configured, myllra::env_var)?,
                 server(&settings, myllra::env_var),
@@ -254,7 +256,7 @@ impl Daemon {
         // The home as the paths of folders are compared with it.
         let home = home.canonicalize()?;
         let keys = keys::Keys::new(
-            settings.passkey_rp_id(),
+            settings.passkey_rp_id()?,
             settings.passkey_port(),
             settings.passkey_link_lasts(),
         );
@@ -471,7 +473,7 @@ impl Daemon {
         }
         let invitations = records::load(&open.dir);
         if !invitations.is_empty()
-            && let Err(error) = self.take_invitations(&open, invitations).await
+            && let Err(error) = self.take_invitations(&open, invitations, true).await
         {
             warn!(folder = %open.id(), %error, "cannot take the invitations");
         }
@@ -677,7 +679,7 @@ impl Daemon {
             }
         };
         if let Some(bytes) = bytes
-            && let Err(error) = self.take_invitations(&open, vec![bytes]).await
+            && let Err(error) = self.take_invitations(&open, vec![bytes], false).await
         {
             warn!(folder = %open.id(), %error, "cannot keep the invitation");
         }
@@ -808,9 +810,16 @@ impl Daemon {
     async fn folder_status(&self, open: &Open) -> Result<FolderStatus, ApiError> {
         let me = self.device();
         let owner = open.genesis.owner;
+        let certified = lock(&open.records).certified.clone();
         let view = open.folder.view(move |engine| {
             let state = engine.state();
             let members = state.members();
+            let genesis = state.genesis();
+            let vouched: BTreeSet<DeviceId> = certified
+                .into_iter()
+                .filter(|(_, (by, person))| invite::vouched(genesis, members, *by, person))
+                .map(|(device, _)| device)
+                .collect();
             let role = match () {
                 () if owner == me => "owner",
                 () if members.is_writer(me) => "writer",
@@ -839,9 +848,10 @@ impl Daemon {
                 engine.wanted_for_history(),
                 conflicts,
                 engine.shared_with().len(),
+                vouched,
             )
         });
-        let (role, list, ops, held, wanted, history, conflicts, shared) = view.await?;
+        let (role, list, ops, held, wanted, history, conflicts, shared, vouched) = view.await?;
         let store_size = match open.folder.store().size().await {
             Ok(size) => Some(size),
             Err(error) => {
@@ -850,7 +860,6 @@ impl Daemon {
             }
         };
         let connected = self.0.node.connected();
-        let attested = lock(&open.records).attested.clone();
         let members: Vec<_> = list
             .into_iter()
             .map(|(device, member)| types::Member {
@@ -864,7 +873,7 @@ impl Daemon {
                 is_me: device == me,
                 connected: connected.contains(&device),
                 relayed: self.0.node.is_relayed(device),
-                attested: attested.contains(&device),
+                attested: vouched.contains(&device),
             })
             .collect();
         let alone = members.iter().all(|member| member.is_me);

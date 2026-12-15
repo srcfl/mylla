@@ -3,16 +3,22 @@
 //! [`Rendezvous`]. Whoever does not know the code learns nothing from what passes, and has one try
 //! per code: the member uses the code up as soon as the first try comes, right or wrong.
 //!
-//! Then, sealed with the key that both sides now share, the new device says who it is and signs
-//! that with its device key, and the member, once its human says yes, sends the folder's ticket,
-//! a signed [`Invitation`](crate::invite::Invitation) and the members that it knows.
+//! Then, sealed with the key that both sides now share, the member names the folder, and the new
+//! device says who it is: it signs that with its device key for this session, and claims its names
+//! in that folder ([`claim`](crate::invite::claim)), or says that it has the folder already. The
+//! member, once its human says yes, sends the folder's ticket, a signed
+//! [`Invitation`](crate::invite::Invitation) and the members that it knows.
 
 pub mod rendezvous;
 pub mod words;
 
 use std::{collections::VecDeque, fmt, str::FromStr, time::Duration};
 
-use mylla_core::{id::DeviceId, member::MemberSet, op::DeviceKey};
+use mylla_core::{
+    id::{DeviceId, FolderId},
+    member::MemberSet,
+    op::DeviceKey,
+};
 use rand::random;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -20,15 +26,18 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 use tokio::time::Instant;
 
 use self::rendezvous::{MeetError, Pipe, Rendezvous, Side};
-use crate::myllra::record::is_handle;
+use crate::{invite, myllra::record::is_handle};
 
 /// How long a code can be used.
 pub const CODE_LASTS: Duration = Duration::from_secs(600);
 /// How long the new device waits for the other side of the PAKE. The member answers as soon as it
 /// reads the first message, so silence means that no member waits with this code.
 pub const REPLY: Duration = Duration::from_secs(20);
-/// How long the new device waits for the member's human, and the member for the new device.
+/// How long the member waits for the new device to say who it is, and then for its human to say yes
+/// and, with a passkey, to vouch for it: all of that within this time.
 pub const ANSWER: Duration = Duration::from_secs(600);
+/// How much longer than [`ANSWER`] the new device waits for the member's answer, for the way.
+pub const ANSWER_WAY: Duration = Duration::from_secs(60);
 /// After this many codes are used up by wrong tries within [`PAUSE`], pairing pauses for as long.
 pub const WRONG_TRIES: usize = 3;
 pub const PAUSE: Duration = Duration::from_secs(600);
@@ -63,18 +72,14 @@ pub struct Code {
 }
 
 impl Code {
-    /// A new code whose number is not in `taken`.
-    pub fn new(taken: impl Fn(u16) -> bool) -> Self {
-        let nameplate = loop {
-            let n = 10 + random::<u16>() % 90;
-            if !taken(n) {
-                break n;
-            }
-        };
-        Self {
+    /// A new code whose number is not in `taken`. `None` if all are.
+    pub fn new(taken: impl Fn(u16) -> bool) -> Option<Self> {
+        let free: Vec<u16> = (10..100).filter(|n| !taken(*n)).collect();
+        let nameplate = *free.get(random::<u32>() as usize % free.len().max(1))?;
+        Some(Self {
             nameplate,
             words: random(),
-        }
+        })
     }
 
     fn password(&self) -> Password {
@@ -270,6 +275,20 @@ pub async fn as_new(rendezvous: &dyn Rendezvous, code: &Code) -> Result<Session,
     Ok(Session::new(pipe, &secret, Side::New))
 }
 
+/// The member's first message: which folder the new device is asked to join.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Joining {
+    pub folder: FolderId,
+}
+
+/// What the new device says to [`Joining`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Join {
+    Hello(Hello),
+    /// It does not join, and says why, such as that it has the folder already.
+    No(String),
+}
+
 /// The new device says who it is, and shows that it holds the key of the device.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -278,11 +297,20 @@ pub struct Hello {
     pub person: String,
     /// The name of the machine, to be shown to the member's human.
     pub name: String,
+    /// The device's claim to these names in the folder, for the invitation.
+    pub claim: Vec<u8>,
     sig: Vec<u8>,
 }
 
 impl Hello {
-    pub fn new(key: &DeviceKey, session: &Session, agent: &str, person: &str, name: &str) -> Self {
+    pub fn new(
+        key: &DeviceKey,
+        session: &Session,
+        folder: FolderId,
+        agent: &str,
+        person: &str,
+        name: &str,
+    ) -> Self {
         let name: String = name
             .chars()
             .filter(|c| !c.is_control())
@@ -293,6 +321,7 @@ impl Hello {
             agent: agent.into(),
             person: person.into(),
             name,
+            claim: invite::claim(key, folder, agent, person),
             sig: Vec::new(),
         };
         hello.sig = key.sign_record(HELLO, &hello.signed(session)).to_vec();
@@ -310,8 +339,9 @@ impl Hello {
         postcard::to_stdvec(&body).expect("writing to memory")
     }
 
-    /// Whether the device signed this for this session, with names that a binding can have.
-    pub fn holds(&self, session: &Session) -> bool {
+    /// Whether the device signed this for this session, and claimed its names in the folder, with
+    /// names that a binding can have.
+    pub fn holds(&self, session: &Session, folder: FolderId) -> bool {
         let Ok(sig) = <[u8; 64]>::try_from(self.sig.as_slice()) else {
             return false;
         };
@@ -320,6 +350,7 @@ impl Hello {
             && self.name.chars().count() <= MAX_NAME
             && !self.name.chars().any(char::is_control)
             && self.device.has_signed(HELLO, &self.signed(session), &sig)
+            && invite::claim_holds(self.device, folder, &self.agent, &self.person, &self.claim)
     }
 }
 
@@ -357,8 +388,14 @@ mod tests {
 
     #[test]
     fn codes_are_read_back_and_kept_out_of_logs() {
-        let code = Code::new(|n| n != 42);
+        let code = Code::new(|n| n != 42).unwrap();
         assert_eq!(code.nameplate, 42);
+        // All numbers are taken.
+        assert!(Code::new(|_| true).is_none());
+        let numbers: std::collections::BTreeSet<u16> = (0..2000)
+            .map(|_| Code::new(|_| false).unwrap().nameplate)
+            .collect();
+        assert_eq!(numbers, (10..100).collect());
         let text = code.to_string();
         assert_eq!(text.parse::<Code>().unwrap(), code);
         assert_eq!(
@@ -430,17 +467,20 @@ mod tests {
 
     #[tokio::test]
     async fn the_right_code_gives_both_sides_one_key() {
-        let code = Code::new(|_| false);
+        let code = Code::new(|_| false).unwrap();
         let (member, new, tries) = pair(code, code).await;
         let (mut member, mut new) = (member.unwrap(), new.unwrap());
         assert_eq!(tries, 1);
         assert_eq!(member.id, new.id);
         let key = DeviceKey::from_bytes(&[7; 32]);
-        let hello = Hello::new(&key, &new, "alice-codex", "alice", "laptop\n");
+        let folder = FolderId(mylla_core::id::Hash([3; 32]));
+        let hello = Hello::new(&key, &new, folder, "alice-codex", "alice", "laptop\n");
         assert_eq!(hello.name, "laptop");
         new.send(&hello).await.unwrap();
         let got: Hello = member.recv().await.unwrap();
-        assert!(got.holds(&member));
+        assert!(got.holds(&member, folder));
+        // Its claim is for that folder only.
+        assert!(!got.holds(&member, FolderId(mylla_core::id::Hash([4; 32]))));
         member.send(&Answer::Refused("no".into())).await.unwrap();
         assert_eq!(
             new.recv::<Answer>().await.unwrap(),
@@ -449,15 +489,15 @@ mod tests {
 
         // Signed for another session, or with other names, it does not hold.
         let (other, _, _) = pair(code, code).await;
-        assert!(!got.holds(&other.unwrap()));
+        assert!(!got.holds(&other.unwrap(), folder));
         let mut renamed = got.clone();
         renamed.person = "bob".into();
-        assert!(!renamed.holds(&member));
+        assert!(!renamed.holds(&member, folder));
     }
 
     #[tokio::test]
     async fn a_wrong_code_fails_on_both_sides_and_uses_the_code_up() {
-        let code = Code::new(|n| n != 50);
+        let code = Code::new(|n| n != 50).unwrap();
         let mut wrong = code;
         wrong.words[2] = wrong.words[2].wrapping_add(1);
         let (member, new, tries) = pair(code, wrong).await;
@@ -472,7 +512,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sealed_message_that_was_changed_is_refused() {
-        let code = Code::new(|_| false);
+        let code = Code::new(|_| false).unwrap();
         let mem = Mem::default();
         let member = {
             let mem = mem.clone();

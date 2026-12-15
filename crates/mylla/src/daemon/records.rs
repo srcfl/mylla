@@ -3,12 +3,14 @@
 //! device that was paired with one member can talk to all of them.
 //!
 //! An invitation counts once its inviter is a writer. One that comes before its inviter's own
-//! invitation or binding waits, and is tried again when the members change.
+//! invitation or binding waits, and is tried again when the members change, for an hour at most:
+//! peers send it again. One whose inviter is a reader, or was removed, never counts.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     sync::Arc,
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -18,26 +20,42 @@ use mylla_core::{
     member::MemberSet,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{select, time::sleep};
+use tokio::{
+    select,
+    time::{Instant, sleep},
+};
 use tracing::{debug, info, warn};
 
 use super::{ApiError, Daemon, Open, lock};
 use crate::invite::{Invitation, Refused};
 
 const FILE: &str = "invitations.json";
-/// The most invitations that a folder keeps, and that wait for their inviter.
+/// The most invitations that a folder keeps, and that wait for their inviter (decision D13).
 const MAX_KEPT: usize = 4096;
 const MAX_WAITING: usize = 256;
+/// How long an invitation waits for its inviter.
+const WAIT: Duration = Duration::from_secs(3600);
 
 #[derive(Default)]
 pub(super) struct Records {
     /// The invitations that count, in the order they came.
     kept: Vec<Bytes>,
     ids: BTreeSet<Hash>,
-    /// Those whose inviter is not a writer yet.
-    waiting: BTreeMap<Hash, Bytes>,
-    /// The devices that a passkey vouched for.
-    pub(super) attested: BTreeSet<DeviceId>,
+    /// Those whose inviter is not known as a writer yet.
+    waiting: BTreeMap<Hash, Candidate>,
+    /// The devices whose invitation carries a passkey's certificate that holds, with the inviter
+    /// and the person. Whether it vouches for them depends on the inviter's person
+    /// ([`vouched`](crate::invite::vouched)).
+    pub(super) certified: BTreeMap<DeviceId, (DeviceId, String)>,
+}
+
+/// An invitation that holds, as it was opened.
+#[derive(Clone)]
+struct Candidate {
+    bytes: Bytes,
+    invitation: Invitation,
+    certified: bool,
+    since: Instant,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,46 +99,77 @@ fn save(dir: &std::path::Path, kept: &[Bytes]) -> io::Result<()> {
 impl Daemon {
     /// Takes invitations from wherever they came: checks them, binds the devices they invite, keeps
     /// them, and passes them on. Returns the devices that were bound.
+    ///
+    /// With `restoring`, they are this folder's own, from its directory: one that binds its device
+    /// as it is bound already counts again, whoever invited it. It was checked when it came, and
+    /// its inviter may have been removed since.
     pub(super) async fn take_invitations(
         &self,
         open: &Open,
         found: Vec<Bytes>,
+        restoring: bool,
     ) -> Result<Vec<DeviceId>, ApiError> {
         let _taking = open.taking.lock().await;
         let mut members = open.folder.view(|e| e.state().members().clone()).await?;
-        let mut candidates: BTreeMap<Hash, (Bytes, Invitation, bool)> = BTreeMap::new();
-        {
-            let records = lock(&open.records);
-            for bytes in found.into_iter().chain(records.waiting.values().cloned()) {
+        let now = Instant::now();
+        let mut candidates: BTreeMap<Hash, Candidate> = BTreeMap::new();
+        let room = {
+            let mut records = lock(&open.records);
+            records
+                .waiting
+                .retain(|_, waiting| now.duration_since(waiting.since) < WAIT);
+            for bytes in found {
                 let id = Invitation::id(&bytes);
-                if records.ids.contains(&id) || candidates.contains_key(&id) {
+                let known = records.ids.contains(&id) || records.waiting.contains_key(&id);
+                if known || candidates.contains_key(&id) {
                     continue;
                 }
                 match Invitation::open(&bytes) {
                     Some((invitation, checked)) if invitation.folder == open.id() => {
-                        candidates.insert(id, (bytes, invitation, checked.is_some()));
+                        let certified = checked.is_some();
+                        let candidate = Candidate {
+                            bytes,
+                            invitation,
+                            certified,
+                            since: now,
+                        };
+                        candidates.insert(id, candidate);
                     }
                     _ => debug!(folder = %open.id(), "an invitation does not hold"),
                 }
             }
-        }
+            let waiting = records.waiting.iter();
+            candidates.extend(waiting.map(|(id, waiting)| (*id, waiting.clone())));
+            MAX_KEPT.saturating_sub(records.kept.len())
+        };
         // In rounds, since one may invite the inviter of another.
-        let mut admitted: Vec<(Hash, Bytes, DeviceId, bool)> = Vec::new();
+        let mut admitted: Vec<Hash> = Vec::new();
         let mut added = MemberSet::new(&open.genesis);
         loop {
             let mut progress = false;
-            for (id, (bytes, invitation, attested)) in &candidates {
-                if admitted.iter().any(|(a, ..)| a == id) {
+            for (id, candidate) in &candidates {
+                if admitted.contains(id) {
                     continue;
                 }
-                match invitation.admit(&open.genesis, &members) {
+                if admitted.len() >= room {
+                    warn!(folder = %open.id(), "too many invitations; more do not count here");
+                    break;
+                }
+                let invitation = &candidate.invitation;
+                let member = invitation.member();
+                let is_bound = members.get(invitation.device).is_some();
+                let result = match restoring && is_bound {
+                    true if !members.would_change(invitation.device, &member) => Ok(member),
+                    _ => invitation.admit(&open.genesis, &members),
+                };
+                match result {
                     Ok(member) => {
                         members.bind(invitation.device, member.clone());
                         added.bind(invitation.device, member);
-                        admitted.push((*id, bytes.clone(), invitation.device, *attested));
+                        admitted.push(*id);
                         progress = true;
                     }
-                    Err(Refused::NotAWriter) => {}
+                    Err(Refused::NotYet) => {}
                     Err(why) => debug!(folder = %open.id(), %why, "an invitation does not count"),
                 }
             }
@@ -128,33 +177,34 @@ impl Daemon {
                 break;
             }
         }
-        let devices: Vec<DeviceId> = admitted.iter().map(|(_, _, device, _)| *device).collect();
+        let mut devices = Vec::new();
         let kept = {
             let mut records = lock(&open.records);
-            for (id, (bytes, invitation, _)) in &candidates {
-                let is_admitted = admitted.iter().any(|(a, ..)| a == id);
-                let refused = invitation.admit(&open.genesis, &members).err();
-                if !is_admitted
-                    && refused == Some(Refused::NotAWriter)
-                    && records.waiting.len() < MAX_WAITING
+            for (id, candidate) in &candidates {
+                let refused = candidate.invitation.admit(&open.genesis, &members).err();
+                let waits = !admitted.contains(id) && refused == Some(Refused::NotYet);
+                if waits
+                    && (records.waiting.contains_key(id) || records.waiting.len() < MAX_WAITING)
                 {
-                    records.waiting.insert(*id, bytes.clone());
+                    records.waiting.insert(*id, candidate.clone());
                 } else {
                     records.waiting.remove(id);
                 }
             }
             if admitted.is_empty() {
-                return Ok(devices);
+                return Ok(Vec::new());
             }
-            for (id, bytes, device, attested) in admitted {
-                if records.kept.len() >= MAX_KEPT {
-                    warn!(folder = %open.id(), "too many invitations; more are not kept");
-                    break;
-                }
-                records.ids.insert(id);
-                records.kept.push(bytes);
-                if attested {
-                    records.attested.insert(device);
+            for id in &admitted {
+                let Some(candidate) = candidates.remove(id) else {
+                    continue;
+                };
+                let invitation = candidate.invitation;
+                devices.push(invitation.device);
+                records.ids.insert(*id);
+                records.kept.push(candidate.bytes);
+                if candidate.certified {
+                    let by = (invitation.by, invitation.person);
+                    records.certified.entry(invitation.device).or_insert(by);
                 }
             }
             records.kept.clone()
@@ -164,8 +214,10 @@ impl Daemon {
             warn!(folder = %open.id(), %error, "cannot keep the invitations; peers send them again");
         }
         open.folder.set_records(kept);
-        for device in &devices {
-            info!(folder = %open.id(), %device, "a device was invited");
+        if !restoring {
+            for device in &devices {
+                info!(folder = %open.id(), %device, "a device was invited");
+            }
         }
         Ok(devices)
     }
@@ -191,7 +243,7 @@ pub(super) async fn run(daemon: Daemon, open: Arc<Open>) {
                 Vec::new()
             }
         };
-        if let Err(error) = daemon.take_invitations(&open, batch).await {
+        if let Err(error) = daemon.take_invitations(&open, batch, false).await {
             debug!(folder = %open.id(), %error, "cannot take invitations");
         }
     }

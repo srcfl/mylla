@@ -93,6 +93,26 @@ impl MemberSet {
         self.bound.get(&device)
     }
 
+    /// Whether the device was ever bound or removed.
+    pub fn knows(&self, device: DeviceId) -> bool {
+        self.bound.contains_key(&device) || self.removed.contains_key(&device)
+    }
+
+    /// Whether binding a device that is bound already as `member` would change what it is bound
+    /// as. `false` for a device that is not bound.
+    pub fn would_change(&self, device: DeviceId, member: &Member) -> bool {
+        let Some(now) = self.bound.get(&device) else {
+            return false;
+        };
+        let mut member = member.clone();
+        if device == self.owner {
+            member.role = Role::Writer;
+        }
+        let mut after = now.clone();
+        after.merge(member);
+        after != *now
+    }
+
     /// Whether the device is a member now, so that we may talk to it.
     pub fn is_member(&self, device: DeviceId) -> bool {
         self.bound.contains_key(&device) && !self.removed.contains_key(&device)
@@ -272,6 +292,29 @@ mod tests {
             nonce: [0; 16],
         }));
         assert_eq!(set, before);
+    }
+
+    #[test]
+    fn a_binding_that_changes_nothing_is_told_apart() {
+        let (mut set, device) = (set(), DeviceId([2; 32]));
+        let bob = member(Role::Writer, "bob");
+        assert!(!set.knows(device) && !set.would_change(device, &bob));
+        set.bind(device, bob.clone());
+        assert!(set.knows(device) && !set.would_change(device, &bob));
+        assert!(set.would_change(device, &member(Role::Writer, "zz")));
+        assert!(set.would_change(device, &member(Role::Reader(None), "bob")));
+        // A reader stays one, so a writer binding with its names changes nothing.
+        set.bind(device, member(Role::Reader(Some(tip(3))), "bob"));
+        assert!(!set.would_change(device, &bob));
+        // The owner is always a writer, and has no names until it is bound.
+        let owner = DeviceId([1; 32]);
+        assert!(set.would_change(owner, &member(Role::Writer, "alice-claude")));
+        set.bind(owner, member(Role::Writer, "alice-claude"));
+        assert!(!set.would_change(owner, &member(Role::Reader(None), "alice-claude")));
+        // Removed only, never bound: a binding is news, and it stays removed.
+        let gone = DeviceId([3; 32]);
+        set.remove(gone, Some(tip(2)));
+        assert!(set.knows(gone) && !set.would_change(gone, &bob));
     }
 
     #[test]

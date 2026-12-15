@@ -141,7 +141,11 @@ pub async fn start(
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .append_pair("scope", SCOPE)
-            .append_pair("state", &state);
+            .append_pair("state", &state)
+            // Presence needs a sign-in now, not a session that the browser has already
+            // (OPEN-QUESTIONS Q9). A broker that does not know these ignores them.
+            .append_pair("prompt", "login")
+            .append_pair("max_age", "0");
         if let Some(agent) = agent.filter(|agent| !agent.is_empty()) {
             query.append_pair("requested_agent", agent);
         }
@@ -392,6 +396,9 @@ mod tests {
             ("redirect_uri", back),
             ("code_challenge_method", "S256"),
             ("requested_agent", "alice-claude"),
+            // A sign-in now, not one that the browser remembers.
+            ("prompt", "login"),
+            ("max_age", "0"),
         ] {
             assert_eq!(query(&started.link, name).as_deref(), Some(value), "{name}");
         }

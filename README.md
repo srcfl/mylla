@@ -88,11 +88,13 @@ A passkey vouches for the devices of its person. Mylla is its own relying party:
 
 ```sh
 mylla passkey register --label laptop   # prints a link; open it in a browser on this machine
-mylla passkey login                     # signs you in for ten minutes
+mylla passkey login                     # signs you in for ten minutes; registering does not
 mylla passkey list
 mylla passkey remove laptop             # asks before the last one goes (or --last)
 mylla login                             # instead: sign in to Myllra (and Google) in the browser
 ```
+
+Register the first passkey yourself, right after the daemon is installed. Where there is a Myllra, it needs `mylla login` first. Without one, the first registration needs nobody, so whoever registers first, an agent with the socket too, holds the passkey that later ones need ([docs/PASSKEYS.md](docs/PASSKEYS.md) says what that means).
 
 Pairing lets a new device in with a short code, as magic-wormhole does. On a device that is a member, signed in:
 
@@ -100,7 +102,7 @@ Pairing lets a new device in with a short code, as magic-wormhole does. On a dev
 mylla pair --folder notes               # prints: mylla pair 42-otter-pencil-violin
 ```
 
-On the new device: `mylla pair 42-otter-pencil-violin ~/notes`. The two meet in the person's own Myllra channel (`own-<person>`, or `pair_channel` in the config), run SPAKE2 with the code, and talk sealed from then on. The member shows the new device's agent, person, machine name and key, asks, and with a passkey has it sign a certificate for that device and folder, which every member checks without the network. A code works once, for ten minutes: the first try uses it up, right or wrong, and after three wrong tries in ten minutes, pairing pauses for ten minutes. Without a Myllra, give the new device a ticket instead.
+On the new device: `mylla pair 42-otter-pencil-violin ~/notes`. The two meet in the person's own Myllra channel (`own-<person>`, or `pair_channel` in the config), run SPAKE2 with the code, and talk sealed from then on. The member names the folder, and the new device signs its own names for it, so nobody else can choose them; it says no if it is in that folder already. The member shows the new device's agent, person, machine name and key, asks, and with a passkey has it sign a certificate for that device and folder, which every member checks without the network. A writer invites devices of its own person; only the folder's owner invites another person's device, or a reader. A code works once, for ten minutes: the first try uses it up, right or wrong, and after three wrong tries in ten minutes, pairing pauses for ten minutes. Without a Myllra, give the new device a ticket instead.
 
 ## Commands
 

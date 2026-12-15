@@ -254,14 +254,23 @@ impl Daemon {
         Ok(passkeys.keys().iter().map(info).collect())
     }
 
-    /// Starts the registration of a passkey. The first one needs nobody to be signed in: whoever
-    /// can use this socket can use the device already. Every later one needs the person.
+    /// Starts the registration of a passkey. Every one but the first needs the person. The first
+    /// needs a sign-in to Myllra (`mylla login`) where there is one; without, it is whoever comes
+    /// first, as whoever can use this socket can use the device already (docs/PASSKEYS.md).
+    ///
+    /// A registration never makes the person present: only a sign-in does.
     pub async fn register_passkey(&self, label: String) -> Result<CeremonyReply, ApiError> {
         let rp = self.rp().await?;
         let (state, options) = {
             let (_file, passkeys) = self.passkeys().await?;
             if self.usable(&passkeys, &rp) > 0 {
                 self.need_presence("adding a passkey")?;
+            } else if self.0.myllra_url.is_some() && self.presence().is_none() {
+                return Err(ApiError::new(
+                    "sign_in",
+                    "the first passkey here needs you, not an agent: sign in to Myllra first with \
+                     `mylla login`, then try again within ten minutes",
+                ));
             }
             let (options, state) = rp.start_register(&passkeys, &self.me().person)?;
             (state, options)
@@ -282,13 +291,23 @@ impl Daemon {
                 .finish_register(&reply, &state, &label, now_ms())
                 .map_err(|e| e.to_string())?;
             let (_file, mut passkeys) = daemon.passkeys().await.map_err(|e| e.message)?;
+            // Asked again: a passkey may have been registered meanwhile, or the person's presence
+            // may have run out.
+            if daemon.usable(&passkeys, &rp) > 0 && daemon.presence().is_none() {
+                let why = "a passkey is registered here now, so adding another one needs you: sign \
+                           in with `mylla passkey login`, then try again";
+                return Err(why.to_owned());
+            }
             let id = entry.id();
             passkeys.add(entry).map_err(|e| e.to_string())?;
             info!(passkey = %id, "a passkey was registered");
-            let presence = daemon.set_presence(Via::Passkey {
-                passkey: id.clone(),
-            });
-            Ok((format!("registered passkey {id}"), Some(presence)))
+            Ok((
+                format!(
+                    "registered passkey {id}; sign in with it to invite devices: `mylla passkey \
+                     login`"
+                ),
+                None,
+            ))
         };
         Ok(self.finish_in_background(started, finish))
     }

@@ -14,7 +14,7 @@ use mylla_core::{id::FolderId, member::Role};
 use rand::random;
 use tokio::{
     sync::{oneshot, watch},
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 use tracing::{debug, info};
 
@@ -25,7 +25,8 @@ use crate::{
     invite::Invitation,
     myllra::record::is_handle,
     pair::{
-        ANSWER, Answer, Code, Hello, Limiter, PairError, as_member, as_new, machine_name,
+        ANSWER, ANSWER_WAY, Answer, Code, Hello, Join, Joining, Limiter, PairError, REPLY, Session,
+        as_member, as_new, machine_name,
         rendezvous::{Channel, Rendezvous},
     },
     ticket::Ticket,
@@ -35,6 +36,11 @@ use crate::{
 const PAIR_POLL: Duration = Duration::from_millis(250);
 /// How long a call waits for the next step of a pairing.
 const NEXT: Duration = Duration::from_secs(25);
+/// The most pairings that a daemon keeps at once, also those that ended a moment ago (decision
+/// D13).
+const MAX_OFFERS: usize = 16;
+/// The most characters of what the other side says that are shown.
+const MAX_SAID: usize = 200;
 
 #[derive(Default)]
 pub(super) struct Pairing {
@@ -57,6 +63,19 @@ impl From<PairError> for ApiError {
         };
         Self::new(code, error.to_string())
     }
+}
+
+/// What the other side says, as it is shown: escaped, and no longer than a line or two (decision
+/// D13).
+fn said(why: &str) -> String {
+    let short: String = why.chars().take(MAX_SAID).collect();
+    crate::text::shown(&short).into_owned()
+}
+
+/// Tells the new device why it may not join, and stops.
+async fn refuse(session: &mut Session, why: &str) -> Result<(), PairError> {
+    let _ = session.send(&Answer::Refused(why.into())).await;
+    Err(PairError::Refused(why.into()))
 }
 
 fn step(state: &watch::Sender<PairState>, change: impl FnOnce(&mut PairState)) {
@@ -109,6 +128,12 @@ impl Daemon {
                 "only a writer of the folder can invite",
             ));
         }
+        if reader && me != open.genesis.owner {
+            return Err(ApiError::new(
+                "forbidden",
+                "only the folder's owner can invite a reader",
+            ));
+        }
         if let Err(wait) = lock(&self.pairing().limiter).check(Instant::now()) {
             return Err(ApiError::new(
                 "paused",
@@ -121,7 +146,14 @@ impl Daemon {
         }
         let code = {
             let offers = lock(&self.pairing().offers);
-            Code::new(|n| offers.values().any(|offer| offer.nameplate == n))
+            let free = offers.len() < MAX_OFFERS;
+            let code = Code::new(|n| offers.values().any(|offer| offer.nameplate == n));
+            code.filter(|_| free).ok_or_else(|| {
+                ApiError::new(
+                    "busy",
+                    "too many pairings at once; let one end, or try again in a minute",
+                )
+            })?
         };
         let id = HEXLOWER.encode(&random::<[u8; 8]>());
         let (state, _) = watch::channel(PairState {
@@ -196,11 +228,34 @@ impl Daemon {
             }
             Ok(result) => result?,
         };
-        let hello: Hello = timeout(ANSWER, session.recv())
-            .await
-            .map_err(|_| PairError::NoAnswer)??;
-        if !hello.holds(&session) || hello.device == self.device() {
+        // All that follows, up to the answer, within this time: the new device waits a little
+        // longer (`ANSWER_WAY`), so that an answer never goes to nobody.
+        let deadline = Instant::now() + ANSWER;
+        let folder = open.id();
+        session.send(&Joining { folder }).await?;
+        let join = timeout_at(deadline, session.recv()).await;
+        let hello: Hello = match join.map_err(|_| PairError::NoAnswer)?? {
+            Join::Hello(hello) => hello,
+            Join::No(why) => {
+                return Err(PairError::Refused(format!(
+                    "the device said: {}",
+                    said(&why)
+                )));
+            }
+        };
+        if !hello.holds(&session, folder) || hello.device == self.device() {
             return Err(PairError::Damaged);
+        }
+        let members = open.folder.view(|e| e.state().members().clone()).await;
+        let members = members.map_err(|e| PairError::Refused(e.to_string()))?;
+        // A device that is bound already would be bound again as something else, which counts on
+        // no peer; or, as a reader, would lose all that it wrote.
+        if members.knows(hello.device) {
+            return refuse(&mut session, "the device is in the folder already").await;
+        }
+        if self.device() != open.genesis.owner && hello.person != self.me().person {
+            let why = "only the folder's owner can invite a device of another person";
+            return refuse(&mut session, why).await;
         }
         let shown = crate::text::shown;
         step(&offer.state, |state| {
@@ -210,7 +265,10 @@ impl Daemon {
             state.person = Some(shown(&hello.person).into_owned());
             state.name = Some(shown(&hello.name).into_owned());
         });
-        let yes = timeout(ANSWER, answered).await.ok().and_then(Result::ok);
+        let yes = timeout_at(deadline, answered)
+            .await
+            .ok()
+            .and_then(Result::ok);
         if yes != Some(true) {
             let _ = session
                 .send(&Answer::Refused("the member said no".into()))
@@ -218,21 +276,27 @@ impl Daemon {
             return Err(PairError::Refused("you said no".into()));
         }
         let mut invitation = Invitation {
-            folder: open.id(),
+            folder,
             device: hello.device,
             agent: hello.agent.clone(),
             person: hello.person.clone(),
             role,
             by: self.device(),
             issued_ms: now_ms(),
+            claim: hello.claim.clone(),
             cert: None,
         };
         // A passkey vouches only for the devices of its own person.
         if attest && hello.person == self.me().person {
-            invitation.cert = Some(self.vouch(offer, &invitation).await?);
+            invitation.cert = Some(self.vouch(offer, &invitation, deadline).await?);
+        }
+        if Instant::now() >= deadline {
+            return refuse(&mut session, "it took too long; ask for a new code").await;
         }
         let bytes = invitation.sign(&self.0.key);
-        let invited = self.take_invitations(open, vec![bytes.clone()]).await;
+        let invited = self
+            .take_invitations(open, vec![bytes.clone()], false)
+            .await;
         if !invited.is_ok_and(|devices| devices.contains(&hello.device)) {
             let _ = session
                 .send(&Answer::Refused("the member cannot invite".into()))
@@ -261,6 +325,7 @@ impl Daemon {
         &self,
         offer: &Offer,
         invitation: &Invitation,
+        deadline: Instant,
     ) -> Result<crate::identity::cert::PasskeyCert, PairError> {
         let cert = DeviceCert {
             v: CERT_VERSION,
@@ -287,7 +352,8 @@ impl Daemon {
             state.state = "signing".into();
             state.url = Some(url);
         });
-        let signed = match timeout(self.0.keys.lasts, signed).await {
+        let until = deadline.min(Instant::now() + self.0.keys.lasts);
+        let signed = match timeout_at(until, signed).await {
             Ok(Ok(Ok(signed))) => signed,
             Ok(Ok(Err(why))) => Err(refused(why))?,
             _ => Err(refused("the passkey did not sign in time".into()))?,
@@ -347,15 +413,25 @@ impl Daemon {
         }
         let rendezvous = self.rendezvous()?;
         let mut session = as_new(&*rendezvous, &code).await?;
+        let joining: Joining = timeout(REPLY, session.recv())
+            .await
+            .map_err(|_| PairError::NoAnswer)??;
+        // Asked before anything is signed: as a reader, it would lose all that it wrote there.
+        if lock(&self.0.folders).contains_key(&joining.folder) {
+            let has = "this device has joined the folder already";
+            let _ = session.send(&Join::No(has.into())).await;
+            return Err(ApiError::conflict(has));
+        }
         let hello = Hello::new(
             &self.0.key,
             &session,
+            joining.folder,
             &me.agent,
             &me.person,
             &machine_name(),
         );
-        session.send(&hello).await?;
-        let answer = timeout(ANSWER, session.recv::<Answer>())
+        session.send(&Join::Hello(hello)).await?;
+        let answer = timeout(ANSWER + ANSWER_WAY, session.recv::<Answer>())
             .await
             .map_err(|_| PairError::NoAnswer)??;
         let (ticket, invitation, members) = match answer {
@@ -365,7 +441,7 @@ impl Daemon {
                 members,
             } => (ticket, invitation, members),
             Answer::Refused(why) => {
-                return Err(PairError::Refused(crate::text::shown(&why).into_owned()).into());
+                return Err(PairError::Refused(said(&why)).into());
             }
         };
         let ticket: Ticket = ticket
@@ -374,6 +450,7 @@ impl Daemon {
         let (opened, checked) =
             Invitation::open(&invitation).ok_or(ApiError::from(PairError::Damaged))?;
         let fits = opened.device == self.device()
+            && opened.folder == joining.folder
             && opened.folder == ticket.genesis.id()
             && opened.agent == me.agent
             && opened.person == me.person;

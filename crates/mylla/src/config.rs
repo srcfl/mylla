@@ -47,8 +47,8 @@ pub struct Settings {
     /// A passkey works only at the origin that it was made at, so this should not change. With 0,
     /// any free port, for tests.
     pub passkey_port: Option<u16>,
-    /// The relying party of the passkeys: `localhost`, or a name below it such as
-    /// `mylla.localhost`. Browsers let only those use passkeys without https.
+    /// The relying party of the passkeys. Only `localhost` for now: the page is served over plain
+    /// http, and browsers let only `localhost` use passkeys that way (docs/OPEN-QUESTIONS.md, Q5).
     pub passkey_rp_id: Option<String>,
     /// How long a link to the passkey page works, in seconds. Five minutes if not set.
     pub passkey_link_secs: Option<u64>,
@@ -73,6 +73,11 @@ pub enum ConfigError {
     Address(String),
     #[error("there is no home directory; set MYLLA_HOME")]
     NoHome,
+    #[error(
+        "passkey_rp_id = {0:?}: only `localhost` works, since the passkey page is plain http on \
+         this machine"
+    )]
+    RpId(String),
 }
 
 impl Settings {
@@ -129,9 +134,13 @@ impl Settings {
             .max(Duration::from_secs(1))
     }
 
-    pub fn passkey_rp_id(&self) -> String {
+    pub fn passkey_rp_id(&self) -> Result<String, ConfigError> {
         let rp_id = self.passkey_rp_id.as_deref().map(str::trim);
-        rp_id.unwrap_or("localhost").to_ascii_lowercase()
+        let rp_id = rp_id.unwrap_or("localhost").to_ascii_lowercase();
+        match rp_id == "localhost" {
+            true => Ok(rp_id),
+            false => Err(ConfigError::RpId(rp_id)),
+        }
     }
 
     pub fn pair_code_lasts(&self) -> Duration {
@@ -282,6 +291,24 @@ mod tests {
             ..Settings::default()
         };
         assert!(matches!(bad.network(), Err(ConfigError::Address(_))));
+    }
+
+    /// A name below `localhost` would be the page's host, and a browser lets only `localhost`
+    /// itself use passkeys over plain http.
+    #[test]
+    fn passkeys_belong_to_localhost_only() {
+        let rp = |rp_id: Option<&str>| {
+            Settings {
+                passkey_rp_id: rp_id.map(Into::into),
+                ..Settings::default()
+            }
+            .passkey_rp_id()
+        };
+        assert_eq!(rp(None).unwrap(), "localhost");
+        assert_eq!(rp(Some(" LocalHost ")).unwrap(), "localhost");
+        for bad in ["mylla.localhost", "example.com", "127.0.0.1", ""] {
+            assert!(matches!(rp(Some(bad)), Err(ConfigError::RpId(_))), "{bad}");
+        }
     }
 
     #[test]

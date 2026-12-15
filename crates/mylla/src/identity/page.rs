@@ -115,14 +115,7 @@ impl Page {
             server.idle_since = Some(Instant::now());
             return Ok(server.origin.clone());
         }
-        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, self.0.port)).await;
-        let v4 = v4.map_err(|error| PageError::Port(self.0.port, error))?;
-        let port = v4
-            .local_addr()
-            .map_err(|e| PageError::Port(self.0.port, e))?
-            .port();
-        // A browser may try either address for `localhost`.
-        let v6 = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await;
+        let (port, listeners) = self.listen().await?;
         let origin = format!("http://{}:{port}", self.0.host);
         let stop = CancellationToken::new();
         {
@@ -142,7 +135,7 @@ impl Page {
             .route("/oauth/callback", get(callback))
             .fallback(|| async { (StatusCode::NOT_FOUND, "not here") })
             .with_state((self.clone(), port));
-        for listener in std::iter::once(Ok(v4)).chain([v6]).flatten() {
+        for listener in listeners {
             let (router, stop) = (router.clone(), stop.clone());
             tokio::spawn(async move {
                 let served = axum::serve(listener, router)
@@ -155,6 +148,32 @@ impl Page {
         }
         tokio::spawn(self.clone().stop_when_idle(stop));
         Ok(origin)
+    }
+
+    /// Listens at the port on both loopback addresses, since a browser may try either one for
+    /// `localhost`: if another program had one of them, it would get the page's requests and could
+    /// ask for passkey signatures at this origin. Only a machine without IPv6 goes without `::1`.
+    /// With port 0, a port that is free on both.
+    async fn listen(&self) -> Result<(u16, Vec<TcpListener>), PageError> {
+        let wanted = self.0.port;
+        let mut tries = 0;
+        loop {
+            let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, wanted)).await;
+            let v4 = v4.map_err(|error| PageError::Port(wanted, error))?;
+            let port = v4
+                .local_addr()
+                .map_err(|e| PageError::Port(wanted, e))?
+                .port();
+            match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await {
+                Ok(v6) => return Ok((port, vec![v4, v6])),
+                Err(error) if no_ipv6(&error) => return Ok((port, vec![v4])),
+                Err(error) if wanted == 0 && tries < 8 => {
+                    debug!(%error, port, "the port is taken on ::1; another one");
+                    tries += 1;
+                }
+                Err(error) => return Err(PageError::Port(port, error)),
+            }
+        }
     }
 
     async fn stop_when_idle(self, stop: CancellationToken) {
@@ -222,6 +241,20 @@ impl Page {
         self.end(token);
         ceremony
     }
+}
+
+/// Whether binding `::1` failed only because this machine has no IPv6.
+fn no_ipv6(error: &std::io::Error) -> bool {
+    use rustix::io::Errno;
+    let none = [
+        Errno::AFNOSUPPORT,
+        Errno::PROTONOSUPPORT,
+        Errno::ADDRNOTAVAIL,
+    ];
+    error.kind() == std::io::ErrorKind::AddrNotAvailable
+        || none
+            .iter()
+            .any(|errno| error.raw_os_error() == Some(errno.raw_os_error()))
 }
 
 type Here = (Page, u16);
@@ -556,5 +589,25 @@ mod tests {
         let port = taken.local_addr().unwrap().port();
         let error = Page::new("localhost", port).open().await.unwrap_err();
         assert!(error.to_string().contains(&port.to_string()), "{error}");
+    }
+
+    /// Another program that has the port on `::1` would get the browser's requests for
+    /// `localhost`, at the page's origin.
+    #[tokio::test]
+    async fn a_port_that_is_taken_on_ipv6_is_refused_too() {
+        let Ok(taken) = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) else {
+            eprintln!("no IPv6 on this machine");
+            return;
+        };
+        let port = taken.local_addr().unwrap().port();
+        if std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+            eprintln!("the port is taken on IPv4 as well");
+            return;
+        }
+        let error = Page::new("localhost", port).open().await.unwrap_err();
+        assert!(error.to_string().contains(&port.to_string()), "{error}");
+        // With any port, one that is free on both is found.
+        let origin = Page::new("localhost", 0).open().await.unwrap();
+        assert!(origin.starts_with("http://localhost:"), "{origin}");
     }
 }

@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -51,14 +54,64 @@ const LEAD: usize = 4;
 pub(crate) const CATCH_UP: Duration = Duration::from_secs(10);
 /// Ops go before all blobs.
 const OPS_FIRST: i32 = Priority::Asked as i32 + 1;
-/// Records from peers that wait for whoever checks them. More are dropped: they come again with
-/// the next stream, or when the sender learns of a new one.
+/// Records from peers that wait for whoever checks them: at most this many parts, and this many
+/// bytes, from all peers together. More are dropped: they come again with the next stream, or
+/// when the sender learns of a new one.
 const FOUND: usize = 256;
+const FOUND_BYTES: usize = 8 * 1024 * 1024;
 /// Records go in parts of this many, so that a part stays under the longest message.
 const RECORDS_AT_ONCE: usize = 32;
 
 /// Records from peers, with the device that sent them.
-pub type Found = mpsc::Receiver<(DeviceId, Vec<Bytes>)>;
+pub struct Found {
+    rx: mpsc::Receiver<(DeviceId, Vec<Bytes>)>,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl Found {
+    pub async fn recv(&mut self) -> Option<(DeviceId, Vec<Bytes>)> {
+        let found = self.rx.recv().await?;
+        self.bytes.fetch_sub(size(&found.1), Ordering::Relaxed);
+        Some(found)
+    }
+}
+
+fn size(records: &[Bytes]) -> usize {
+    records.iter().map(Bytes::len).sum()
+}
+
+/// Where records from peers go, until whoever checks them takes them.
+struct Inbox {
+    tx: mpsc::Sender<(DeviceId, Vec<Bytes>)>,
+    bytes: Arc<AtomicUsize>,
+}
+
+impl Inbox {
+    fn new() -> (Self, Found) {
+        let (tx, rx) = mpsc::channel(FOUND);
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let found = Found {
+            rx,
+            bytes: bytes.clone(),
+        };
+        (Self { tx, bytes }, found)
+    }
+
+    /// Takes a part from a peer, if it is within the limits of the protocol and there is room.
+    fn offer(&self, device: DeviceId, list: Vec<Bytes>) -> bool {
+        let fits = list.len() <= MAX_RECORDS && list.iter().all(|r| r.len() <= MAX_RECORD);
+        if !fits || list.is_empty() {
+            return false;
+        }
+        let size = size(&list);
+        let before = self.bytes.fetch_add(size, Ordering::Relaxed);
+        if before + size > FOUND_BYTES || self.tx.try_send((device, list)).is_err() {
+            self.bytes.fetch_sub(size, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+}
 
 /// A folder that is being kept the same on all its devices. Cheap to clone.
 #[derive(Clone)]
@@ -80,7 +133,7 @@ struct Shared {
     /// The records about members that this device has, to send to peers.
     records: watch::Sender<Vec<Bytes>>,
     /// Records that peers sent, until someone checks them.
-    found: mpsc::Sender<(DeviceId, Vec<Bytes>)>,
+    found: Inbox,
     found_rx: std::sync::Mutex<Option<Found>>,
     cancel: CancellationToken,
 }
@@ -140,7 +193,7 @@ impl Folder {
         let engine = context.tasks.spawn_blocking(load).await;
         let engine = engine.map_err(|_| SyncError::Closed)??;
         let (commands, inbox) = mpsc::channel(COMMANDS);
-        let (found, found_rx) = mpsc::channel(FOUND);
+        let (found, found_rx) = Inbox::new();
         let folder = Self(Arc::new(Shared {
             id: engine.state().genesis().id(),
             store,
@@ -443,10 +496,8 @@ impl Folder {
             loop {
                 let msg = wire::read(&mut from, MAX_MSG).await?;
                 if let Msg::Records(list) = msg {
-                    let fits =
-                        list.len() <= MAX_RECORDS && list.iter().all(|r| r.len() <= MAX_RECORD);
-                    if fits && !list.is_empty() && self.0.found.try_send((device, list)).is_err() {
-                        debug!(%device, "records from a peer are dropped: too many wait");
+                    if !self.0.found.offer(device, list) {
+                        debug!(%device, "records from a peer are dropped: too many, or too long");
                     }
                     continue;
                 }
@@ -657,5 +708,34 @@ impl Driver {
         // This ends the last try, if there is one.
         self.fetches.insert(content, (number, cancel.drop_guard()));
         self.next_fetch += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A peer cannot make a folder hold more records than the protocol allows, nor more than
+    /// `FOUND_BYTES` of them at once.
+    #[tokio::test]
+    async fn records_from_peers_are_bounded() {
+        let (inbox, mut found) = Inbox::new();
+        let peer = DeviceId([2; 32]);
+        let record = |len: usize| Bytes::from(vec![1u8; len]);
+        assert!(!inbox.offer(peer, Vec::new()));
+        assert!(!inbox.offer(peer, vec![record(1); MAX_RECORDS + 1]));
+        assert!(!inbox.offer(peer, vec![record(MAX_RECORD + 1)]));
+        assert!(inbox.offer(peer, vec![record(MAX_RECORD); MAX_RECORDS]));
+        let part = MAX_RECORD * MAX_RECORDS;
+        let mut taken = 1;
+        while inbox.offer(peer, vec![record(MAX_RECORD); MAX_RECORDS]) {
+            taken += 1;
+        }
+        assert_eq!(taken, FOUND_BYTES / part);
+        // Once one is read, there is room for one more.
+        let (from, list) = found.recv().await.unwrap();
+        assert_eq!((from, list.len()), (peer, MAX_RECORDS));
+        assert!(inbox.offer(peer, vec![record(MAX_RECORD); MAX_RECORDS]));
+        assert!(!inbox.offer(peer, vec![record(1)]));
     }
 }
