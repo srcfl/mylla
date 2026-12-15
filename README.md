@@ -114,9 +114,9 @@ curl -s --unix-socket $sock -H "$json" http://mylla/v0/write \
 curl -sN --unix-socket $sock http://mylla/v0/watch      # server-sent events, one per change
 ```
 
-`POST /v0/` with `read`, `write`, `list`, `log`, `why`, `diff`, `blame`, `restore`, `share` or `join`, and `GET /v0/status` and `/v0/watch`. A write builds on what its session read last, or on the versions in `base`, so a change that came in meanwhile is merged rather than overwritten. The answer says `written`, `merged` or `conflict`, and names any conflict copy. `"content": null` deletes. Text that looks like a token or a private key is refused with `secret_in_text`, unless `"force": true`. Every write records the agent, its person, the session and the client exactly.
+`POST /v0/` with `read`, `write`, `list`, `log`, `why`, `diff`, `blame`, `restore`, `share` or `join`, and `GET /v0/status` and `/v0/watch`. A write builds on what its session read last, or on the versions in `base`, so a change that came in meanwhile is merged rather than overwritten. Name a `session`: without one, nothing a caller read is remembered, and a write without `base` keeps both versions if the file changed. The answer says `written`, `merged` or `conflict`, and names any conflict copy. `"content": null` deletes. Text that looks like a token or a private key is refused with `secret_in_text`, unless `"force": true`. Files that the folder ignores, such as `.env*` and `*.pem`, are refused with `ignored`. Every write records the agent, its person, the session and the client exactly.
 
-For an MCP client, add the server `mylla mcp`. It has the tools `status`, `list`, `read`, `write`, `delete`, `log`, `why`, `diff`, `blame`, `restore` and `watch`, and takes the session from `--session` or `MYLLRA_SESSION`.
+For an MCP client, add the server `mylla mcp`. It has the tools `status`, `list`, `read`, `write`, `delete`, `log`, `why`, `diff`, `blame`, `restore` and `watch`, and takes the session from `--session` or `MYLLRA_SESSION`, or makes one of its own.
 
 ## What works, and what does not yet
 
