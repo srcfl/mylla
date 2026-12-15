@@ -527,7 +527,16 @@ impl Dir {
                     return Err(NotDone(ErrorKind::AlreadyExists.into()));
                 }
             }
-            (None, _) => rename_new(&dir, temp, name).map_err(NotDone)?,
+            (None, _) => {
+                if let Err(error) = rename_new(&dir, temp, name) {
+                    // Nothing syncs empty directories, and people leave them behind. One that has
+                    // the name of a new file goes.
+                    if error.kind() != ErrorKind::AlreadyExists || !remove_empty(&dir, name) {
+                        return Err(NotDone(error));
+                    }
+                    rename_new(&dir, temp, name).map_err(NotDone)?;
+                }
+            }
         }
         sync_dir(dir).map_err(Unsure)
     }
@@ -650,6 +659,52 @@ fn with_exec(mode: u32, exec: bool) -> u32 {
         true => mode | 0o100 | (mode & 0o044) >> 2,
         false => mode & !0o111,
     }
+}
+
+/// How many directories deep [`remove_empty`] looks.
+const MAX_EMPTY_DEPTH: usize = 16;
+
+/// Removes a directory that has nothing in it but empty directories, and returns whether it is gone.
+/// Anything else stops it before anything goes, also a link. A file that someone puts in at that
+/// moment stops it as well, and then only some of the empty directories have gone.
+fn remove_empty(dir: &OwnedFd, name: &str) -> bool {
+    has_only_dirs(dir, name, 0) && remove_dirs(dir, name, 0)
+}
+
+fn has_only_dirs(dir: &OwnedFd, name: impl rustix::path::Arg + Copy, depth: usize) -> bool {
+    let inner = |inner: &OwnedFd, part: &CStr| has_only_dirs(inner, part, depth + 1);
+    depth <= MAX_EMPTY_DEPTH && each_in(dir, name, inner)
+}
+
+fn remove_dirs(dir: &OwnedFd, name: impl rustix::path::Arg + Copy, depth: usize) -> bool {
+    let inner = |inner: &OwnedFd, part: &CStr| remove_dirs(inner, part, depth + 1);
+    depth <= MAX_EMPTY_DEPTH
+        && each_in(dir, name, inner)
+        && unlinkat(dir, name, AtFlags::REMOVEDIR).is_ok()
+}
+
+/// Whether `name` is a directory, and `then` is true for everything in it.
+fn each_in(
+    dir: &OwnedFd,
+    name: impl rustix::path::Arg + Copy,
+    mut then: impl FnMut(&OwnedFd, &CStr) -> bool,
+) -> bool {
+    let Ok(inner) = openat(dir, name, DIR, Mode::empty()) else {
+        return false;
+    };
+    let Ok(entries) = rustix::fs::Dir::read_from(&inner) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let part = entry.file_name();
+        if !matches!(part.to_bytes(), b"." | b"..") && !then(&inner, part) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether this is one part of a path, and leads nowhere else.
@@ -970,6 +1025,37 @@ mod tests {
         assert!(matches!(error, SwapError::NotDone(_)), "{error:?}");
         assert!(file.is_dir());
         assert_eq!(dir.stamp(&temp).unwrap().unwrap().size, 6);
+    }
+
+    /// Nothing syncs empty directories, and people leave them behind: `rm plan/a.md` keeps `plan`.
+    /// One with the name of a new file goes, also with empty ones in it. Found by the simulation,
+    /// once its directory in memory kept empty directories as a real one does.
+    #[test]
+    fn an_empty_directory_with_the_name_of_a_new_file_goes() {
+        let (root, dir) = open();
+        let at = |name: &str| root.path().join(name);
+        fs::create_dir_all(at("plan/a/b")).unwrap();
+        fs::create_dir(at("plan/c")).unwrap();
+        let (temp, _) = write(&dir, "plan", "new", false);
+        dir.swap(&swap(&temp, "plan", None, true)).unwrap();
+        assert_eq!(fs::read_to_string(at("plan")).unwrap(), "new");
+
+        // One with a file in it stays, and so do links, and what is behind them.
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(at("notes/deep")).unwrap();
+        fs::write(at("notes/deep/x.md"), "x").unwrap();
+        symlink(outside.path(), at("todo")).unwrap();
+        fs::create_dir(at("log")).unwrap();
+        symlink(outside.path(), at("log/link")).unwrap();
+        for name in ["notes", "todo", "log"] {
+            let (temp, _) = write(&dir, name, "new", false);
+            let error = dir.swap(&swap(&temp, name, None, true)).unwrap_err();
+            assert!(is_in_the_way(&error), "{name}: {error:?}");
+            dir.remove(&temp).unwrap();
+        }
+        assert_eq!(fs::read_to_string(at("notes/deep/x.md")).unwrap(), "x");
+        assert!(at("todo").is_symlink() && at("log/link").is_symlink());
+        assert!(outside.path().is_dir());
     }
 
     #[test]
