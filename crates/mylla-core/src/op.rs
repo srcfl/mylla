@@ -72,7 +72,8 @@ pub struct Op {
     /// One more than the highest `lamport` of the ops that this one names. All peers check it, so
     /// nobody can win a conflict by picking a huge number (decision D5).
     pub lamport: u64,
-    /// The writer's clock, in milliseconds since 1970. For people to read. Nothing depends on it.
+    /// The writer's clock, in milliseconds since 1970. It is shown, names conflict copies, and says
+    /// how long devices keep the content that the op replaced. It decides no head (decision D5).
     pub wall_ms: i64,
     pub kind: OpKind,
     /// The ops that made the versions which the writer saw at the paths it changes. Sorted.

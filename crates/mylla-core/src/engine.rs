@@ -328,12 +328,13 @@ impl<S: OpStore> Engine<S> {
     }
 
     /// Whether the content of this version is gone from this device for good, or until a peer has it
-    /// again: it was replaced before the cutoff, or purged. Not for a version that only ops that do
-    /// not count made, whose content no device fetches in the first place.
-    pub fn is_collected(&self, version: &crate::state::Version) -> bool {
-        version.content.is_some()
-            && self.state.counts(&version.id)
-            && !self.state.is_kept(version, self.cutoff)
+    /// again: no version that the device keeps has it, since each was replaced before the cutoff, or
+    /// it was purged. Not for a version that only ops that do not count made, whose content no
+    /// device fetches in the first place. `kept` is what [`kept`](Self::kept) says, which takes a
+    /// look at every version, so ask once for many.
+    pub fn is_collected(&self, version: &crate::state::Version, kept: &BTreeSet<Content>) -> bool {
+        let content = version.content.as_ref().map(blobs);
+        content.is_some_and(|content| !kept.contains(&content)) && self.state.counts(&version.id)
     }
 
     /// Notes that some content is not kept.
@@ -725,8 +726,8 @@ impl<S: OpStore> Engine<S> {
                 wanted.ops.insert(self.state.maker(head).0);
             }
         }
-        for id in ops {
-            let op = self.state.op(&id).expect("it was applied");
+        for id in &ops {
+            let op = self.state.op(id).expect("it was applied");
             let Some(content) = op.kind.content().map(blobs) else {
                 continue;
             };
@@ -735,10 +736,46 @@ impl<S: OpStore> Engine<S> {
                 Arrival::Wanted(Wanted::default())
             });
             if let Arrival::Wanted(wanted) = arrival {
-                wanted.ops.insert(id);
+                wanted.ops.insert(*id);
             }
         }
+        new.extend(self.kept_again(&ops));
         new
+    }
+
+    /// The contents of old versions that these ops replaced, and that this device keeps again since
+    /// an op that counts replaced them just now (see [`FolderState::is_kept`]): the base of a merge
+    /// with a device that was away, for one (5.4). Otherwise they would wait for the next
+    /// [`set_cutoff`](Self::set_cutoff), and the merge with them. What only ops that do not count
+    /// made is gone through, to what it replaced.
+    fn kept_again(&mut self, ops: &[OpId]) -> Vec<Content> {
+        let state = &self.state;
+        let counting = ops.iter().filter(|id| !state.is_void(id));
+        let mut next: Vec<_> = counting.flat_map(|id| state.replaced_by_op(id)).collect();
+        let (mut seen, mut again) = (BTreeSet::new(), Vec::new());
+        while let Some(id) = next.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let version = state.version(&id).expect("an op replaced it");
+            if !state.counts(&id) {
+                next.extend(&version.parents);
+                continue;
+            }
+            let Some(content) = version.content.as_ref().map(blobs) else {
+                continue;
+            };
+            let is_gone = matches!(self.contents.get(&content), None | Some(Arrival::Gone));
+            if is_gone && state.is_kept(version, self.cutoff) {
+                let wanted = Wanted {
+                    ops: [state.maker(version).0].into(),
+                    ..Wanted::default()
+                };
+                self.contents.insert(content, Arrival::Wanted(wanted));
+                again.push(content);
+            }
+        }
+        again
     }
 
     /// Puts content in the queue, unless it is here, on its way or no longer needed.

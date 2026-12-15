@@ -256,12 +256,17 @@ fn kind(op: &Op) -> &'static str {
     }
 }
 
-/// Why this device cannot show a version, if it cannot (spec §4.8).
-fn gone(engine: &Engine<Index>, version: &Version) -> Option<&'static str> {
+/// Why this device cannot show a version, if it cannot (spec §4.8). `kept` is what
+/// [`Engine::kept`] says.
+fn gone(
+    engine: &Engine<Index>,
+    kept: &BTreeSet<Content>,
+    version: &Version,
+) -> Option<&'static str> {
     let content = version.content.as_ref()?;
     match engine.state().is_purged(content) {
         true => Some("purged"),
-        false => engine.is_collected(version).then_some("collected"),
+        false => engine.is_collected(version, kept).then_some("collected"),
     }
 }
 
@@ -693,7 +698,8 @@ impl Daemon {
             let content = entry.version.content.ok_or_else(|| {
                 ApiError::invalid("that version is a deletion; delete the file instead")
             })?;
-            let gone = gone(engine, entry.version).map(|gone| (n.clone(), gone));
+            let gone = gone(engine, &engine.kept(), entry.version);
+            let gone = gone.map(|gone| (n.clone(), gone));
             Ok::<_, ApiError>((path, entry.id, content, seen, gone))
         });
         let (path, of, content, seen, gone) = found.await??;
@@ -819,9 +825,10 @@ impl Daemon {
             let state = engine.state();
             let (path, seen) = seen_at(state, &name);
             let entries = numbered(state, &path);
+            let kept = engine.kept();
             let entries: Vec<_> = entries
                 .iter()
-                .map(|(n, e)| entry(e, Some(n.clone()), gone(engine, e.version)))
+                .map(|(n, e)| entry(e, Some(n.clone()), gone(engine, &kept, e.version)))
                 .collect();
             (path, entries, hex_versions(&seen))
         });
@@ -886,9 +893,10 @@ impl Daemon {
                     .max_by_key(|v| v.order)
                     .map(|v| v.id),
             };
+            let kept = engine.kept();
             let side = |id: &VersionId| {
                 let version = state.version(id).expect("found in the history");
-                (label(id), version.content, gone(engine, version))
+                (label(id), version.content, gone(engine, &kept, version))
             };
             Ok::<_, ApiError>((path, from.as_ref().map(side), side(&to)))
         });

@@ -1375,9 +1375,10 @@ mod retention {
         assert_eq!(fetched(&net, 1), (vec![content("3")], vec![content("2")]));
         let node = &net.nodes[&1];
         let versions = node.state().history(&path("a.md"));
+        let kept = node.engine.kept();
         let collected: Vec<_> = versions
             .iter()
-            .map(|entry| node.engine.is_collected(entry.version))
+            .map(|entry| node.engine.is_collected(entry.version, &kept))
             .collect();
         assert_eq!(collected, [false, false, true]);
 
@@ -1394,6 +1395,54 @@ mod retention {
         net.step(1, 100_000_000, Event::Tick);
         assert_eq!(fetched(&net, 1).1.len(), 2);
         assert_eq!(net.nodes[&1].engine.wake_at(), None);
+    }
+
+    /// Content goes, not versions: an old version whose content a head has again is not collected.
+    #[test]
+    fn a_version_is_collected_only_if_no_kept_version_has_its_content() {
+        let mut net = Net::new(&writers(1), &[0]);
+        for (day, text) in [(0, "1"), (10, "2"), (20, "1")] {
+            write_at(&mut net, 0, day, put("a.md", text));
+        }
+        write_at(&mut net, 0, 30, put("b.md", "2"));
+        write_at(&mut net, 0, 30, put("c.md", "3"));
+        write_at(&mut net, 0, 40, put("c.md", "4"));
+        cutoff(&mut net, 0, Some(1000));
+        let node = &net.nodes[&0];
+        let kept = node.engine.kept();
+        let collected = |at: &str| -> Vec<_> {
+            let history = node.state().history(&path(at));
+            let entries = history.iter();
+            entries
+                .map(|entry| node.engine.is_collected(entry.version, &kept))
+                .collect()
+        };
+        // The first version has what the file shows again, and the second what b.md shows.
+        assert_eq!(collected("a.md"), [false, false, false]);
+        assert_eq!(collected("c.md"), [false, true]);
+    }
+
+    /// A device that was away changes a file that it had from long ago. The version that it built
+    /// on is kept again, as the base of the merge, and is asked for at once, not at the next
+    /// collection.
+    #[test]
+    fn a_version_that_a_new_op_builds_on_is_fetched_again() {
+        let mut net = Net::new(&writers(3), &[0, 1, 2]);
+        net.connect(1, 0, 2);
+        write_at(&mut net, 0, 0, put("a.md", "base"));
+        net.run();
+        write_at(&mut net, 0, 10, put("a.md", "ours"));
+        // Device 2 is away.
+        net.wire.retain(|(to, _, _)| *to != 2);
+        cutoff(&mut net, 1, Some(50));
+        net.connect(2, 0, 1);
+        net.run();
+        assert_eq!(fetched(&net, 1), (vec![content("ours")], vec![]));
+
+        write_at(&mut net, 2, 200, put("a.md", "theirs"));
+        net.run();
+        assert_eq!(net.state(1).heads(&path("a.md")).len(), 2);
+        assert!(fetched(&net, 1).1.contains(&content("base")));
     }
 
     /// A folder that opens with a cutoff asks for nothing that it does not keep, not even once.
@@ -1450,8 +1499,9 @@ mod retention {
         let history = node.state().history(&path("a.md"));
         assert!(matches!(history[0].op.kind, OpKind::Purge { .. }));
         assert_eq!(history[0].version.id, history[2].version.id);
-        assert!(node.engine.is_collected(history[2].version));
-        assert!(!node.engine.is_collected(history[1].version));
+        let kept = node.engine.kept();
+        assert!(node.engine.is_collected(history[2].version, &kept));
+        assert!(!node.engine.is_collected(history[1].version, &kept));
         // Not after a start either, nor when it is kept for ever.
         let mut net2 = Net::new(&writers(2), &[]);
         net2.restart(1, net.disk(1));

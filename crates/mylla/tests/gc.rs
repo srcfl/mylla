@@ -416,6 +416,51 @@ async fn a_wrong_record_does_not_hide_the_right_one() {
     }
 }
 
+/// Damages the root node of a file in a store that is closed.
+fn damage_root(dir: &Path, content: &Content) {
+    let path = dir.join("data").join(format!("{}.data", content.tree));
+    let mut root = fs::read(&path).unwrap();
+    root[10] ^= 1;
+    fs::write(&path, root).unwrap();
+}
+
+/// After a power cut, a node of a kept file can be damaged while the chunks below it are fine.
+/// Collections delete nothing until a peer sends the node again, so that only the node has to
+/// come, and not the whole file. A purge does not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_node_of_a_kept_file_holds_back_the_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = IrohStore::open(dir.path()).await.unwrap();
+    let data = noise("kept", 3_000_000);
+    let kept = fetched(&store, &data).await;
+    let kept_blobs = blobs(&store, &kept).await;
+    let old = fetched(&store, &noise("old", 300_000)).await;
+    let old_blobs = blobs(&store, &old).await;
+    let secret = fetched(&store, &noise("secret", 300_000)).await;
+    let secret_blobs = blobs(&store, &secret).await;
+    store.close().await.unwrap();
+    damage_root(dir.path(), &kept);
+
+    let store = IrohStore::open(dir.path()).await.unwrap();
+    let error = store.retain(plan(&[kept, secret], &[])).await.unwrap_err();
+    assert!(matches!(error, StoreError::Collect(_)), "{error}");
+    for of in [&kept_blobs, &old_blobs] {
+        assert_eq!(here(&store, of).await, of.len());
+    }
+    // The node came again.
+    store.put(kept_blobs[0].clone()).await.unwrap();
+    store.retain(plan(&[kept, secret], &[])).await.unwrap();
+    assert_eq!(store.read(&kept, u64::MAX).await.unwrap(), data);
+    assert_eq!(here(&store, &old_blobs).await, 0);
+    store.close().await.unwrap();
+
+    damage_root(dir.path(), &kept);
+    let store = IrohStore::open(dir.path()).await.unwrap();
+    store.retain(plan(&[kept], &[secret])).await.unwrap();
+    assert_eq!(here(&store, &secret_blobs).await, 0);
+    store.close().await.unwrap();
+}
+
 /// A crash at any moment of a collection leaves every kept blob there: it deletes less, never more.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_during_a_collection_keeps_what_it_keeps() {

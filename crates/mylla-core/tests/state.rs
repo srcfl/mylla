@@ -1414,6 +1414,25 @@ mod purge {
         assert_eq!(a.state.digest(), b.state.digest());
     }
 
+    /// A purge is in the history by its lamport time, as every op: above the version that it purged
+    /// and the owner's ops before it, but below other devices' changes that no op of the owner
+    /// built on.
+    #[test]
+    fn a_purge_is_in_the_history_by_its_lamport_time() {
+        let ([mut a, mut b], ops) = secrets();
+        let theirs = [
+            b.write(put("a.md", "theirs")),
+            b.write(put("a.md", "theirs again")),
+        ];
+        a.take(&theirs);
+        let purged = a.write(purge("a.md", &ops[0], "secret"));
+        let history = a.state.history(&path("a.md"));
+        let at = |op: &SignedOp| history.iter().position(|e| e.id == op.id()).unwrap();
+        assert_eq!(at(&theirs[1]), 0);
+        assert!(at(&theirs[1]) < at(&purged));
+        assert!(at(&purged) < at(&ops[1]) && at(&ops[1]) < at(&ops[0]));
+    }
+
     /// The purge may come before the op that it names, as any op that builds on another.
     #[test]
     fn a_purge_waits_for_the_op_that_it_names() {
@@ -1538,6 +1557,40 @@ mod purge {
         members.remove(b.key.id(), None);
         a.state.add_members(members);
         assert!(!a.state.kept(cutoff).contains(&content("base")));
+    }
+
+    /// The version before a removed device's changes is the one to go back to. An op that does not
+    /// count replaced nothing, so the version counts as replaced when an op that counts built on
+    /// those changes.
+    #[test]
+    fn a_version_that_only_void_ops_replaced_goes_with_the_op_on_top() {
+        let [mut a, mut b, mut c] = [0, 1, 2].map(|n| Device::new(n, &writers(3)));
+        let base = a.write(put("a.md", "base"));
+        b.take([&base]);
+        b.now = NOON + 200 * DAY;
+        let bad = [b.write(put("a.md", "bad")), b.write(put("a.md", "worse"))];
+        c.take([&base]);
+        c.take(&bad);
+        c.now = NOON + 200 * DAY;
+        let fixed = c.write(put("a.md", "fixed"));
+        a.take(&bad);
+        a.take([&fixed]);
+        let cutoff = Some(NOON + 110 * DAY);
+        assert!(a.state.kept(cutoff).contains(&content("base")));
+        let mut members = writers(3);
+        members.remove(b.key.id(), None);
+        a.state.add_members(members);
+        assert_eq!(
+            a.state.heads(&path("a.md"))[0].content,
+            Some(content("fixed"))
+        );
+        let kept = a.state.kept(cutoff);
+        assert!(kept.contains(&content("base")));
+        assert!(!kept.contains(&content("bad")) && !kept.contains(&content("worse")));
+        // Once that op is old as well, so is the version.
+        let later = a.state.kept(Some(NOON + 201 * DAY));
+        assert!(!later.contains(&content("base")));
+        assert!(later.contains(&content("fixed")));
     }
 
     /// The empty file has no bytes to remove, and a purge of it would refuse every empty file from

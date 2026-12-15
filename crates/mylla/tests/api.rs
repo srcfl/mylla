@@ -86,6 +86,13 @@ impl Device {
              poll_secs = 1\nsummary_secs = 1\nmyllra = \"off\"\n{more}"
         );
         fs::write(home.join("config.toml"), config).unwrap();
+        fs::create_dir(dir.path().join("files")).unwrap();
+        Self::start_in(dir, options).await
+    }
+
+    /// In a home that is there already.
+    async fn start_in(dir: TempDir, options: Options) -> Self {
+        let home = dir.path().join("home");
         let daemon = Daemon::start(&home, options).await.unwrap();
         let stop = CancellationToken::new();
         let socket = home.join(SOCKET);
@@ -95,9 +102,7 @@ impl Device {
         });
         let client = Client::new(&socket).unwrap();
         until("answers", || async { client.status().await.is_ok() }).await;
-        let files = dir.path().join("files");
-        fs::create_dir(&files).unwrap();
-        let files = files.canonicalize().unwrap();
+        let files = dir.path().join("files").canonicalize().unwrap();
         Self {
             dir,
             daemon,
@@ -139,6 +144,16 @@ impl Device {
             channel: channel.map(Into::into),
         };
         self.client.share(&request).await.unwrap().ticket
+    }
+
+    /// Stops the daemon, and starts another one in the same home.
+    async fn restart(self, options: Options) -> Self {
+        self.stop.cancel();
+        self.daemon.close().await;
+        self.served.await.unwrap();
+        // It holds the home until it goes.
+        drop(self.daemon);
+        Self::start_in(self.dir, options).await
     }
 
     async fn stop(self) {
@@ -1540,6 +1555,98 @@ async fn a_purged_version_stays_in_the_log_and_is_gone() {
         .unwrap();
     assert_eq!(reply.outcome, Outcome::Written);
     a.stop().await;
+}
+
+/// Spec §4.8: a device keeps old content for `retention_days`. Bob keeps it for 30 days and
+/// decides as if it were 31 days later, so he keeps only what the files show. `log` calls the rest
+/// `collected`, but not a version whose content a file shows again. `restore` and `diff` fetch it
+/// from Alice, who keeps it, and say `gone` once no device has it. `folder.toml` comes before the
+/// config.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_content_goes_after_retention_days() {
+    let channels = tempdir();
+    let a = Device::start("alice", Some(channels.path())).await;
+    let later = || Options {
+        myllra: Some(Arc::new(local(channels.path(), "bob"))),
+        ahead: Duration::from_secs(31 * 24 * 3600),
+        ..Options::default()
+    };
+    let b = Device::start_with_config(later(), "retention_days = 30\n").await;
+    let join = JoinRequest {
+        ticket: a.share(Some("team")).await,
+        path: Some(b.files.display().to_string()),
+        existing: false,
+    };
+    let folder = b.client.join(&join).await.unwrap().folder;
+    let files: [(&str, &[&str]); 3] = [
+        ("notes.md", &["one 51c2\n", "two 51c2\n", "one 51c2\n"]),
+        ("old.md", &["old 7d0e\n", "new 7d0e\n"]),
+        ("gone.md", &["gone 0c4f\n", "after 0c4f\n"]),
+    ];
+    for (path, texts) in files {
+        for text in texts {
+            a.client.write(&write(path, text, "s")).await.unwrap();
+        }
+    }
+    until("bob has the files", || async {
+        let mut shown = Vec::new();
+        for (path, _) in files {
+            shown.push(content(&b.client, path).await);
+        }
+        shown.iter().map(Option::as_deref).collect::<Vec<_>>()
+            == [Some("one 51c2\n"), Some("new 7d0e\n"), Some("after 0c4f\n")]
+    })
+    .await;
+    let gone = async |device: &Device, path: &str| -> Vec<Option<String>> {
+        let log = device.client.log(&target(path)).await.unwrap();
+        log.entries.into_iter().map(|entry| entry.gone).collect()
+    };
+    let collected = Some("collected".to_owned());
+    assert_eq!(gone(&b, "notes.md").await, [None, collected.clone(), None]);
+    assert_eq!(gone(&b, "old.md").await, [None, collected.clone()]);
+    assert_eq!(gone(&a, "old.md").await, [None, None]);
+
+    let restore = |path: &str| RestoreRequest {
+        target: target(path),
+        caller: caller("s"),
+        version: "v1".into(),
+        why: None,
+        base: None,
+        force: false,
+    };
+    b.client.restore(&restore("old.md")).await.unwrap();
+    let restored = content(&b.client, "old.md").await;
+    assert_eq!(restored.as_deref(), Some("old 7d0e\n"));
+    let diff = |path: &str| DiffRequest {
+        target: target(path),
+        from: Some("v1".into()),
+        to: Some("v2".into()),
+    };
+    let shown = b
+        .client
+        .diff(&diff("notes.md"))
+        .await
+        .unwrap()
+        .diff
+        .unwrap();
+    assert!(shown.contains("+two 51c2"), "{shown}");
+
+    a.stop().await;
+    let error = b.client.restore(&restore("gone.md")).await.unwrap_err();
+    assert_eq!(error.code(), "gone");
+    assert!(
+        error.to_string().contains("more than 30 days ago"),
+        "{error}"
+    );
+    let error = b.client.diff(&diff("gone.md")).await.unwrap_err();
+    assert_eq!(error.code(), "gone");
+
+    let meta = b.home().join("folders").join(folder).join("folder.toml");
+    let before = fs::read_to_string(&meta).unwrap();
+    fs::write(&meta, format!("retention_days = 0\n{before}")).unwrap();
+    let b = b.restart(later()).await;
+    assert_eq!(gone(&b, "gone.md").await, [None, None]);
+    b.stop().await;
 }
 
 /// The files under `dir` that have these bytes in them.

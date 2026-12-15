@@ -131,6 +131,12 @@ impl IrohStore {
         Err(ContentError::BadBlob(id).into())
     }
 
+    /// Whether iroh-blobs may be deleting: a collection gave it what to keep, and it has not offered
+    /// again since. Only while no `put` runs can a collection begin and make this true.
+    fn may_sweep(&self) -> bool {
+        lock(&self.shared.turn).sweeping.is_some()
+    }
+
     /// The size of a blob, or `None` if any of it is missing.
     async fn complete_size(&self, id: Hash) -> Result<Option<u64>> {
         let mut status = self.blobs.status(id.0).await.map_err(backend)?;
@@ -191,7 +197,12 @@ impl ContentStore for IrohStore {
         let (id, len) = (Hash::of(&blob), blob.len() as u64);
         // Not `has`: a damaged blob still counts as complete, and storing it again repairs it.
         let found = self.get(id, len).await;
-        if let Ok(Some(_)) = found {
+        // A deletion that a collection gave up waiting for may still run, and this blob may be on
+        // its list. Stored again, it stays: iroh-blobs does not delete what was stored since its
+        // pass began.
+        if let Ok(Some(_)) = found
+            && !self.may_sweep()
+        {
             return Ok(id);
         }
         // The blob stays when this temporary tag goes, until a collection that does not keep it. A
@@ -291,6 +302,7 @@ impl ContentStore for IrohStore {
                     "iroh-blobs has stopped its collections",
                 ));
             }
+            // If it gives up, or is dropped, the deletion may go on, and `put` sees to that.
             let swept = timeout(SWEEP, swept).await;
             drop(collection);
             return match swept {
@@ -319,4 +331,37 @@ fn disk_usage(dir: &Path) -> io::Result<u64> {
         };
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    /// While a deletion may run, a blob that is here is stored again, so that it is not deleted
+    /// after a `put` said that it is here.
+    #[tokio::test]
+    async fn a_put_while_a_deletion_may_run_stores_the_blob_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = IrohStore::open(dir.path()).await.unwrap();
+        let blob = Bytes::from_static(b"a blob that a deletion may take");
+        let id = store.put(blob.clone()).await.unwrap();
+        let file = dir.path().join("data").join(format!("{id}.data"));
+        let inode = || fs::metadata(&file).unwrap().ino();
+        let first = inode();
+        store.put(blob.clone()).await.unwrap();
+        assert_eq!(inode(), first);
+
+        let (sweeping, _swept) = oneshot::channel();
+        lock(&store.shared.turn).sweeping = Some(sweeping);
+        store.put(blob.clone()).await.unwrap();
+        let second = inode();
+        assert_ne!(second, first);
+        // Once iroh-blobs offers again, the deletion is over.
+        lock(&store.shared.turn).sweeping = None;
+        store.put(blob).await.unwrap();
+        assert_eq!(inode(), second);
+        store.close().await.unwrap();
+    }
 }

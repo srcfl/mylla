@@ -30,7 +30,7 @@ use tokio::{
 pub(crate) use self::transfer::request_and_listen;
 pub use self::{
     disk::{Disk, NoRoom},
-    gc::{Gc, PIN, Plan, Planner},
+    gc::{Gc, PIN, Plan, Planner, REPAIR},
     iroh::IrohStore,
     mem::MemStore,
     transfer::request,

@@ -95,6 +95,8 @@ pub struct Options {
     pub myllra_url: Option<String>,
     /// Pair through this instead of a Myllra channel. For tests.
     pub rendezvous: Option<Arc<dyn Rendezvous>>,
+    /// Decide what old content to keep as if it were this much later. For tests.
+    pub ahead: Duration,
 }
 
 /// What `folder.toml` says.
@@ -139,12 +141,16 @@ struct Inner {
     /// The Myllra server, for signing in in the browser. Not for channels in a directory.
     myllra_url: Option<String>,
     rendezvous: Option<Arc<dyn Rendezvous>>,
+    /// See [`Options::ahead`].
+    ahead: Duration,
     keys: keys::Keys,
     pairing: pairing::Pairing,
     node: Node,
     folders: Mutex<BTreeMap<FolderId, Arc<Open>>>,
     /// Held while a folder is shared or joined, so that two cannot take the same place.
     adding: tokio::sync::Mutex<()>,
+    /// Held while a folder's stored content is scrubbed: one at a time.
+    scrubbing: tokio::sync::Mutex<()>,
     /// The folders that this device is pairing into, one pairing each.
     pairing_into: Mutex<BTreeSet<FolderId>>,
     reads: Mutex<Reads>,
@@ -279,11 +285,13 @@ impl Daemon {
             myllra,
             myllra_url,
             rendezvous: options.rendezvous,
+            ahead: options.ahead,
             keys,
             pairing: pairing::Pairing::default(),
             node,
             folders: Mutex::default(),
             adding: tokio::sync::Mutex::default(),
+            scrubbing: tokio::sync::Mutex::default(),
             pairing_into: Mutex::default(),
             reads: Mutex::new(Reads::new(MAX_READS)),
             cancel: CancellationToken::new(),
@@ -511,7 +519,7 @@ impl Daemon {
             .tasks
             .spawn(async move { cancel.run_until_cancelled(collect).await });
         let cancel = self.0.cancel.clone();
-        let scrub = upkeep::scrub(open.clone());
+        let scrub = upkeep::scrub(self.clone(), open.clone());
         self.0
             .tasks
             .spawn(async move { cancel.run_until_cancelled(scrub).await });

@@ -2079,6 +2079,39 @@ async fn a_purged_secret_is_gone_from_every_device() {
     assert_eq!(b.store.count().1, 0);
 }
 
+/// A fetch of content that the owner purges meanwhile stops when the purge comes, so that no more
+/// of it lands after the collection that the purge starts (spec §4.8).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_stops_when_its_content_is_purged() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    let secret = noise("secret", 2_000_000);
+    let written = a.write("a.md", &secret).await.unwrap();
+    a.write("a.md", b"clean").await.unwrap();
+    let content = a.import(&secret).await;
+    let ids = blob_ids(&secret).await;
+    a.store.slow_down(200);
+    let mut purges = b.folder.purges();
+    a.knows(&b);
+    until("some of it came", async || has_any(&b, &ids).await > 1).await;
+    let purge = OpKind::Purge {
+        path: path("a.md"),
+        of: written,
+        content,
+    };
+    a.folder
+        .write(local_write(0, purge, Vec::new()))
+        .await
+        .unwrap();
+    purges.changed().await.unwrap();
+    let had = has_any(&b, &ids).await;
+    assert!(had < ids.len(), "{had} of {}", ids.len());
+    // At most what was on its way.
+    sleep(Duration::from_secs(2)).await;
+    assert!(has_any(&b, &ids).await <= had + 1);
+    b.folder.collect(None).await.unwrap();
+    assert_eq!(has_any(&b, &ids).await, 0);
+}
+
 /// An old version that this device no longer keeps comes again when someone asks for it, as a
 /// restore does, and a collection before the restore names it does not take it again.
 #[tokio::test(flavor = "multi_thread")]

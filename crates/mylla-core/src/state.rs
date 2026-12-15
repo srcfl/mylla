@@ -807,6 +807,13 @@ impl FolderState {
         }
     }
 
+    /// The versions that an op replaced, at every path that it changed.
+    pub(crate) fn replaced_by_op(&self, id: &OpId) -> BTreeSet<VersionId> {
+        let op = &self.ops[id].op;
+        let paths = op.kind.results().map(|(path, _)| path);
+        paths.flat_map(|path| self.replaced(op, path)).collect()
+    }
+
     /// The version that an op made at `path`, if it changed that path.
     fn made_at(&self, op: OpId, path: &RelPath) -> Option<VersionId> {
         let KnownOp { op, made, .. } = &self.ops[&op];
@@ -976,11 +983,26 @@ impl FolderState {
     }
 
     /// When a version that counts was replaced, for retention (see [`is_kept`](Self::is_kept)).
+    ///
+    /// An op that does not count replaced nothing, but the ops that count and build on what it made
+    /// did: so a version that a removed device changed goes with the change that came after it.
     fn replaced_at(&self, version: &Version) -> i64 {
-        let by = self.replaced_by.get(&version.id).into_iter().flatten();
-        let ops = version.ops.iter().chain(by).filter(|op| !self.is_void(op));
-        let times = ops.map(|op| self.ops[op].op.wall_ms);
-        times.max().unwrap_or(i64::MAX)
+        let wall = |op: &OpId| self.ops[op].op.wall_ms;
+        let made = version.ops.iter().filter(|op| !self.is_void(op));
+        let mut at = made.map(wall).max().unwrap_or(i64::MAX);
+        let (mut next, mut seen) = (vec![version.id], BTreeSet::new());
+        while let Some(id) = next.pop() {
+            for op in self.replaced_by.get(&id).into_iter().flatten() {
+                if !self.is_void(op) {
+                    at = at.max(wall(op));
+                } else if let Some(child) = self.made_at(*op, &version.path)
+                    && seen.insert(child)
+                {
+                    next.push(child);
+                }
+            }
+        }
+        at
     }
 
     /// The contents of all versions that a device keeps, without the executable bit (see

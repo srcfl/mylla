@@ -626,11 +626,10 @@ impl Driver {
         while let Some(command) = handle.block_on(self.next(&mut inbox)) {
             // The engine may know things now that are not on disk. The folder has to be opened
             // again, and until then, every call on it fails.
-            if let Err(error) = self.act(command) {
+            if let Err(error) = self.act(command).and_then(|()| self.count_purges()) {
                 error!(folder = %self.folder.id(), %error, "the folder is closed");
                 break;
             }
-            self.count_purges();
         }
     }
 
@@ -709,14 +708,23 @@ impl Driver {
         }
     }
 
-    /// Tells the folder of new purges.
-    fn count_purges(&self) {
+    /// Tells the folder of new purges, which starts a collection. First it stops fetching what they
+    /// purged, so that no more of it comes after that collection (spec §4.8).
+    fn count_purges(&mut self) -> Result<(), IndexError> {
         let count = self.engine.state().purged().len();
-        self.folder.0.purges.send_if_modified(|before| {
-            let has_changed = *before != count;
-            *before = count;
-            has_changed
-        });
+        if *self.folder.0.purges.borrow() == count {
+            return Ok(());
+        }
+        let state = self.engine.state();
+        let fetches = self.fetches.keys().copied();
+        let purged: Vec<_> = fetches.filter(|content| state.is_purged(content)).collect();
+        for content in purged {
+            // Without its guard, the fetch ends and says nothing, so the engine hears it here.
+            self.fetches.remove(&content);
+            self.step(Event::Fetched(content, Fetched::Nothing))?;
+        }
+        self.folder.0.purges.send_replace(count);
+        Ok(())
     }
 
     fn step(&mut self, event: Event) -> Result<(), IndexError> {

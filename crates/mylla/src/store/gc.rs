@@ -17,7 +17,7 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use mylla_core::{
-    chunk::{Content, Part, read_node},
+    chunk::{Content, ContentError, Part, read_node},
     id::Hash,
 };
 use tokio::{
@@ -30,6 +30,11 @@ use super::{ContentStore, Result, StoreError, get};
 /// Content imported this recently is kept, though no op names it yet: the op that will name it is
 /// on its way. Content whose op never came, as when the write was refused, goes after this.
 pub const PIN: Duration = Duration::from_secs(3600);
+
+/// How long collections delete nothing while a node of a kept file is damaged, as after a power
+/// cut: what is below it cannot be known, and a peer may still send the node again. A purge does
+/// not wait.
+pub const REPAIR: Duration = Duration::from_secs(24 * 3600);
 
 /// What a collection keeps, and what it must never send again.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,6 +65,8 @@ pub struct Gc {
     wasted: Notify,
     /// Goes up when a collection starts and when it ends: it is odd while one runs.
     epoch: AtomicU64,
+    /// Since when collections have found a node of a kept file damaged.
+    damaged: Mutex<Option<Instant>>,
 }
 
 /// A collection that runs. Holds back every `put` until it goes.
@@ -177,8 +184,24 @@ impl Gc {
             mark(store, content, &mut gone).await?;
         }
         gone.blobs.retain(|id| !live.blobs.contains(id));
+        let waits = match live.is_damaged {
+            true => {
+                let since = *lock(&self.damaged).get_or_insert_with(Instant::now);
+                since.elapsed() < REPAIR && !is_any_here(store, &gone.blobs).await?
+            }
+            false => {
+                *lock(&self.damaged) = None;
+                false
+            }
+        };
         *lock(&self.refused) = gone.blobs;
-        Ok(live.blobs)
+        match waits {
+            true => Err(StoreError::Collect(
+                "a file that is kept is damaged, so nothing is deleted until another device sends \
+                 it again, for a day at most",
+            )),
+            false => Ok(live.blobs),
+        }
     }
 }
 
@@ -189,6 +212,16 @@ fn expire(pins: &mut VecDeque<(Instant, Content)>) {
     }
 }
 
+/// Whether any of these blobs is here.
+async fn is_any_here<S: ContentStore + ?Sized>(store: &S, ids: &HashSet<Hash>) -> Result<bool> {
+    for id in ids {
+        if store.has(*id).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What a collection has marked.
 #[derive(Default)]
 struct Marks {
@@ -196,10 +229,13 @@ struct Marks {
     blobs: HashSet<Hash>,
     /// The nodes that are read, or were: each once.
     nodes: HashSet<Hash>,
+    /// Whether a node here was damaged.
+    is_damaged: bool,
 }
 
 /// Marks the blobs of a file that are here: each node of its tree, and all that a node that is here
-/// names. A node that is not here, or damaged, is kept, and what is below it cannot be known.
+/// names. A node that is not here, or damaged, is kept, and what is below it cannot be known. A
+/// damaged one is noted: unlike a wrong record, which any writer can make, only the disk does that.
 ///
 /// What a node names follows from its own bytes, not from the size in the record or from the tree
 /// that named it, so each node is read once whichever files name it, and the work follows the size
@@ -222,6 +258,10 @@ async fn mark<S: ContentStore + ?Sized>(
         marks.blobs.insert(id);
         let node = match get(store, Part::Node(id)).await {
             Ok(Some(node)) => node,
+            Err(StoreError::Content(ContentError::BadBlob(_))) => {
+                marks.is_damaged = true;
+                continue;
+            }
             Ok(None) | Err(StoreError::Content(_)) => continue,
             Err(error) => return Err(error),
         };

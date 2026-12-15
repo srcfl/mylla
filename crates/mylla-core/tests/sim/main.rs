@@ -70,6 +70,8 @@ struct Peer {
     side: bool,
     /// Its own clock.
     wall: i64,
+    /// Content that was replaced before this is not kept (spec §4.8), as its daemon's config says.
+    cutoff: Option<i64>,
     /// The last that each other device has said about later ops of this one, and on which link.
     /// Until these are here, it must not write, unless it has given up.
     told: BTreeMap<DeviceId, (Link, Vec<Tip>)>,
@@ -91,13 +93,16 @@ impl Peer {
         key(self.n).id()
     }
 
-    /// The contents that it should have: of all files, and of all that they were before.
+    /// The contents that it should have: of all files, and of all that they were before, as far as
+    /// it keeps them.
     fn contents(&self) -> BTreeSet<Content> {
+        let kept = self.engine.kept();
         let paths = PATHS.map(path).into_iter();
         let history = paths.flat_map(|path| self.state().history(&path));
         let counts = history.filter(|entry| entry.counts);
         let contents = counts.filter_map(|entry| entry.version.content);
-        contents.map(|content| without_exec(&content)).collect()
+        let contents = contents.map(|content| without_exec(&content));
+        contents.filter(|content| kept.contains(content)).collect()
     }
 }
 
@@ -203,6 +208,7 @@ impl World {
                 dir,
                 side: false,
                 wall: NOON,
+                cutoff: None,
                 told: BTreeMap::new(),
                 starts: 0,
                 was_restored: false,
@@ -285,7 +291,10 @@ impl World {
                 }
             }
             98..99 => self.stop(i),
-            _ => self.peers[i].wall += self.rng.random_range(-90_000..90_000),
+            _ => match self.rng.random() {
+                true => self.peers[i].wall += self.rng.random_range(-90_000..90_000),
+                false => self.keep_less_or_more(i),
+            },
         }
         self.trace.update(&[action, i as u8]);
     }
@@ -1063,7 +1072,7 @@ impl World {
         }
         self.fetches.retain(|fetch| fetch.peer != i);
         let peer = &mut self.peers[i];
-        peer.engine = start(disk, key(peer.n), peer.dir.file_system);
+        peer.engine = start(disk, key(peer.n), peer.dir.file_system).with_cutoff(peer.cutoff);
         peer.told.clear();
         peer.starts += 1;
         self.recover(i);
@@ -1080,6 +1089,30 @@ impl World {
         self.remove_leftovers(i);
         while self.merge(i) {}
         self.apply(i) || self.peers[i].disk().ops.len() > before
+    }
+
+    /// Its config changes: it keeps the content that was replaced at some other time or later, or
+    /// all of it. The heads, and so the files, are the same for every cutoff.
+    fn keep_less_or_more(&mut self, i: usize) {
+        let cutoff = match self.rng.random_ratio(1, 4) {
+            true => None,
+            false => Some(NOON + self.rng.random_range(-60_000..120_000)),
+        };
+        self.peers[i].cutoff = cutoff;
+        self.collect(i);
+        let peer = &self.peers[i];
+        let (kept, all) = (peer.engine.kept(), peer.state().kept(None));
+        if kept.len() < all.len() {
+            self.saw("collected");
+        }
+    }
+
+    /// What a daemon's collection does to the engine. It also asks for content that is kept again
+    /// since the last one, as when an op came that builds on an old version.
+    fn collect(&mut self, i: usize) {
+        let peer = &mut self.peers[i];
+        let effects = peer.engine.set_cutoff(peer.cutoff);
+        self.act(i, effects);
     }
 
     fn lose(&mut self, i: usize, contents: impl IntoIterator<Item = Content>) {
@@ -1162,17 +1195,20 @@ impl World {
         for i in (0..self.peers.len()).filter(|i| !members.contains(i)) {
             self.connect(i, members[0]);
         }
+        // As after a start, which they may all have had meanwhile.
+        members.iter().for_each(|i| self.collect(*i));
 
-        let mut rounds = 0;
+        let (mut rounds, mut has_collected) = (0, false);
         for _ in 0..MAX_SETTLE {
             if !self.is_quiet() {
                 self.go_on();
                 continue;
             }
-            // What nobody has cannot come.
+            // What nobody has cannot come, nor through a device that does not keep it.
+            let all = self.kept_by_all(&members);
             let has_all = |i: &usize| {
                 let peer = &self.peers[*i];
-                let contents = peer.contents().into_iter();
+                let contents = peer.contents().into_iter().filter(|it| all.contains(it));
                 let mut missing = contents.filter(|content| !peer.engine.has(content));
                 let has = |content: &Content| {
                     members
@@ -1196,10 +1232,25 @@ impl World {
             let next = members
                 .iter()
                 .filter_map(|i| self.peers[*i].engine.wake_at());
-            self.now = self.now.max(next.min().expect("someone will ask again"));
+            match next.min() {
+                Some(next) => self.now = self.now.max(next),
+                None => {
+                    assert!(!has_collected, "someone will ask again");
+                    has_collected = true;
+                    members.iter().for_each(|i| self.collect(*i));
+                }
+            }
             self.go_on();
         }
         panic!("it does not settle");
+    }
+
+    /// The contents that every member keeps. The members are not all linked to each other, and one
+    /// gets content only from those that it has a link to.
+    fn kept_by_all(&self, members: &[usize]) -> BTreeSet<Content> {
+        let mut kept = members.iter().map(|i| self.peers[*i].engine.kept());
+        let first = kept.next().unwrap_or_default();
+        kept.fold(first, |all, kept| &all & &kept)
     }
 
     /// The peers that are members now.
@@ -1229,6 +1280,7 @@ impl World {
         };
 
         let members = self.members();
+        let all = self.kept_by_all(&members);
         let everyone = 0..self.peers.len();
         let first = &self.peers[members[0]];
         let state = first.state();
@@ -1255,7 +1307,8 @@ impl World {
                 assert!(
                     has_it
                         || self.lost.contains(&content)
-                        || everyone.clone().any(|i| is_cut_off(&i)),
+                        || everyone.clone().any(|i| is_cut_off(&i))
+                        || !all.contains(&content),
                     "{content:?} is lost"
                 );
             }
@@ -1484,6 +1537,7 @@ fn devices_agree_and_no_write_is_lost() {
         "same files",
         "large file",
         "empty directory in the way",
+        "collected",
     ] {
         let count = total.get(trouble).copied().unwrap_or_default();
         assert!(u64::from(count) > seeds / 50, "too kind: {total:?}");
