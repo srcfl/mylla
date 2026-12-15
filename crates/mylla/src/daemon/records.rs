@@ -12,8 +12,8 @@
 //! keys of its own fills only its own person's part.
 //!
 //! A removal counts if the owner or the device itself signed it ([`Removal::counts`]), once the
-//! device is known; until then it waits, as an invitation does. Only removals that change the
-//! members are kept, at most one for each device that was ever known and a few more.
+//! device is known; until then it waits, as an invitation does. Of the removals of one device, only
+//! the one with the earliest last op counts, and only it is kept.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -59,11 +59,12 @@ pub(super) struct Records {
     persons: BTreeMap<String, usize>,
     /// Those whose inviter is not known as a writer yet.
     waiting: BTreeMap<Hash, Candidate>,
-    /// The removals that count, in the order they came.
-    removals: Vec<Bytes>,
+    /// The removal that counts for each device that was removed: the one with the earliest last
+    /// op. Others change nothing, and are not kept, so a device cannot fill the folder with
+    /// removals of itself.
+    removed: BTreeMap<DeviceId, (Bytes, Removal)>,
+    /// The removals that were looked at.
     removal_ids: BTreeSet<Hash>,
-    /// The removals of each device, to tell it.
-    removed: BTreeMap<DeviceId, Vec<Bytes>>,
     /// Those whose device is not known yet.
     waiting_removals: BTreeMap<Hash, (Bytes, Removal, Instant)>,
     /// All records that count, as they go to peers: invitations and removals, in the order they
@@ -88,11 +89,20 @@ impl Records {
 
     /// Keeps what counts in the folder's directory, and passes it on.
     fn publish(&self, open: &Open) {
-        if let Err(error) = save(&open.dir, &self.kept, &self.removals) {
+        let removals: Vec<_> = self
+            .removed
+            .values()
+            .map(|(bytes, _)| bytes.clone())
+            .collect();
+        if let Err(error) = save(&open.dir, &self.kept, &removals) {
             warn!(folder = %open.id(), %error, "cannot keep the records; peers send them again");
         }
         open.folder.set_records(self.all.clone());
-        open.folder.set_removals(self.removed.clone());
+        let told = self
+            .removed
+            .iter()
+            .map(|(device, (bytes, _))| (*device, vec![bytes.clone()]));
+        open.folder.set_removals(told.collect());
     }
 }
 
@@ -224,26 +234,26 @@ impl Daemon {
                         continue;
                     }
                 }
-                // One that changes nothing is not kept, so that a device cannot fill the folder with
-                // removals of itself.
-                let changes = removal.would_change(&members);
-                if !changes || records.removals.len() >= MAX_KEPT {
-                    if changes {
-                        warn!(folder = %open.id(), "too many removals; more do not count here");
-                    }
+                records.removal_ids.insert(id);
+                // Of the removals of one device, only the one with the earliest last op counts,
+                // and only it is kept: one that names an earlier op replaces it.
+                let kept = records.removed.get(&removal.device);
+                if kept.is_some_and(|(_, kept)| kept.last <= removal.last) {
                     continue;
+                }
+                let before = kept.map(|(bytes, _)| bytes.clone());
+                if before.is_none() && records.removed.len() >= MAX_KEPT {
+                    warn!(folder = %open.id(), "too many removals; more do not count here");
+                    continue;
+                }
+                match before.and_then(|before| records.all.iter().position(|b| *b == before)) {
+                    Some(at) => records.all[at] = bytes.clone(),
+                    None => records.all.push(bytes.clone()),
                 }
                 members.remove(removal.device, removal.last);
                 added.remove(removal.device, removal.last);
                 devices.push(removal.device);
-                records.removal_ids.insert(id);
-                records.removals.push(bytes.clone());
-                records.all.push(bytes.clone());
-                records
-                    .removed
-                    .entry(removal.device)
-                    .or_default()
-                    .push(bytes);
+                records.removed.insert(removal.device, (bytes, removal));
             }
             if devices.is_empty() {
                 return Ok(devices);
@@ -532,6 +542,75 @@ mod tests {
             assert!(members.unwrap().is_writer(phone.id()));
             daemon.close().await;
         }
+    }
+
+    fn removal(by: &DeviceKey, folder: FolderId, device: &DeviceKey, last: u64) -> Bytes {
+        let last = (last > 0).then_some(mylla_core::op::Tip {
+            seq: last,
+            op: mylla_core::id::OpId(Hash([last as u8; 32])),
+        });
+        Removal {
+            folder,
+            device: device.id(),
+            last,
+            by: by.id(),
+            issued_ms: 1,
+        }
+        .sign(by)
+    }
+
+    /// A removal of a device that is not known yet waits for it. Of the removals of one device,
+    /// only the one with the earliest last op is kept, so that a device cannot fill the folder
+    /// with removals of itself, and it is kept across a restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_removal_counts_for_each_device() {
+        let (dir, daemon) = alone().await;
+        let open = daemon.folders().pop().unwrap();
+        let (folder, owner, phone) = (open.id(), daemon.0.key.clone(), key(1));
+        let owner = &owner;
+        let early = removal(owner, folder, &phone, 3);
+        let taken = daemon.take_records(&open, vec![early.clone()], Source::Peers);
+        assert_eq!(taken.await.unwrap(), (vec![], vec![]));
+        let invited = invitation(owner, folder, &phone, "alice");
+        let taken = daemon.take_records(&open, vec![invited], Source::Peers);
+        assert_eq!(taken.await.unwrap(), (vec![phone.id()], vec![phone.id()]));
+        // Its own removals of itself: only an earlier one counts, and replaces the one before.
+        let own: Vec<_> = (1..60)
+            .rev()
+            .map(|n| removal(&phone, folder, &phone, n))
+            .collect();
+        let taken = daemon
+            .take_records(&open, own, Source::Peers)
+            .await
+            .unwrap();
+        assert!(!taken.1.is_empty() && taken.1.iter().all(|d| *d == phone.id()));
+        let all = lock(&open.records).all.clone();
+        assert_eq!(all.len(), 2);
+        let last = Removal::open(&all[1]).unwrap().last.unwrap();
+        assert_eq!(last.seq, 1);
+        let members = open.folder.view(|e| e.state().members().clone()).await;
+        assert!(!members.unwrap().is_member(phone.id()));
+        // Not the owner, and not by another device.
+        let carol = key(2);
+        let refused = vec![
+            removal(owner, folder, owner, 0),
+            removal(&carol, folder, &phone, 0),
+        ];
+        let taken = daemon
+            .take_records(&open, refused, Source::Peers)
+            .await
+            .unwrap();
+        assert_eq!(taken, (vec![], vec![]));
+
+        daemon.close().await;
+        drop((open, daemon));
+        let home = dir.path().join("home");
+        let daemon = Daemon::start(&home, Options::default()).await.unwrap();
+        let open = daemon.folders().pop().unwrap();
+        assert_eq!(lock(&open.records).all, all);
+        let members = open.folder.view(|e| e.state().members().clone()).await;
+        assert!(!members.unwrap().is_member(phone.id()));
+        daemon.close().await;
     }
 
     /// A writer that mints invitations for keys of its own fills only its own person's part of

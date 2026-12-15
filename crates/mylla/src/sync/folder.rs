@@ -139,8 +139,9 @@ struct Shared {
     write_at: Instant,
     /// Whoever has this takes care of the files on disk.
     files: Arc<Mutex<()>>,
-    /// The records about members that this device has, to send to peers.
-    records: watch::Sender<Vec<Bytes>>,
+    /// The records about members that this device has, to send to peers, and how often a record
+    /// in the list was replaced: then all of them go again.
+    records: watch::Sender<(u64, Vec<Bytes>)>,
     /// The removals of each device that was removed, to tell it when it connects.
     removals: std::sync::Mutex<BTreeMap<DeviceId, Vec<Bytes>>>,
     me: DeviceId,
@@ -228,7 +229,7 @@ impl Folder {
             changes: watch::Sender::new(0),
             write_at: Instant::now() + context.first_write_wait,
             files: Arc::default(),
-            records: watch::Sender::new(Vec::new()),
+            records: watch::Sender::new((0, Vec::new())),
             removals: std::sync::Mutex::default(),
             me: context.key.id(),
             found,
@@ -331,12 +332,18 @@ impl Folder {
     }
 
     /// The records about members that this device passes on to every peer of the folder, now and
-    /// whenever they change. Only records that the caller has checked.
+    /// whenever they change. Only records that the caller has checked. If the list is not the one
+    /// before with more at its end, all of it goes again.
     pub fn set_records(&self, records: Vec<Bytes>) {
-        self.0.records.send_if_modified(|now| {
-            let changed = *now != records;
+        self.0.records.send_if_modified(|(replaced, now)| {
+            if *now == records {
+                return false;
+            }
+            if !records.starts_with(now) {
+                *replaced += 1;
+            }
             *now = records;
-            changed
+            true
         });
     }
 
@@ -571,9 +578,9 @@ impl Folder {
         }
         let _ = to.set_priority(OPS_FIRST);
         let mut records = self.0.records.subscribe();
-        // Those that we have now go first. The list only grows, so later, only what is new.
+        // Those that we have now go first. Later, only what is new, unless one was replaced.
         records.mark_changed();
-        let mut sent = 0;
+        let (mut sent, mut seen) = (0, 0);
         let mut again = tokio::time::interval_at(Instant::now() + RECORDS_AGAIN, RECORDS_AGAIN);
         let write = async {
             loop {
@@ -584,9 +591,13 @@ impl Folder {
                     },
                     Ok(()) = records.changed() => {
                         let new = {
-                            let list = records.borrow_and_update();
-                            let from = if sent <= list.len() { sent } else { 0 };
-                            sent = list.len();
+                            let now = records.borrow_and_update();
+                            let (replaced, list) = &*now;
+                            let from = match sent <= list.len() && seen == *replaced {
+                                true => sent,
+                                false => 0,
+                            };
+                            (sent, seen) = (list.len(), *replaced);
                             list[from..].to_vec()
                         };
                         for part in new.chunks(RECORDS_AT_ONCE) {

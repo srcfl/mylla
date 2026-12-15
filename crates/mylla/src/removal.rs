@@ -102,14 +102,6 @@ impl Removal {
             false => Err(Refused::NotYet),
         }
     }
-
-    /// Whether it would change what the members say: it removes the device, or names an earlier
-    /// last op than the removal that counted so far.
-    pub fn would_change(&self, members: &MemberSet) -> bool {
-        let mut after = members.clone();
-        after.remove(self.device, self.last);
-        after != *members
-    }
 }
 
 #[cfg(test)]
@@ -227,8 +219,5 @@ mod tests {
         assert!(ends.windows(2).all(|two| two[0] == two[1]));
         let members = &ends[0];
         assert!(!members.is_member(key(2).id()) && !members.is_member(key(3).id()));
-        // The earliest last op counts; a later one changes nothing.
-        assert!(!removal(1, 2, Some(4)).would_change(members));
-        assert!(removal(1, 2, Some(2)).would_change(members));
     }
 }

@@ -1,7 +1,8 @@
 //! Pairing on the local network, without a Myllra (PLAN 6.1). The member announces a throwaway
-//! endpoint by mDNS, tagged with the number of its code, and the new device connects to the first
-//! one with that number that it finds. The PAKE and every rule of a code stay as they are: one try,
-//! ten minutes, and the code is used up by the first try, right or wrong.
+//! endpoint by mDNS, tagged with the number of its code, and the new device connects to those with
+//! that number that it finds, and takes the first that answers. The PAKE and every rule of a code
+//! stay as they are: one try, ten minutes, and the code is used up by the first try, right or
+//! wrong.
 //!
 //! What someone on the network learns, by listening or by asking (docs/OPEN-QUESTIONS.md, Q8):
 //!
