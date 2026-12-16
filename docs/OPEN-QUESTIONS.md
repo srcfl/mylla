@@ -20,6 +20,12 @@ Updated 2026-12-16. The defaults that can be changed are in `crates/mylla/src/co
 | What v0.1.0 has | LAN pairing, removing a member, retention and garbage collection with `mylla purge`, the background scrub, leases, `mylla git export`, CI on macOS, musl and the MSRV 1.91, and a power-loss test. Not in it, and "not yet" in the README: rarest-first, bandwidth caps, deduplication across folders, keys in the keychain, Myllra's `feed`, and signing or notarizing macOS binaries |
 | Q11: how large may a file be? | No limit but `u64` and the disk. The flat chunk list became a tree (PLAN 5.5), so `MAX_FILE` (64 GiB) is gone. Every node that a peer sends is still bounded and checked before use, and a fetch holds a bounded part of the tree at a time (D13). The protocol went to `mylla/1` for it (PLAN 5.6). A file is read into the store, and a version fetched and written, only if it fits on the disk, with 1% of it to spare, as Syncthing keeps by default (PLAN 5.5). Otherwise the log, `status.skipped` or `status.blocked` says how much it needs, and it is tried again later. A version that is all here counts as here even if it does not fit. A record whose tree or chunks cannot be the file's is not fetched or written again until the next start, and `status` lists the file. What remains: the work for a file follows the size that its record claims, up to the free disk (and once up to the whole disk), and a writer can claim that much with a few nodes that name each other over and over. A fetch then looks up every chunk that the tree names, and the export writes all of the size, once after each start if the chunks are not the file (PLAN section 9). `mylla git export` reads all of the size to check it, and writes none of it to Git if the chunks are not the file, but it reads it again in each run while a commit lacks it (Q49). An honest sparse file does the same. This residual risk waits for Fredrik to accept it before the first release |
 
+## Decided by Fredrik (2026-12-16)
+
+| Question | Decision |
+|---|---|
+| How many seeds of the simulation before the release (T3)? | 2,000 in a release build, not 10,000, to save time. CI still runs 1,000 on every push (docs/SIM.md) |
+
 ## Open, with the default we build on
 
 | # | Question | Default in v0 | If the answer changes |

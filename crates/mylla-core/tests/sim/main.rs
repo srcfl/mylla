@@ -25,7 +25,7 @@ use common::{
     *,
 };
 use mylla_core::{
-    chunk::Content,
+    chunk::{Content, Part, Walk, read_node},
     engine::{Effect, Engine, Event, Fetched, Link, WriteError, at_a_time},
     files::{FileSystem, Found, Outcome, Room, Skip, Step, Swap},
     fork::How,
@@ -37,7 +37,11 @@ use mylla_core::{
     proto::{Frontier, Msg, Priority},
     state::{DraftError, FolderState, LogEntry},
 };
-use rand::{Rng, RngExt, SeedableRng, rngs::ChaCha8Rng, seq::IndexedRandom};
+use rand::{
+    Rng, RngExt, SeedableRng,
+    rngs::ChaCha8Rng,
+    seq::{IndexedRandom, SliceRandom},
+};
 
 const SEEDS: u64 = 100;
 /// How many devices a run has, at least and at most. The seed decides.
@@ -47,6 +51,8 @@ const STEPS: usize = 250;
 const MAX_SETTLE: usize = 100_000;
 /// How often all of them may find something to do about their files after that.
 const MAX_ROUNDS: usize = 50;
+/// How long a collection keeps what was imported, for the op that will name it (`mylla::store::PIN`).
+const PIN: u64 = 3_600_000;
 const PATHS: [&str; 8] = [
     "notes.md",
     "Notes.md",
@@ -61,9 +67,20 @@ const PATHS: [&str; 8] = [
 struct Peer {
     n: u32,
     engine: Engine<Disk>,
-    /// The content store.
-    blobs: BTreeSet<Content>,
-    backup: (Disk, BTreeSet<Content>),
+    /// The content store: the ids of the blobs in it, nodes and chunks alike.
+    store: BTreeSet<Hash>,
+    /// Blobs that only purged content has, as of the last collection. The store does not send them.
+    /// It forgets this when it stops.
+    refused: BTreeSet<Hash>,
+    /// Content that was imported, and when, since the start. A collection keeps it for a while.
+    pins: Vec<(u64, Content)>,
+    /// How many purges the engine knew of the last time we looked.
+    purges: usize,
+    /// Whether a blob that it refused was stored again, for a file that stays, or as a file that
+    /// shows purged content was read. Then a collection comes soon, which works out again what to
+    /// refuse (`Gc::storing`).
+    is_due: bool,
+    backup: (Disk, BTreeSet<Hash>),
     /// Its files, which outlive a crash.
     dir: Dir,
     /// Peers on different sides cannot reach each other.
@@ -91,6 +108,24 @@ impl Peer {
 
     fn id(&self) -> DeviceId {
         key(self.n).id()
+    }
+
+    /// Whether every blob of some content is in the store.
+    fn has_all(&self, content: &Content) -> bool {
+        parts(content)
+            .iter()
+            .all(|part| self.store.contains(&part.id()))
+    }
+
+    /// Puts content in the store, as when a file is read or an API write comes.
+    fn import(&mut self, now: u64, content: &Content) {
+        let ids = parts(content)
+            .iter()
+            .map(|part| part.id())
+            .collect::<Vec<_>>();
+        self.is_due |= ids.iter().any(|id| self.refused.contains(id));
+        self.store.extend(ids);
+        self.pins.push((now, without_exec(content)));
     }
 
     /// The contents that it should have: of all files, and of all that they were before, as far as
@@ -136,14 +171,6 @@ struct Fetch {
 /// How often each kind of trouble happened, to show that the simulation is not too kind.
 type Seen = BTreeMap<&'static str, u32>;
 
-/// What the content store goes by.
-fn without_exec(content: &Content) -> Content {
-    Content {
-        exec: false,
-        ..*content
-    }
-}
-
 /// One peer has a Mac, and one has a disk that knows no executable files. On half of the runs, all
 /// of its files look executable, as on FAT.
 fn file_system(n: u32) -> FileSystem {
@@ -151,6 +178,71 @@ fn file_system(n: u32) -> FileSystem {
         ignores_case: n == 1,
         keeps_exec: n != 2,
     }
+}
+
+/// What a large file starts with: one that is merged as text, or one that is too large for that.
+fn large(rng: &mut ChaCha8Rng) -> &'static str {
+    match rng.random_ratio(1, 4) {
+        true => HUGE,
+        false => LARGE,
+    }
+}
+
+/// What a device must keep, worked out from the ops rather than by `FolderState::kept`: the content
+/// of every head, and of each version that an op that counts made, or replaced, at the cutoff or
+/// later (spec §4.8, OPEN-QUESTIONS Q10). Not what was purged, nor what only ops that do not count
+/// made. Without the executable bit.
+fn needed(state: &FolderState, cutoff: Option<i64>) -> BTreeSet<Content> {
+    let mut needed = BTreeSet::new();
+    for path in PATHS.map(path) {
+        let mut history = state.history(&path);
+        history.retain(|entry| entry.version.path == path && entry.op.kind.purged().is_none());
+        let counts = history.iter().filter(|entry| entry.counts);
+        let counts: BTreeSet<_> = counts.map(|entry| entry.version.id).collect();
+        let mut kept: BTreeSet<_> = state.heads(&path).iter().map(|head| head.id).collect();
+        for entry in history.iter().filter(|entry| entry.counts) {
+            if cutoff.is_none_or(|cutoff| entry.op.wall_ms >= cutoff) {
+                kept.insert(entry.version.id);
+                kept.extend(&entry.version.parents);
+            }
+        }
+        let kept = kept.iter().filter(|id| counts.contains(id));
+        let contents = kept.filter_map(|id| state.version(id)?.content);
+        let contents = contents.filter(|content| !state.is_purged(content));
+        needed.extend(contents.map(|content| without_exec(&content)));
+    }
+    needed
+}
+
+/// The blobs of these contents that a collection keeps, as `mylla::store::gc` marks them: each node
+/// of their trees, and all that a node that is here names. A node that is not here is kept, and what
+/// is below it cannot be known.
+fn mark(store: &BTreeSet<Hash>, contents: &BTreeSet<Content>) -> BTreeSet<Hash> {
+    let (mut marks, mut nodes) = (BTreeSet::new(), BTreeSet::new());
+    for content in contents.iter().filter(|content| content.size > 0) {
+        let mut todo = Vec::new();
+        if nodes.insert(content.tree) {
+            todo.push(content.tree);
+        }
+        while let Some(id) = todo.pop() {
+            marks.insert(id);
+            if !store.contains(&id) {
+                continue;
+            }
+            let node = blob(id);
+            let Some((level, ids)) = read_node(&node) else {
+                continue;
+            };
+            for id in ids {
+                match level {
+                    0 => drop(marks.insert(id)),
+                    _ if nodes.insert(id) => todo.push(id),
+                    _ => {}
+                }
+            }
+        }
+    }
+    marks
 }
 
 fn start(disk: Disk, key: DeviceKey, file_system: FileSystem) -> Engine<Disk> {
@@ -179,8 +271,6 @@ struct World {
     rolled_back: BTreeSet<OpId>,
     /// The last op that counts, of devices that may no longer write.
     stopped: BTreeMap<DeviceId, Option<OpId>>,
-    /// Contents that some peer has lost.
-    lost: BTreeSet<Content>,
     next_key: u32,
     next_link: u64,
     next_text: u32,
@@ -203,7 +293,11 @@ impl World {
             Peer {
                 n,
                 engine: start(disk.clone(), key(n), file_system(n)),
-                blobs: BTreeSet::new(),
+                store: BTreeSet::new(),
+                refused: BTreeSet::new(),
+                pins: Vec::new(),
+                purges: 0,
+                is_due: false,
                 backup: (disk, BTreeSet::new()),
                 dir,
                 side: false,
@@ -227,7 +321,6 @@ impl World {
             made: BTreeSet::new(),
             rolled_back: BTreeSet::new(),
             stopped: BTreeMap::new(),
-            lost: BTreeSet::new(),
             next_key: count as u32,
             next_link: 0,
             next_text: 100,
@@ -262,15 +355,18 @@ impl World {
             26..30 => drop(self.look(i)),
             30..42 => drop(self.apply(i)),
             42..48 => drop(self.merge(i)),
-            48..76 => (0..10).for_each(|_| self.go_on()),
+            48..73 => (0..10).for_each(|_| self.go_on()),
+            73..74 => self.purge(),
+            // As every 6 hours, and a minute after a start.
+            74..76 => self.collect(i),
             76..84 => self.connect(i, j),
             84..87 => self.break_link(),
             87..91 => self.tell_members(i),
             91..93 => self.change_side(i),
             93..96 => self.restart(i),
             96..97 => {
-                let Peer { engine, blobs, .. } = &self.peers[i];
-                self.peers[i].backup = (engine.store().clone(), blobs.clone());
+                let Peer { engine, store, .. } = &self.peers[i];
+                self.peers[i].backup = (engine.store().clone(), store.clone());
             }
             97..98 => {
                 self.restore_backup(i);
@@ -303,6 +399,12 @@ impl World {
     fn go_on(&mut self) {
         self.now += self.rng.random_range(0..20);
         for i in 0..self.peers.len() {
+            if self.peers[i].is_due {
+                self.saw("a refused blob came again");
+                self.collect(i);
+            }
+        }
+        for i in 0..self.peers.len() {
             let at = self.peers[i].engine.wake_at();
             if at.is_some_and(|at| at <= self.now) {
                 self.tell(i, Event::Tick);
@@ -332,6 +434,25 @@ impl World {
     fn tell(&mut self, i: usize, event: Event) {
         let Ok(effects) = self.peers[i].engine.step(self.now, event);
         self.act(i, effects);
+        self.count_purges(i);
+    }
+
+    /// As the daemon does when the engine knows of a new purge: it stops fetching what was purged,
+    /// and starts a collection, so that none of it is left or comes after it.
+    fn count_purges(&mut self, i: usize) {
+        let count = self.peers[i].state().purged().len();
+        if self.peers[i].purges == count {
+            return;
+        }
+        self.peers[i].purges = count;
+        let state = self.peers[i].state();
+        let is_purged = |fetch: &mut Fetch| fetch.peer == i && state.is_purged(&fetch.content);
+        let stopped: Vec<_> = self.fetches.extract_if(.., is_purged).collect();
+        for Fetch { content, .. } in stopped {
+            self.saw("purge stopped a fetch");
+            self.tell(i, Event::Fetched(content, Fetched::Nothing));
+        }
+        self.collect(i);
     }
 
     fn act(&mut self, i: usize, effects: Vec<Effect>) {
@@ -359,6 +480,8 @@ impl World {
                     for by in &writers {
                         assert!(self.contents.contains(&(*by, content)));
                     }
+                    // Spec §4.8: nothing that the device knows was purged comes back.
+                    assert!(!self.peers[i].state().is_purged(&content), "purged");
                     // This one takes the place of one that is less urgent.
                     let is_same = |fetch: &Fetch| fetch.peer == i && fetch.content == content;
                     if let Some(at) = self.fetches.iter().position(is_same) {
@@ -446,39 +569,116 @@ impl World {
         self.peers[i].told.insert(other, (link, later));
     }
 
-    /// Asks the peers for a file, and gets it, some of it or nothing.
+    /// Gets what is missing of a file, as `mylla::sync::fetch` does: it walks the file's tree a
+    /// window at a time, and asks the devices for the blobs that are not here, each from any device
+    /// that has it. A node that has come shows what is below it. It goes on for as long as anything
+    /// comes, so it gets all of it, some of it or nothing.
     fn fetch(&mut self, at: usize) {
         let Fetch { peer, content, .. } = self.fetches.swap_remove(at);
         let me = &self.peers[peer];
-        let has_it = me.blobs.contains(&content);
         // Also those that came after it was asked for.
         let ready: BTreeSet<_> = me.engine.ready().into_values().collect();
         let members = me.state().members();
         assert!(ready.iter().all(|device| members.is_member(*device)));
-        let can_ask = |other: &&Peer| {
+        let can_ask = |other: &Peer| {
             ready.contains(&other.id())
                 && other.side == me.side
                 && other.state().members().is_member(me.id())
-                && other.blobs.contains(&content)
         };
-        let found = self.peers.iter().any(|other| can_ask(&other));
-        let luck = match self.is_calm {
-            true => 9,
-            false => self.rng.random_range(0..10),
+        let sources: Vec<_> = (0..self.peers.len())
+            .filter(|j| can_ask(&self.peers[*j]))
+            .collect();
+        let window = match self.is_calm {
+            true => usize::MAX,
+            false => self.rng.random_range(1..=8),
         };
-        let result = match luck {
-            _ if has_it => Fetched::All,
-            2.. if found => Fetched::All,
-            1 if found => Fetched::Some,
-            _ => Fetched::Nothing,
-        };
+        let (mut walk, mut result) = (Walk::new(&content).unwrap(), Fetched::Nothing);
+        let mut from = BTreeSet::new();
+        loop {
+            let missing = self.next_missing(peer, &mut walk, window);
+            if missing.is_empty() {
+                result = Fetched::All;
+                break;
+            }
+            let mut rest = missing;
+            loop {
+                let before = rest.len();
+                rest.retain(|part| !self.get_blob(peer, &sources, part.id(), &mut from));
+                if rest.len() == before {
+                    break;
+                }
+                result = Fetched::Some;
+                if rest.is_empty() {
+                    break;
+                }
+            }
+            if !rest.is_empty() {
+                break;
+            }
+            walk.resume();
+        }
         match result {
-            Fetched::All => drop(self.peers[peer].blobs.insert(content)),
-            Fetched::Some => {}
+            Fetched::All => assert!(self.peers[peer].has_all(&content)),
+            Fetched::Some => self.saw("some of a file"),
             Fetched::Nothing => self.saw("not there yet"),
             Fetched::Bad(_) => unreachable!("every record here is right"),
         }
+        if from.len() > 1 {
+            self.saw("from several devices");
+        }
         self.tell(peer, Event::Fetched(content, result));
+    }
+
+    /// The next blobs of a walk that are not here, as `mylla::store::next_missing` finds them: it
+    /// goes into each node that is here, and past one that is not, at most `limit` times.
+    fn next_missing(&self, i: usize, walk: &mut Walk, limit: usize) -> Vec<Part> {
+        let store = &self.peers[i].store;
+        let (mut missing, mut places) = (Vec::new(), 0);
+        while places < limit
+            && let Some(part) = walk.next_part()
+        {
+            match (part, store.contains(&part.id())) {
+                (Part::Node(id), true) => walk.enter(blob(id)).unwrap(),
+                (Part::Chunk(_), true) => {}
+                (part, false) => {
+                    if let Part::Node(_) = part {
+                        walk.skip();
+                    }
+                    places += 1;
+                    if !missing.contains(&part) {
+                        missing.push(part);
+                    }
+                }
+            }
+        }
+        missing
+    }
+
+    /// Asks the sources for a blob, in a random order. A device sends what it has, unless it is a
+    /// blob of purged content that it refuses. Until all trouble ends, a request can fail.
+    fn get_blob(
+        &mut self,
+        i: usize,
+        sources: &[usize],
+        id: Hash,
+        from: &mut BTreeSet<usize>,
+    ) -> bool {
+        let mut sources = sources.to_vec();
+        sources.shuffle(&mut self.rng);
+        for j in sources {
+            if !self.is_calm && self.rng.random_ratio(1, 8) {
+                continue;
+            }
+            let other = &self.peers[j];
+            if other.store.contains(&id) && !other.refused.contains(&id) {
+                let me = &mut self.peers[i];
+                me.is_due |= me.refused.contains(&id);
+                me.store.insert(id);
+                from.insert(j);
+                return true;
+            }
+        }
+        false
     }
 
     fn connect(&mut self, i: usize, j: usize) {
@@ -567,7 +767,7 @@ impl World {
         };
         self.next_text += 1;
         let text = match rng.random_ratio(1, 8) {
-            true => format!("{LARGE}{text}\n"),
+            true => format!("{}{text}\n", large(rng)),
             false => format!("{text}\n"),
         };
         self.texts.insert(content(&text), text.clone());
@@ -578,15 +778,11 @@ impl World {
         let kind = match (rng.random_range(0..10), older) {
             (0, _) => delete(at),
             (1, _) if at != to => rename(at, to, &text),
-            (2, Some((of, Some(content))))
-                if self.peers[i].blobs.contains(&without_exec(content)) =>
-            {
-                OpKind::Restore {
-                    path: path(at),
-                    of,
-                    content: *content,
-                }
-            }
+            (2, Some((of, Some(content)))) if self.peers[i].has_all(content) => OpKind::Restore {
+                path: path(at),
+                of,
+                content: *content,
+            },
             _ => put(at, &text),
         };
         // Mostly, the writer saw everything. Else, it saw some of it, or an old version.
@@ -634,7 +830,7 @@ impl World {
                 let text = dir.get(name).map_or("", |file| &file.text);
                 let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
                 if lines.is_empty() && rng.random_ratio(1, 8) {
-                    lines.push(LARGE.trim_end().to_owned());
+                    lines.push(large(rng).trim_end().to_owned());
                 }
                 self.next_text += 1;
                 let line = match rng.random_ratio(1, 4) {
@@ -665,7 +861,7 @@ impl World {
         let peer = &mut self.peers[i];
         let file = peer.dir.read(name)?;
         let text = peer.dir.get(name).unwrap().text.clone();
-        peer.blobs.insert(content(&text));
+        peer.import(self.now, &file.content);
         self.texts.insert(content(&text), text);
         Some(file)
     }
@@ -720,6 +916,8 @@ impl World {
                     self.new_key(i);
                 }
             }
+            // Someone saved what the owner purged. It stays on that disk, and goes nowhere.
+            Some("Purged") => self.saw("purged, refused"),
             Some(error) => panic!("{error}"),
         }
         false
@@ -772,11 +970,10 @@ impl World {
         let result = match &fork.how {
             How::Known(content) => Some(*content),
             How::Texts { base, ours, theirs } => {
-                let blobs = &self.peers[i].blobs;
+                let peer = &self.peers[i];
                 let [base, ours, theirs] = [base, ours, theirs].map(|content| {
-                    let content = without_exec(content);
-                    assert!(blobs.contains(&content));
-                    self.texts[&content].as_bytes()
+                    assert!(peer.has_all(content));
+                    self.texts[&without_exec(content)].as_bytes()
                 });
                 match merge3(&fork.path, base, ours, theirs) {
                     MergeOutcome::Clean(text) => {
@@ -793,7 +990,9 @@ impl World {
             self.saw("overlap");
         }
         let peer = &mut self.peers[i];
-        peer.blobs.extend(result.as_ref().map(without_exec));
+        if let Some(content) = &result {
+            peer.import(self.now, content);
+        }
         let before = peer.disk().ops.len();
         let effects = peer.engine.merged(peer.wall, fork, result).unwrap();
         self.check_ops(i, before);
@@ -931,7 +1130,9 @@ impl World {
         }
         if let Some((_, content)) = &step.after {
             let text = &self.texts[&without_exec(content)];
-            assert!(peer.blobs.contains(&without_exec(content)));
+            // The daemon writes a file only when all of it is here, and never what was purged.
+            assert!(peer.has_all(content));
+            assert!(!peer.state().is_purged(content), "purged");
             if !peer.dir.create(&temp, text, content.exec) {
                 // A file is where its directory should be.
                 return None;
@@ -1017,14 +1218,14 @@ impl World {
     }
 
     fn sign(&mut self, i: usize, kind: OpKind, base: Vec<VersionId>) {
+        let now = self.now;
+        let peer = &mut self.peers[i];
+        if let Some(content) = kind.content() {
+            peer.import(now, content);
+        }
         let Peer {
-            n,
-            engine,
-            blobs,
-            wall,
-            ..
-        } = &mut self.peers[i];
-        blobs.extend(kind.content().map(without_exec));
+            n, engine, wall, ..
+        } = peer;
         let before = engine.store().ops.len();
         let effects = match engine.write(*wall, local_write(*n, kind, base)) {
             Ok((id, effects)) => {
@@ -1035,6 +1236,7 @@ impl World {
                 return self.new_key(i);
             }
             Err(WriteError::Draft(DraftError::Behind)) => return self.wait_or_not(i),
+            Err(WriteError::Draft(DraftError::Purged)) => return self.saw("purged, refused"),
             Err(error) => panic!("{error}"),
         };
         self.check_ops(i, before);
@@ -1055,11 +1257,11 @@ impl World {
             "after a restart of {i}"
         );
         assert_eq!(after.held(), 0);
-        // A file can be gone as well.
+        // A blob can be gone as well.
         if self.rng.random_ratio(1, 4) {
-            let blobs: Vec<_> = peer.blobs.iter().copied().collect();
-            if let Some(content) = blobs.choose(&mut self.rng) {
-                self.lose(i, [*content]);
+            let blobs: Vec<_> = peer.store.iter().copied().collect();
+            if let Some(id) = blobs.choose(&mut self.rng) {
+                self.lose(i, [*id]);
             }
         }
         self.start(i, self.peers[i].disk().clone());
@@ -1074,6 +1276,9 @@ impl World {
         let peer = &mut self.peers[i];
         peer.engine = start(disk, key(peer.n), peer.dir.file_system).with_cutoff(peer.cutoff);
         peer.told.clear();
+        // What the store kept in memory.
+        (peer.pins, peer.refused, peer.purges) = (Vec::new(), BTreeSet::new(), 0);
+        peer.is_due = false;
         peer.starts += 1;
         self.recover(i);
     }
@@ -1085,10 +1290,47 @@ impl World {
         let before = self.peers[i].disk().ops.len();
         self.peers[i].dir.wait();
         self.look_at(i, &[""]);
+        if self.change_purged(i) {
+            self.look_at(i, &[""]);
+        }
         self.clean_up(i);
         self.remove_leftovers(i);
         while self.merge(i) {}
         self.apply(i) || self.peers[i].disk().ops.len() > before
+    }
+
+    /// People change the files that show what the owner purged, as `status` tells them to, and
+    /// delete those that a swap left over. Returns whether there were any.
+    fn change_purged(&mut self, i: usize) -> bool {
+        let Peer { dir, engine, .. } = &mut self.peers[i];
+        let temps = engine.files().swaps.keys();
+        let shown = |temp: &&String| dir.get(temp).map(|file| without_exec(&file.content()));
+        let left_over: Vec<_> = temps
+            .filter(|temp| shown(temp).is_some_and(|content| engine.state().is_purged(&content)))
+            .cloned()
+            .collect();
+        for temp in &left_over {
+            assert!(dir.remove(temp));
+        }
+        if !left_over.is_empty() {
+            self.saw("purged, left over");
+        }
+        let refused = self.peers[i].engine.refused().iter();
+        let purged = refused.filter(|(_, error)| matches!(error, DraftError::Purged));
+        let paths: Vec<_> = purged.map(|(path, _)| path.as_str().to_owned()).collect();
+        for path in &paths {
+            let dir = &mut self.peers[i].dir;
+            // It may be gone since the last look.
+            let Some(name) = dir.spelling(path) else {
+                continue;
+            };
+            self.next_text += 1;
+            let text = format!("{}{}\n", dir.get(&name).unwrap().text, self.next_text);
+            self.made.insert(content(&text));
+            assert!(dir.write(&name, &text));
+            self.saw("purged, changed");
+        }
+        !paths.is_empty() || !left_over.is_empty()
     }
 
     /// Its config changes: it keeps the content that was replaced at some other time or later, or
@@ -1107,47 +1349,133 @@ impl World {
         }
     }
 
-    /// What a daemon's collection does to the engine. It also asks for content that is kept again
-    /// since the last one, as when an op came that builds on an old version.
+    /// What a daemon's collection does, as `mylla::sync::Folder::collect`: the engine keeps what it
+    /// should, and asks for content that is kept again since the last one, as when an op came that
+    /// builds on an old version. Then the store deletes the rest.
     fn collect(&mut self, i: usize) {
         let peer = &mut self.peers[i];
         let effects = peer.engine.set_cutoff(peer.cutoff);
         self.act(i, effects);
+        self.gc(i);
     }
 
-    fn lose(&mut self, i: usize, contents: impl IntoIterator<Item = Content>) {
-        for content in contents {
-            self.peers[i].blobs.remove(&content);
-            self.lost.insert(content);
+    /// A collection of the store, as `mylla::store::gc` does it: it keeps the blobs of the files
+    /// that the engine keeps, and of those imported a short while ago, and deletes all else. From
+    /// then on it refuses to send the blobs that only purged content has.
+    fn gc(&mut self, i: usize) {
+        let now = self.now;
+        let peer = &mut self.peers[i];
+        peer.is_due = false;
+        let state = peer.engine.state();
+        let purged: BTreeSet<_> = state.purged().keys().copied().collect();
+        peer.pins.retain(|(at, _)| now < at + PIN);
+        let pinned = peer.pins.iter().map(|(_, content)| *content);
+        let mut keep = peer.engine.kept();
+        keep.extend(pinned.filter(|content| !purged.contains(content)));
+        // What a head or a version that it keeps needs (spec §4.8), worked out from the ops.
+        let needed = needed(state, peer.cutoff);
+        assert!(needed.is_subset(&keep), "{:?}", needed.difference(&keep));
+        let live = mark(&peer.store, &keep);
+        let mut gone = mark(&peer.store, &purged);
+        let all = gone.len();
+        gone.retain(|id| !live.contains(id));
+        let is_shared = gone.len() < all;
+        let before = peer.store.len();
+        peer.store.retain(|id| live.contains(id));
+        peer.refused = gone;
+        let is_less = peer.store.len() < before;
+        if is_shared {
+            self.saw("a purge kept a shared blob");
         }
-        self.saw("lost file");
+        if is_less {
+            self.saw("collected");
+        }
+        self.check_store(i);
+    }
+
+    /// What the engine has is in the store.
+    fn check_store(&self, i: usize) {
+        let peer = &self.peers[i];
+        for content in peer.engine.kept_here() {
+            assert!(peer.has_all(&content), "{content:?} on device {i}");
+        }
+    }
+
+    /// The owner purges a version that no file shows, as `mylla purge` does.
+    fn purge(&mut self) {
+        let Some(i) = self
+            .peers
+            .iter()
+            .position(|peer| peer.id() == genesis().owner)
+        else {
+            return;
+        };
+        let state = self.peers[i].state();
+        let mut versions = Vec::new();
+        for path in PATHS.map(path) {
+            for entry in state.history(&path) {
+                let version = entry.version;
+                let Some(content) = version.content.filter(|content| content.size > 0) else {
+                    continue;
+                };
+                let mut results = entry.op.kind.results();
+                if !state.is_purged(&content)
+                    && !state.is_shown(&content)
+                    && results.any(|put| put == (&version.path, Some(&content)))
+                {
+                    versions.push((version.path.clone(), entry.id, content));
+                }
+            }
+        }
+        let Some((path, of, content)) = versions.choose(&mut self.rng).cloned() else {
+            return;
+        };
+        let ops = self.peers[i].disk().ops.len();
+        self.sign(i, OpKind::Purge { path, of, content }, Vec::new());
+        if self.peers[i].disk().ops.len() > ops {
+            self.saw("purged");
+        }
+        self.count_purges(i);
+    }
+
+    fn lose(&mut self, i: usize, blobs: impl IntoIterator<Item = Hash>) {
+        for id in blobs {
+            self.peers[i].store.remove(&id);
+        }
+        self.saw("lost blob");
     }
 
     fn restore_backup(&mut self, i: usize) {
         let peer = &self.peers[i];
-        let (backup, blobs) = peer.backup.clone();
+        let (backup, store) = peer.backup.clone();
         let ops = peer.disk().ops.iter().map(SignedOp::id);
         self.rolled_back.extend(ops.filter(|id| !backup.has(*id)));
-        let newer: Vec<_> = peer.blobs.difference(&blobs).copied().collect();
+        let newer: Vec<_> = peer.store.difference(&store).copied().collect();
         self.lose(i, newer);
         self.start(i, backup);
         self.peers[i].was_restored = true;
         self.saw("restored");
     }
 
-    /// The owner removes a device or makes it a reader, as of some op that the owner knows.
+    /// The owner removes a device or makes it a reader. Mostly as `mylla member remove` does, as of
+    /// the device's newest op whose content the owner has (`Engine::last_here`), else as of some op
+    /// that the owner knows, as a binding in the channel can. Nobody hears of it at once, so the
+    /// device may go on writing, and others may build on what it wrote.
     fn stop(&mut self, i: usize) {
         let Peer { n, .. } = self.peers[i];
         let id = key(n).id();
         if i == 0 || !self.members.is_writer(id) {
             return;
         }
-        let owner = &self.peers[0].disk().ops;
-        let known = owner.iter().filter(|op| op.header().unwrap().writer == id);
-        let last = known
-            .collect::<Vec<_>>()
-            .choose(&mut self.rng)
-            .map(|op| tip(op));
+        let owner = &self.peers[0];
+        let known = owner.disk().ops.iter();
+        let known: Vec<_> = known
+            .filter(|op| op.header().unwrap().writer == id)
+            .collect();
+        let last = match self.rng.random_ratio(3, 4) {
+            true => owner.engine.last_here(id),
+            false => known.choose(&mut self.rng).map(|op| tip(op)),
+        };
         self.stopped.insert(id, last.map(|last| last.op));
         if self.rng.random() {
             self.members.remove(id, last);
@@ -1155,6 +1483,22 @@ impl World {
         } else {
             self.members.bind(id, member(n, Role::Reader(last)));
             self.saw("made a reader");
+        }
+        if self.rng.random() {
+            let ops = self.peers[i].disk().ops.len();
+            for _ in 0..self.rng.random_range(1..=4) {
+                match self.rng.random() {
+                    true => self.write(i),
+                    false => {
+                        self.save(i);
+                        self.look(i);
+                    }
+                }
+                (0..3).for_each(|_| self.go_on());
+            }
+            if self.peers[i].disk().ops.len() > ops {
+                self.saw("removed while writing");
+            }
         }
     }
 
@@ -1198,7 +1542,7 @@ impl World {
         // As after a start, which they may all have had meanwhile.
         members.iter().for_each(|i| self.collect(*i));
 
-        let (mut rounds, mut has_collected) = (0, false);
+        let (mut rounds, mut has_collected, mut is_last) = (0, false, false);
         for _ in 0..MAX_SETTLE {
             if !self.is_quiet() {
                 self.go_on();
@@ -1210,20 +1554,23 @@ impl World {
                 let peer = &self.peers[*i];
                 let contents = peer.contents().into_iter().filter(|it| all.contains(it));
                 let mut missing = contents.filter(|content| !peer.engine.has(content));
-                let has = |content: &Content| {
-                    members
-                        .iter()
-                        .any(|j| self.peers[*j].blobs.contains(content))
-                };
-                !missing.any(|content| has(&content))
+                !missing.any(|content| self.can_come(&members, &content))
             };
             if members.iter().all(has_all) {
                 let mut has_news = false;
                 for i in &members {
                     has_news |= self.settle_files(*i);
                 }
+                // Once all is settled, a collection on each, which may leave something to do. A file
+                // that showed purged content can still put it in a store, as when it comes out of a
+                // swap, until the next collection. So there is one more at the end.
+                if !has_news && is_last {
+                    return members.iter().for_each(|i| self.gc(*i));
+                }
                 if !has_news {
-                    return;
+                    is_last = true;
+                    members.iter().for_each(|i| self.collect(*i));
+                    continue;
                 }
                 rounds += 1;
                 assert!(rounds < MAX_ROUNDS, "the files do not settle");
@@ -1243,6 +1590,20 @@ impl World {
             self.go_on();
         }
         panic!("it does not settle");
+    }
+
+    /// Whether some content can be put together from what the members have and send.
+    fn can_come(&self, members: &[usize], content: &Content) -> bool {
+        let sends = |j: &usize, id: Hash| {
+            let peer = &self.peers[*j];
+            peer.store.contains(&id) && !peer.refused.contains(&id)
+        };
+        let mut parts = parts(content)
+            .iter()
+            .map(|part| part.id())
+            .collect::<Vec<_>>();
+        parts.dedup();
+        parts.iter().all(|id| members.iter().any(|j| sends(j, *id)))
     }
 
     /// The contents that every member keeps. The members are not all linked to each other, and one
@@ -1282,6 +1643,7 @@ impl World {
         let members = self.members();
         let all = self.kept_by_all(&members);
         let everyone = 0..self.peers.len();
+        self.check_purged(&members);
         let first = &self.peers[members[0]];
         let state = first.state();
         for i in &members {
@@ -1299,16 +1661,14 @@ impl World {
             assert_eq!(&peer.disk().files, peer.engine.files());
             self.check_files(*i, &mut seen);
             for content in peer.contents() {
-                let has_it = peer.blobs.contains(&content);
-                assert_eq!(has_it, peer.engine.has(&content));
-                // Others may have had its op in time, but not yet the file.
-                let is_cut_off =
-                    |i: &usize| !members.contains(i) && self.peers[*i].blobs.contains(&content);
+                let has_it = peer.engine.has(&content);
+                assert!(!has_it || peer.has_all(&content));
+                // What no member has, as when only a device that was removed had it, or when the
+                // only copy was lost, cannot come. Nor can what a member does not keep pass it.
+                // Files share blobs, so the store may have all of some other content before the
+                // engine asks for it again.
                 assert!(
-                    has_it
-                        || self.lost.contains(&content)
-                        || everyone.clone().any(|i| is_cut_off(&i))
-                        || !all.contains(&content),
+                    has_it || !self.can_come(&members, &content) || !all.contains(&content),
                     "{content:?} is lost"
                 );
             }
@@ -1371,7 +1731,10 @@ impl World {
                 }
                 if !counts {
                     seen.push("void");
-                } else if version.content.is_some() && same.is_disjoint(&replaced) {
+                } else if version.content.is_some()
+                    && same.is_disjoint(&replaced)
+                    && op.kind.purged().is_none()
+                {
                     let shown = shown
                         .get(&path)
                         .is_some_and(|s| s.contains(&version.content));
@@ -1384,6 +1747,29 @@ impl World {
 }
 
 impl World {
+    /// After the last collection, no member has a blob that only purged content has. The daemon never
+    /// writes it to disk either (`prepare`). A file on disk can still show it if it was there
+    /// before, and `check_files` says which may stay.
+    fn check_purged(&self, members: &[usize]) {
+        for i in members {
+            let peer = &self.peers[*i];
+            let state = peer.state();
+            let pinned = peer.pins.iter().map(|(_, content)| *content);
+            let mut keep = peer.engine.kept();
+            keep.extend(pinned.filter(|content| !state.is_purged(content)));
+            let live = mark(&peer.store, &keep);
+            for content in state.purged().keys() {
+                for part in parts(content).iter() {
+                    let id = part.id();
+                    assert!(
+                        live.contains(&id) || !peer.store.contains(&id),
+                        "{part:?} of purged {content:?} on device {i}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Check 4, after every step: no file on a disk has content that nobody wrote, at its name or a
     /// temporary one. Each has what someone saved there, or what an op brought. The daemon writes
     /// one only when all of its content is here (`prepare`), so nobody sees a part of a file.
@@ -1506,10 +1892,12 @@ impl World {
 }
 
 fn run(seed: u64) -> (Hash, Seen) {
+    forget();
     let mut world = World::new(seed);
     for _ in 0..STEPS {
         world.step();
         world.check_disks();
+        (0..world.peers.len()).for_each(|i| world.check_store(i));
     }
     world.heal();
     world.check();
@@ -1577,7 +1965,7 @@ fn devices_agree_and_no_write_is_lost() {
         "same merge",
         "two links",
         "crash",
-        "lost file",
+        "lost blob",
         "not there yet",
         "old version",
         "more urgent",
@@ -1594,6 +1982,13 @@ fn devices_agree_and_no_write_is_lost() {
         "empty directory in the way",
         "collected",
         "file held",
+        "some of a file",
+        "from several devices",
+        "purged",
+        "purged, refused",
+        "purge stopped a fetch",
+        "a purge kept a shared blob",
+        "removed while writing",
     ] {
         let count = total.get(trouble).copied().unwrap_or_default();
         assert!(u64::from(count) > seeds / 50, "too kind: {total:?}");

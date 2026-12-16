@@ -3,14 +3,16 @@
 
 pub mod dir;
 
-use std::convert::Infallible;
+use std::{cell::RefCell, collections::BTreeMap, convert::Infallible, rc::Rc};
 
+use bytes::Bytes;
 use mylla_core::{
-    chunk::{Content, split},
+    chunk::{Content, Part, Walk, split},
     engine::SMALL,
     files::{Files, FilesChange},
     id::{Hash, OpId, VersionId},
     member::{Member, MemberSet, Role},
+    merge::MAX_TEXT,
     op::{Author, DeviceKey, Genesis, Op, OpKind, OpStore, Precision, SignedOp, Tip},
     path::RelPath,
     state::{Admit, Changes, DraftError, FolderState, LocalWrite},
@@ -26,25 +28,113 @@ pub fn path(path: &str) -> RelPath {
     RelPath::parse(path).unwrap()
 }
 
-/// What a text starts with that stands for a file of more than [`SMALL`] bytes. Its size decides
-/// when it is fetched and written, and the tests need only that, not the bytes.
+/// What a text starts with that stands for a file of more than [`SMALL`] bytes, which is still
+/// merged as text. Its bytes are those of [`base`], with each further line of the text put in at a
+/// place of its own, so a small change of the text is a small change of the bytes (see [`bytes`]).
 pub const LARGE: &str = "large\n";
+/// The same for a file that is too large to merge, with a deeper tree.
+pub const HUGE: &str = "huge\n";
 
-pub fn content(text: &str) -> Content {
-    #[derive(Debug)]
-    struct Error;
-    impl From<std::io::Error> for Error {
-        fn from(_: std::io::Error) -> Self {
-            Self
-        }
+/// How far apart the lines of a large text are in its bytes.
+const STRIDE: usize = 96 * 1024;
+
+/// The bytes that a large text starts from: random, so that chunks fall as they do in real files.
+fn base(size: usize) -> Vec<u8> {
+    use rand::{Rng, SeedableRng, rngs::ChaCha8Rng};
+    let mut bytes = vec![0; size];
+    ChaCha8Rng::seed_from_u64(size as u64).fill_bytes(&mut bytes);
+    bytes
+}
+
+/// The bytes of a file that a text stands for. A text that starts with [`LARGE`] or [`HUGE`] is a
+/// large file, as in the description of [`LARGE`]; any other text is its own bytes.
+pub fn bytes(text: &str) -> Vec<u8> {
+    let size = match text {
+        _ if text.starts_with(LARGE) => (SMALL as usize + MAX_TEXT as usize) / 2,
+        _ if text.starts_with(HUGE) => 2 * MAX_TEXT as usize,
+        _ => return text.as_bytes().to_vec(),
+    };
+    thread_local!(static BASES: RefCell<BTreeMap<usize, Rc<[u8]>>> = RefCell::default());
+    let base = BASES.with_borrow_mut(|bases| {
+        bases
+            .entry(size)
+            .or_insert_with(|| base(size).into())
+            .clone()
+    });
+    let (mut bytes, mut at) = (Vec::with_capacity(size + text.len()), 0);
+    for (n, line) in text.lines().skip(1).enumerate() {
+        let to = ((n + 1) * STRIDE).min(size);
+        bytes.extend_from_slice(&base[at..to]);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        at = to;
     }
-    let content = split(text.as_bytes(), false, |_| Ok::<_, Error>(())).unwrap();
-    match text.starts_with(LARGE) {
-        true => Content {
-            size: content.size + SMALL,
-            ..content
-        },
-        false => content,
+    bytes.extend_from_slice(&base[at..]);
+    bytes
+}
+
+/// What the tests know of contents and their blobs, per thread. [`forget`] empties it.
+#[derive(Default)]
+struct Known {
+    contents: BTreeMap<String, Content>,
+    /// Every blob of every content: its chunks and the nodes of its tree.
+    blobs: BTreeMap<Hash, Bytes>,
+    parts: BTreeMap<Content, Rc<[Part]>>,
+}
+
+thread_local!(static KNOWN: RefCell<Known> = RefCell::default());
+
+/// Forgets all contents and blobs, so that they take no more memory.
+pub fn forget() {
+    KNOWN.take();
+}
+
+/// The content of a file with this text, as [`bytes`] makes it. Its blobs are known from then on.
+pub fn content(text: &str) -> Content {
+    if let Some(content) = KNOWN.with_borrow(|known| known.contents.get(text).copied()) {
+        return content;
+    }
+    let mut blobs = Vec::new();
+    let sink = |blob: Bytes| {
+        blobs.push((Hash::of(&blob), blob));
+        Ok::<_, std::io::Error>(())
+    };
+    let content = split(&bytes(text)[..], false, sink).unwrap();
+    KNOWN.with_borrow_mut(|known| {
+        known.blobs.extend(blobs);
+        known.contents.insert(text.to_owned(), content);
+    });
+    content
+}
+
+/// A blob of a content that [`content`] made.
+pub fn blob(id: Hash) -> Bytes {
+    KNOWN.with_borrow(|known| known.blobs[&id].clone())
+}
+
+/// The blobs of a content, as a walk of its tree comes to them: each node and each chunk.
+pub fn parts(content: &Content) -> Rc<[Part]> {
+    let content = without_exec(content);
+    if let Some(parts) = KNOWN.with_borrow(|known| known.parts.get(&content).cloned()) {
+        return parts;
+    }
+    let (mut walk, mut parts) = (Walk::new(&content).unwrap(), Vec::new());
+    while let Some(part) = walk.next_part() {
+        if let Part::Node(id) = part {
+            walk.enter(blob(id)).unwrap();
+        }
+        parts.push(part);
+    }
+    let parts: Rc<[Part]> = parts.into();
+    KNOWN.with_borrow_mut(|known| known.parts.insert(content, parts.clone()));
+    parts
+}
+
+/// What the content store goes by.
+pub fn without_exec(content: &Content) -> Content {
+    Content {
+        exec: false,
+        ..*content
     }
 }
 

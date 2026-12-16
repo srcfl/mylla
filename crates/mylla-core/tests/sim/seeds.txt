@@ -1,7 +1,11 @@
-# Seeds of tests/sim/main.rs that found a bug, as of the simulation of the Sim phase (2026-12-15).
+# Seeds of tests/sim/main.rs that found a bug: the first three as of the simulation of the Sim phase
+# (2026-12-15), the rest as of the one with blobs, collections and purges (2026-12-16).
 # One per line, with what it found after a `#`. They run on every `cargo test`. Each bug also has a
 # test of its own, since a change to the simulation gives every seed another meaning. docs/SIM.md
 # has the whole story.
 7     # an empty directory that a person left blocked a file for good (mylla fs::dir: an_empty_directory_with_the_name_of_a_new_file_goes)
 2598  # a refused change that was taken back kept its file from the folder's changes (files.rs: are_refused_no_more_when_they_are_taken_back)
 37    # a version that a new op built on was kept again, but not asked for until the next collection (engine.rs: a_version_that_a_new_op_builds_on_is_fetched_again)
+99    # content that came in part while no peer was there was not asked for again when shared chunks completed it (engine.rs: what_waits_for_a_peer_is_looked_for_again_when_other_content_comes)
+468   # a merge that came out as purged content was tried again and again (files.rs: a_merge_that_comes_out_as_purged_content_is_a_conflict)
+212   # a blob of purged content that came back for a file that stays was not sent until the next collection (mylla tests/gc.rs: a_refused_blob_that_comes_again_asks_for_a_collection)

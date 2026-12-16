@@ -60,7 +60,7 @@ cargo test
 
 The tests use no network outside the machine and no Myllra server. A few that take longer or need the internet only run when asked for, with `cargo test -- --ignored`. On a machine with little memory, `cargo test -j 2` keeps the build small.
 
-Sync is tested above all by a seeded simulation: up to five devices write, save, move and delete, while links break, devices crash, go back to old backups and are removed, and in the end all must show the same files with no write lost. `MYLLA_SIM_SEED=<n> cargo test -p mylla-core --test sim` runs one seed again. [docs/SIM.md](docs/SIM.md) says what it checks, which bugs it found, and how the `kill -9` test of real daemons went.
+Sync is tested above all by a seeded simulation: up to five devices write, save, move and delete, while links break, devices crash, go back to old backups, lose blobs, collect old content and are removed while they write, and the owner purges old versions. In the end all must show the same files with no write lost, and no store may keep a blob of purged content. `MYLLA_SIM_SEED=<n> cargo test -p mylla-core --test sim` runs one seed again. [docs/SIM.md](docs/SIM.md) says what it checks, which bugs it found, and how the `kill -9` test of real daemons went.
 
 ## Try it: two daemons on one machine
 
