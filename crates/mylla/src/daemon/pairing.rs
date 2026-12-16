@@ -164,6 +164,28 @@ async fn tell(mut session: Session, joined: Joined) {
     }
 }
 
+/// An offer in the list, until its pairing runs. Dropped before, as when the call that offers it
+/// fails or goes away while the member goes to its places, it takes the offer out again.
+struct Reserved {
+    daemon: Daemon,
+    id: Option<String>,
+}
+
+impl Reserved {
+    /// The pairing runs, and takes the offer out when it ends.
+    fn keep(mut self) {
+        self.id = None;
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            lock(&self.daemon.pairing().offers).remove(&id);
+        }
+    }
+}
+
 /// A folder that this device is pairing into, until the pairing ends.
 struct PairingInto {
     daemon: Daemon,
@@ -304,15 +326,17 @@ impl Daemon {
             answer: Mutex::new(Some(answer)),
         });
         lock(&self.pairing().offers).insert(id.clone(), offer.clone());
+        let reserved = Reserved {
+            daemon: self.clone(),
+            id: Some(id.clone()),
+        };
         // The member waits at the places before the code is shown: a new device that comes at
         // once would not be heard in a channel, where the member reads only after its first post.
-        let pipe = match rendezvous.meet(code.nameplate, Side::Member).await {
-            Ok(pipe) => pipe,
-            Err(error) => {
-                lock(&self.pairing().offers).remove(&id);
-                return Err(PairError::from(error).into());
-            }
-        };
+        let pipe = rendezvous
+            .meet(code.nameplate, Side::Member)
+            .await
+            .map_err(PairError::from)?;
+        reserved.keep();
         let role = match reader {
             true => Role::Reader(None),
             false => Role::Writer,

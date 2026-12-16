@@ -191,6 +191,12 @@ enum MemberCommand {
     /// what it writes from now on, or wrote and nobody here has seen yet, does not count. The
     /// owner can remove any device but itself. Only in a folder with a channel can the device
     /// itself, or a device of the same person or agent, remove it; without one, ask the owner.
+    ///
+    /// The owner's removal names the devices that the removed one invited, as the owner knows
+    /// them; they stay, and the answer lists them. Any other device that it invited is out
+    /// everywhere, and none of its changes count, unless another member let it in too or it is
+    /// bound in the channel; its files stay on disk as held files. So let the owner sync with the
+    /// others first: the answer says if it has heard from no other member since it started.
     Remove {
         who: String,
         #[arg(long)]
@@ -305,6 +311,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 let mut text = String::new();
                 for removed in &reply.removed {
                     text.push_str(&removed_line(&reply.folder, removed));
+                }
+                if let Some(warning) = &reply.warning {
+                    text.push_str(&format!("Note: {}.\n", shown(warning)));
                 }
                 text
             })
@@ -818,8 +827,19 @@ fn removed_line(folder: &str, removed: &Removed) -> String {
         "channel" => "posted in the channel; it counts once the members read it",
         _ => "the other members hear of it from this device and each other",
     };
+    let kept = match (removed.via.as_str(), removed.kept.as_slice()) {
+        ("channel", _) => String::new(),
+        (_, []) => " No device that it invited stays.".into(),
+        (_, kept) => {
+            let kept: Vec<_> = kept.iter().map(|device| short(device)).collect();
+            format!(
+                " The devices that it invited and that stay: {}.",
+                kept.join(", ")
+            )
+        }
+    };
     format!(
-        "Removed {} ({}) {} from {}: {counts}; {how}.\n",
+        "Removed {} ({}) {} from {}: {counts}; {how}.{kept}\n",
         name(&removed.agent),
         name(&removed.person),
         short(&removed.device),
@@ -1098,13 +1118,16 @@ mod tests {
             person: "alice".into(),
             last_op: Some(7),
             via: "members".into(),
+            kept: vec!["fedcba9876543210".into()],
         };
         assert_eq!(
             removed_line("notes", &removed),
             "Removed alice-codex (alice) 0123456789ab from notes: its changes up to its op 7 \
              count, and no later one does; the other members hear of it from this device and each \
-             other.\n"
+             other. The devices that it invited and that stay: fedcba987654.\n"
         );
+        removed.kept.clear();
+        assert!(removed_line("notes", &removed).ends_with(" No device that it invited stays.\n"));
         (removed.last_op, removed.via) = (None, "channel".into());
         assert_eq!(
             removed_line("notes", &removed),

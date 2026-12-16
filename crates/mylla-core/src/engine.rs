@@ -245,6 +245,13 @@ impl<S: OpStore> Engine<S> {
         members.all(|device| device == me || self.heard.contains(&device))
     }
 
+    /// Whether another device has told us what it has since the start. It sends what it knows of
+    /// the members at the same time.
+    pub fn has_heard_from_another(&self) -> bool {
+        let me = self.key.id();
+        self.heard.iter().any(|device| *device != me)
+    }
+
     /// Whether we have all ops that the others have told us of. A device that joins with files
     /// should wait for this before it looks at them, or old ones can look like new ones.
     pub fn is_caught_up(&self) -> bool {

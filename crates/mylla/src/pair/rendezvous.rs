@@ -656,6 +656,49 @@ mod tests {
         }
     }
 
+    /// Someone at the first place with the new device's number answers its first message as a
+    /// member would, with a code of its own, or not at all, and then holds the place open and says
+    /// nothing, as anyone on the local network can. The new device gives up on that place in time
+    /// and goes on to the next, where the member waits (OPEN-QUESTIONS Q8).
+    #[tokio::test(start_paused = true)]
+    async fn a_place_that_goes_silent_is_passed_by() {
+        use spake2::{Ed25519Group, Identity, Password, Spake2};
+
+        use crate::pair::{Code, as_member, as_new};
+        for answers in [true, false] {
+            let (first, next) = (Mem::default(), Mem::default());
+            let code = Code::new(|_| false).unwrap();
+            let stranger = {
+                let first = first.clone();
+                tokio::spawn(async move {
+                    let mut pipe = first.meet(code.nameplate, Side::Member).await.unwrap();
+                    pipe.recv().await.unwrap();
+                    if answers {
+                        let (password, side) =
+                            (Password::new(b"another code"), Identity::new(b"x"));
+                        let (_, ours) = Spake2::<Ed25519Group>::start_a(&password, &side, &side);
+                        pipe.send(ours).await.unwrap();
+                    }
+                    sleep(Duration::from_secs(3600)).await;
+                })
+            };
+            let member = {
+                let next = next.clone();
+                tokio::spawn(async move { as_member(&next, &code, || {}).await })
+            };
+            sleep(Duration::from_millis(20)).await;
+            let both = Either(vec![Arc::new(first), Arc::new(next)]);
+            let new = tokio::time::timeout(Duration::from_secs(120), as_new(&both, &code)).await;
+            let new = new.expect("the new device still waits at the silent place");
+            assert_eq!(
+                member.await.unwrap().unwrap().id,
+                new.unwrap().id,
+                "{answers}"
+            );
+            stranger.abort();
+        }
+    }
+
     #[tokio::test]
     async fn two_sides_meet_in_a_channel_and_strangers_are_ignored() {
         let dir = tempfile::tempdir().unwrap();

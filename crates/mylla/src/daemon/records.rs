@@ -19,10 +19,13 @@
 //! Which invitations count follows from all the records at once ([`Records::settle`]). The owner
 //! is a member in its own right, and so is a device bound in the folder's channel, or bound here
 //! without an invitation, as by the member that this device paired with. So is a device invited by
-//! one of those, as far as the owner's removals of that one allow, and so on. A device whose
-//! invitations all do not count is out: none of its ops count, nor any of its own invitations.
-//! That a removed device signed an invitation for a member therefore takes nothing from it, nor
-//! from the device itself. A device that was a member here before it was out is removed for good;
+//! one of those, as far as the owner's removals of that one allow, and so on, but only with an
+//! invitation that its inviter may give: only the owner makes readers and lets in devices of other
+//! persons, and a reader that the owner made lets in nobody. That is asked again there, since an
+//! invitation that was kept while its inviter was out comes to count once the inviter is let in.
+//! A device whose invitations all do not count is out: none of its ops count, nor any of its own
+//! invitations. That a removed device signed an invitation for a member therefore takes nothing
+//! from it, nor from the device itself. A device that was a member here before it was out is removed for good;
 //! one that was not is only known (`MemberSet::void`), so that its ops are taken and ops that a
 //! member built on them still come, and an invitation that counts still lets it in.
 //!
@@ -103,19 +106,12 @@ pub(super) struct Records {
 }
 
 /// Who an invitation that was taken invites, and as what.
-#[derive(Clone)]
 struct Taken {
     by: DeviceId,
     device: DeviceId,
     member: Member,
-}
-
-/// What all the records say together.
-struct Settled {
-    /// The devices that are members in their own right, or through an invitation that counts.
-    standing: BTreeSet<DeviceId>,
-    /// The devices with invitations here, none of which count.
-    out: BTreeSet<DeviceId>,
+    /// Whether it counts, as the records were last settled.
+    counts: bool,
 }
 
 impl Records {
@@ -141,7 +137,7 @@ impl Records {
     fn tally(&self) -> (BTreeMap<String, usize>, usize) {
         let (mut persons, mut void) = (BTreeMap::<String, usize>::new(), 0);
         for (_, taken) in &self.kept {
-            match Self::counts(&self.cut, taken.by, taken.device) {
+            match taken.counts {
                 true => *persons.entry(taken.member.person.clone()).or_default() += 1,
                 false => void += 1,
             }
@@ -152,18 +148,23 @@ impl Records {
     /// The devices that `by` invited, for a removal of it: those whose invitations count now.
     pub(super) fn invited_by(&self, by: DeviceId) -> Vec<DeviceId> {
         let kept = self.kept.iter().map(|(_, taken)| taken);
-        let invited =
-            kept.filter(|taken| taken.by == by && Self::counts(&self.cut, by, taken.device));
+        let invited = kept.filter(|taken| taken.by == by && taken.counts);
         let invited: BTreeSet<_> = invited.map(|taken| taken.device).collect();
         invited.into_iter().take(MAX_INVITED).collect()
     }
 
     /// Works out from all the records which invitations count, so that it does not matter in which
-    /// order they came: those from a device that stands, as far as the owner's removals of it allow.
-    /// The owner stands, and so does a device that was bound in the channel or, without an
-    /// invitation here, otherwise, and a device that such an invitation invites. Notes which
-    /// devices are cut off, and what tells each removed device that it was.
-    fn settle(&mut self, members: &MemberSet) -> Settled {
+    /// order they came. The owner stands, and so does a device that was bound in the channel or,
+    /// without an invitation here, otherwise. An invitation from a device that stands counts as
+    /// far as the owner's removals of that device allow, and if it is one that the device may
+    /// give, as [`Invitation::admit`] asks when it comes: only the owner makes readers and lets in
+    /// devices of other persons, and a reader that the owner made lets in nobody. Its device then
+    /// stands, as the invitation's person. That is asked here again, since an invitation that was kept while its
+    /// inviter was out, and so counted for nothing, counts once its inviter stands. Marks which
+    /// invitations count, and returns the devices that are out: those with invitations here, none
+    /// of which count. Notes which devices are cut off, and what tells each removed device that it
+    /// was.
+    fn settle(&mut self, genesis: &Genesis, members: &MemberSet) -> BTreeSet<DeviceId> {
         let mut allowed: BTreeMap<DeviceId, BTreeSet<DeviceId>> = BTreeMap::new();
         for (_, removal) in &self.removals {
             let invited: BTreeSet<_> = removal.invited.iter().copied().collect();
@@ -178,19 +179,53 @@ impl Records {
             of.entry(taken.by).or_default().push(at);
         }
         let invited: BTreeSet<_> = self.kept.iter().map(|(_, taken)| taken.device).collect();
-        let mut standing: BTreeSet<_> = members
+        // The devices that the owner made readers: its invitations always count. One made a reader
+        // in the channel keeps what it let in before, as one removed there does (Q36).
+        let kept = self.kept.iter().map(|(_, taken)| taken);
+        let by_owner = kept.filter(|t| t.by == genesis.owner && t.member.role != Role::Writer);
+        let readers: BTreeSet<_> = by_owner.map(|taken| taken.device).collect();
+        // Each device that stands, as each person that it stands as.
+        let mut standing: BTreeSet<(DeviceId, String)> = BTreeSet::new();
+        let mut next = Vec::new();
+        let roots = members
             .ever_bound()
-            .filter(|device| members.is_rooted(*device) || !invited.contains(device))
-            .collect();
-        let mut next: Vec<_> = standing.iter().copied().collect();
-        while let Some(by) = next.pop() {
+            .filter(|device| members.is_rooted(*device) || !invited.contains(device));
+        for device in roots {
+            let person = members
+                .get(device)
+                .map(|m| m.person.clone())
+                .unwrap_or_default();
+            if standing.insert((device, person.clone())) {
+                next.push((device, person));
+            }
+        }
+        let mut counted = vec![false; self.kept.len()];
+        while let Some((by, person)) = next.pop() {
+            let by_owner = by == genesis.owner;
+            if !by_owner && readers.contains(&by) {
+                continue;
+            }
             for &at in of.get(&by).into_iter().flatten() {
-                let device = self.kept[at].1.device;
-                if Self::counts(&allowed, by, device) && standing.insert(device) {
-                    next.push(device);
+                let taken = &self.kept[at].1;
+                let may = match taken.member.role {
+                    Role::Writer => by_owner || taken.member.person == person,
+                    Role::Reader(None) => by_owner,
+                    Role::Reader(Some(_)) => false,
+                };
+                if !may || !Self::counts(&allowed, by, taken.device) {
+                    continue;
+                }
+                counted[at] = true;
+                let stands = (taken.device, taken.member.person.clone());
+                if standing.insert(stands.clone()) {
+                    next.push(stands);
                 }
             }
         }
+        for ((_, taken), counts) in self.kept.iter_mut().zip(counted) {
+            taken.counts = counts;
+        }
+        let standing: BTreeSet<_> = standing.into_iter().map(|(device, _)| device).collect();
         let out: BTreeSet<_> = invited.difference(&standing).copied().collect();
         // A removed device is told by its removals, and one that is out by the way to it from one
         // of those, the first that is found, if neither is too long.
@@ -219,17 +254,13 @@ impl Records {
         self.cut
             .extend(out.iter().map(|device| (*device, BTreeSet::new())));
         self.told = told;
-        Settled { standing, out }
-    }
-
-    /// Whether an invitation that was taken counts, as the records were last settled.
-    fn is_counted(&self, settled: &Settled, taken: &Taken) -> bool {
-        settled.standing.contains(&taken.by) && Self::counts(&self.cut, taken.by, taken.device)
+        out
     }
 
     /// Takes invitations from wherever they came: those that hold are kept, and applied to
     /// `members` as far as they count now, in rounds, since one may invite the inviter of another.
-    /// Returns who those that were kept invite.
+    /// Those from the directory are only known, until the records are settled. Returns where in
+    /// [`kept`](Self::kept) those that were kept now are.
     fn take_invitations(
         &mut self,
         genesis: &Genesis,
@@ -237,7 +268,7 @@ impl Records {
         found: Vec<Bytes>,
         source: Source,
         now: Instant,
-    ) -> Vec<Taken> {
+    ) -> Vec<usize> {
         let folder = genesis.id();
         self.waiting
             .retain(|_, waiting| now.duration_since(waiting.since) < WAIT);
@@ -308,24 +339,28 @@ impl Records {
                     void += 1;
                 }
                 let device = invitation.device;
-                match counts {
-                    true => members.bind(device, member),
+                match (counts, candidate.source) {
+                    // Whether it counts follows from all the records, as it was taken before:
+                    // until then, its device is only known, so that a removal of it counts.
+                    (true, Source::Kept) => members.void(device),
+                    (true, _) => members.bind(device, member),
                     // Known, so that its own invitations are looked at, and cut off until the
                     // records are settled again.
-                    false if members.get(device).is_none() => {
+                    (false, _) if members.get(device).is_none() => {
                         members.void(device);
                         self.cut.insert(device, BTreeSet::new());
                     }
-                    false => {}
+                    (false, _) => {}
                 }
-                taken.push(self.keep(*id, candidate));
+                taken.push(self.kept.len());
+                self.keep(*id, candidate);
                 admitted.push(*id);
                 progress = true;
             }
             if !progress {
                 break;
             }
-            self.settle(members);
+            self.settle(genesis, members);
         }
         for (id, candidate) in &candidates {
             let refused = candidate.judge(genesis, members, &self.cut).err();
@@ -341,17 +376,18 @@ impl Records {
         taken
     }
 
-    /// Keeps an invitation, to pass it on.
-    fn keep(&mut self, id: Hash, candidate: &Candidate) -> Taken {
+    /// Keeps an invitation, to pass it on. Whether it counts is for [`settle`](Self::settle).
+    fn keep(&mut self, id: Hash, candidate: &Candidate) {
         let invitation = &candidate.invitation;
         let taken = Taken {
             by: invitation.by,
             device: invitation.device,
             member: invitation.member(),
+            counts: false,
         };
         self.ids.insert(id);
         self.all.push(candidate.bytes.clone());
-        self.kept.push((candidate.bytes.clone(), taken.clone()));
+        self.kept.push((candidate.bytes.clone(), taken));
         if candidate.certified {
             let by = (invitation.by, invitation.person.clone());
             self.certified
@@ -359,7 +395,6 @@ impl Records {
                 .or_default()
                 .insert(by);
         }
-        taken
     }
 
     /// Takes removals: keeps those that count, and applies them to `members`. Returns them.
@@ -605,7 +640,7 @@ impl Daemon {
             let mut members = before.clone();
             let invited = records.take_invitations(genesis, &mut members, invitations, source, now);
             let removals = records.take_removals(genesis, &mut members, removals, source, now);
-            let settled = records.settle(&members);
+            let out = records.settle(genesis, &members);
             // What changes in the folder: a device that a removal leaves out is removed if it
             // was a member here, and else only known.
             let mut added = MemberSet::new(genesis);
@@ -614,7 +649,7 @@ impl Daemon {
                 let device = taken.device;
                 let new =
                     before.get(device).is_none() || before.would_change(device, &taken.member);
-                if new && records.is_counted(&settled, taken) {
+                if new && taken.counts {
                     added.bind(device, taken.member.clone());
                     changed = true;
                 }
@@ -624,7 +659,7 @@ impl Daemon {
                 added.remove(removal.device, removal.last);
                 removed.push(removal.device);
             }
-            for &device in &settled.out {
+            for &device in &out {
                 if before.get(device).is_none() {
                     if !before.is_void(device) {
                         added.void(device);
@@ -641,10 +676,8 @@ impl Daemon {
             if !changed {
                 return Ok((Vec::new(), Vec::new()));
             }
-            let counted = invited
-                .iter()
-                .filter(|taken| records.is_counted(&settled, taken));
-            let bound: Vec<_> = counted.map(|taken| taken.device).collect();
+            let counted = invited.iter().map(|&at| &records.kept[at].1);
+            let bound: Vec<_> = counted.filter(|t| t.counts).map(|t| t.device).collect();
             (bound, removed, added, records.publish(open))
         };
         saving.save(open).await;
@@ -1120,6 +1153,78 @@ mod tests {
             ends.iter().all(|end| *end == ([WRITER, WRITER], 1)),
             "{ends:?}"
         );
+    }
+
+    /// Mallory is a writer, and still has her laptop, which the owner removed. Through the
+    /// laptop's key, she lets in X, V and R, which count for nothing. X and V each let in a device
+    /// as another person's, X one as a reader too, and R one of hers. Then her writer lets X in,
+    /// and the owner V, as hers, and R as a reader. What they signed while they were out counts as
+    /// it would have where they were in: a writer lets in only devices of its own person, only the
+    /// owner makes readers, and a reader lets in nobody. So none of the four is a member, in any
+    /// order, also after a restart (spec §4.6, OPEN-QUESTIONS Q7, Q47).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_kept_while_its_inviter_was_out_is_checked_when_it_counts() {
+        let (writer, laptop, x, v, r) = (key(1), key(2), key(3), key(4), key(5));
+        let (bob, carol, reader, z) = (key(6), key(7), key(8), key(9));
+        let mut ends = Vec::new();
+        for order in 0..4 {
+            let (dir, daemon) = alone().await;
+            let open = daemon.folders().pop().unwrap();
+            let (folder, owner) = (open.id(), &daemon.0.key);
+            let first = vec![
+                invitation(owner, folder, &writer, "mallory"),
+                invitation(owner, folder, &laptop, "mallory"),
+            ];
+            let removed = vec![removal(owner, folder, &laptop, 0, &[])];
+            let by_laptop = vec![
+                invitation(&laptop, folder, &x, "mallory"),
+                invitation(&laptop, folder, &v, "mallory"),
+                invitation(&laptop, folder, &r, "mallory"),
+            ];
+            let by_out = vec![
+                invitation(&x, folder, &bob, "bob"),
+                invitation(&v, folder, &carol, "carol"),
+                as_role(&x, folder, &reader, "mallory", Role::Reader(None)),
+                invitation(&r, folder, &z, "mallory"),
+            ];
+            let let_in = vec![
+                invitation(&writer, folder, &x, "mallory"),
+                invitation(owner, folder, &v, "mallory"),
+                as_role(owner, folder, &r, "mallory", Role::Reader(None)),
+            ];
+            let batches = match order {
+                0 => vec![first, removed, by_laptop, by_out, let_in],
+                1 => vec![first, removed, by_laptop, let_in, by_out],
+                // What X, V and R signed waits for them.
+                2 => vec![first, removed, by_out, by_laptop, let_in],
+                _ => vec![first, removed, [by_laptop, by_out, let_in].concat()],
+            };
+            take_all(&daemon, &open, batches).await;
+            // Whether it is bound, and its status. Of a device that is not known, where its
+            // invitations were refused when they came, no op counts either.
+            let all = [&x, &v, &r, &bob, &carol, &reader, &z];
+            let of = |members: &MemberSet| {
+                all.map(|key| match members.knows(key.id()) {
+                    true => (status(members, key), members.get(key.id()).is_some()),
+                    false => ((false, false, Some(None)), false),
+                })
+            };
+            let now = of(&members_of(&open).await);
+            daemon.close().await;
+            drop((open, daemon));
+            let home = dir.path().join("home");
+            let daemon = Daemon::start(&home, Options::default()).await.unwrap();
+            let again = of(&members_of(&daemon.folders().pop().unwrap()).await);
+            ends.push((order, now, again));
+            daemon.close().await;
+        }
+        let reader_now = ((true, false, Some(None)), true);
+        let out = ((false, false, Some(None)), false);
+        let writer = (WRITER, true);
+        let expected = [writer, writer, reader_now, out, out, out, out];
+        for (order, now, again) in ends {
+            assert_eq!((now, again), (expected, expected), "{order}");
+        }
     }
 
     /// A removed device can sign any number of invitations of keys of its own: they are kept, at

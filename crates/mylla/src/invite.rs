@@ -206,9 +206,11 @@ impl Invitation {
     }
 
     /// Whether an invitation that does not count, from a device that was cut off, is kept all the
-    /// same (OPEN-QUESTIONS Q47). It makes no device a member, so only this is asked: that it is
-    /// for this folder, from a device that is known, for another device than that one and the
-    /// owner.
+    /// same (OPEN-QUESTIONS Q47). It makes no device a member now, so only this is asked: that it
+    /// is for this folder, from a device that is known, for another device than that one and the
+    /// owner. If its inviter is let in later, it counts only if that inviter may give it, as
+    /// [`admit`](Self::admit) asks: the members check that again whenever they work out which
+    /// invitations count.
     pub fn fits_void(&self, genesis: &Genesis, members: &MemberSet) -> Result<(), Refused> {
         if self.folder != genesis.id() {
             return Err(Refused::OtherFolder);

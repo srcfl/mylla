@@ -4,7 +4,7 @@
 use std::{
     fs,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -21,7 +21,7 @@ use mylla::{
     pair::{
         Answer, Hello, Join, Joined, Joining, Session, as_new,
         lan::{Lan, MemNetwork},
-        rendezvous::{Channel, Either, Mem, Rendezvous},
+        rendezvous::{Channel, Either, MeetError, Mem, Pipe, Rendezvous, Side},
         words::WORDS,
     },
 };
@@ -921,9 +921,6 @@ async fn an_old_claim_as_a_reader_does_not_demote_a_writer() {
     }
 }
 
-/// The new device stops while the member asks, as with Ctrl-C or when its daemon stops. In a
-/// Myllra channel nothing tells the member that the other side has gone, so the device says that
-/// it did not join, and nothing is bound.
 /// The member waits at its places before it shows the code, so that a new device that is quick is
 /// heard: in a channel, the member reads only what comes after its own first post.
 #[tokio::test(flavor = "multi_thread")]
@@ -949,6 +946,54 @@ async fn the_member_waits_before_it_shows_the_code() {
     one.close().await;
 }
 
+/// A place to meet where the member's first `stalls` waits never begin, as in a Myllra channel
+/// whose server does not answer.
+struct Stalling {
+    stalls: Mutex<usize>,
+    mem: Mem,
+}
+
+#[async_trait::async_trait]
+impl Rendezvous for Stalling {
+    async fn meet(&self, nameplate: u16, side: Side) -> Result<Box<dyn Pipe>, MeetError> {
+        let stalls = {
+            let mut left = self.stalls.lock().unwrap();
+            let stalls = side == Side::Member && *left > 0;
+            *left -= usize::from(stalls);
+            stalls
+        };
+        if stalls {
+            std::future::pending::<()>().await;
+        }
+        self.mem.meet(nameplate, side).await
+    }
+}
+
+/// The member's caller goes away while it waits for its places, as with Ctrl-C while Myllra is
+/// slow. The offer goes with it, so it keeps none of the 16 places for pairings (decision D13).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offer_whose_caller_went_away_keeps_no_place() {
+    let mem = Mem::default();
+    let stalling = Stalling {
+        stalls: Mutex::new(16),
+        mem: mem.clone(),
+    };
+    let one = Device::start_meeting("alice-claude", "alice", Arc::new(stalling), "").await;
+    one.share().await;
+    one.sign_in("laptop").await;
+    for _ in 0..16 {
+        let offer = one.daemon.pair_offer(None, false, true);
+        let offered = tokio::time::timeout(Duration::from_millis(50), offer).await;
+        assert!(offered.is_err(), "{offered:?}");
+    }
+    let offer = one.daemon.pair_offer(None, false, true).await;
+    assert!(offer.is_ok(), "{:?}", offer.err());
+    one.close().await;
+}
+
+/// The new device stops while the member asks, as with Ctrl-C or when its daemon stops. In a
+/// Myllra channel nothing tells the member that the other side has gone, so the device says that
+/// it did not join, and nothing is bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_that_stops_while_asked_is_not_bound_through_a_channel() {
     let channels = tempdir();
@@ -1337,6 +1382,10 @@ async fn a_device_that_a_removed_one_invited_is_out_everywhere() {
     };
     let removed = owner.client.remove_member(&request).await.unwrap();
     assert_eq!(removed.removed.len(), 1);
+    // It names no device that stays, and says that it may not know them all.
+    assert_eq!(removed.removed[0].kept, Vec::<String>::new());
+    let warning = removed.warning.unwrap_or_default();
+    assert!(warning.contains("heard from no other member"), "{warning}");
     introduce(&owner, &other);
     until("the owner has the other device's plan", || async {
         plan(&owner).as_deref() == Some("other\n")
@@ -1351,6 +1400,9 @@ async fn a_device_that_a_removed_one_invited_is_out_everywhere() {
         assert_eq!(plan(device).as_deref(), Some("other\n"));
         assert!(folder_of(device).await.held_files.is_empty());
     }
+    // Once it has heard from another member, it says nothing of that.
+    let removed = owner.client.remove_member(&remove(&other)).await.unwrap();
+    assert_eq!(removed.warning, None);
     for device in [owner, other] {
         device.close().await;
     }

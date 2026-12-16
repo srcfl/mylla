@@ -26,7 +26,7 @@ use rand::random;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 use tracing::debug;
 
 use self::rendezvous::{MeetError, Pipe, Rendezvous, Side};
@@ -277,9 +277,9 @@ pub async fn as_member_at(
 
 /// The new device's side of the PAKE. It goes to the places to meet in turn, to the next one if
 /// nobody waits with its number at one. If its try fails at one in any way, as where someone else
-/// on the network offers a code with the same number, or announces it and then hangs up or answers
-/// with nonsense, it goes on too: the member may wait at the next. What the first try that failed
-/// says counts, or else why no place could be used.
+/// on the network offers a code with the same number, or announces it and then hangs up, answers
+/// with nonsense or says nothing for [`REPLY`], it goes on too: the member may wait at the next.
+/// What the first try that failed says counts, or else why no place could be used.
 pub async fn as_new(rendezvous: &dyn Rendezvous, code: &Code) -> Result<Session, PairError> {
     let (mut failed, mut unmet) = (None, None);
     let mut at = 0;
@@ -301,21 +301,26 @@ pub async fn as_new(rendezvous: &dyn Rendezvous, code: &Code) -> Result<Session,
     Err(failed.unwrap_or_else(|| unmet.unwrap_or(MeetError::Nobody).into()))
 }
 
+/// One try at one place. The member answers each step at once, so each has [`REPLY`]: whoever
+/// else announces the number, as anyone on the local network can, and then says nothing, holds
+/// up the new device no longer, and the try counts as failed.
 async fn try_code(mut pipe: Box<dyn Pipe>, code: &Code) -> Result<Session, PairError> {
     let (member, new) = code.identities();
     let (state, ours) = Spake2::<Ed25519Group>::start_b(&code.password(), &member, &new);
-    pipe.send(ours).await?;
-    let theirs = tokio::time::timeout(REPLY, pipe.recv())
-        .await
-        .map_err(|_| PairError::NoAnswer)??;
+    let silent = |_| PairError::NoAnswer;
+    timeout(REPLY, pipe.send(ours)).await.map_err(silent)??;
+    let theirs = timeout(REPLY, pipe.recv()).await.map_err(silent)??;
     let secret = state.finish(&theirs).map_err(|_| PairError::Damaged)?;
-    let ours = confirmation(&secret, Side::New);
-    pipe.send(ours.as_bytes().to_vec()).await?;
-    match recv_hash(&mut *pipe).await {
-        Ok(theirs) if theirs == confirmation(&secret, Side::Member) => {}
-        // The member stops at a wrong confirmation, so nothing comes.
-        Ok(_) | Err(PairError::Meet(MeetError::Gone)) => return Err(PairError::WrongCode),
-        Err(error) => return Err(error),
+    let ours = confirmation(&secret, Side::New).as_bytes().to_vec();
+    timeout(REPLY, pipe.send(ours)).await.map_err(silent)??;
+    match timeout(REPLY, recv_hash(&mut *pipe)).await {
+        Ok(Ok(theirs)) if theirs == confirmation(&secret, Side::Member) => {}
+        // The member stops at a wrong confirmation, so nothing comes: in a channel, not even
+        // that it has gone.
+        Ok(Ok(_) | Err(PairError::Meet(MeetError::Gone))) | Err(_) => {
+            return Err(PairError::WrongCode);
+        }
+        Ok(Err(error)) => return Err(error),
     }
     Ok(Session::new(pipe, &secret, Side::New))
 }

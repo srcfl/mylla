@@ -301,6 +301,10 @@ pub struct MemberRemoveRequest {
 pub struct MemberRemoveReply {
     pub folder: String,
     pub removed: Vec<Removed>,
+    /// Set when this device may not know every device that a removed one invited, as when it
+    /// has heard from no other member since it started (OPEN-QUESTIONS Q47).
+    #[serde(default)]
+    pub warning: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +319,11 @@ pub struct Removed {
     /// `members`, if every member takes the removal from the others, or `channel`, if it was posted
     /// in the folder's channel: then it counts once the members read it there.
     pub via: String,
+    /// With `members`: the devices that it invited and that stay, as this device knows them. Any
+    /// other device that it invited is out everywhere, and none of its changes count, unless
+    /// another member let it in too or it is bound in the channel (OPEN-QUESTIONS Q47).
+    #[serde(default)]
+    pub kept: Vec<String>,
 }
 
 /// Deletes an old version's content on every device for good. Only the folder's owner can, and

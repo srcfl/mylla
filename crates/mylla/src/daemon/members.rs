@@ -40,10 +40,11 @@ impl Daemon {
             ));
         }
         let devices = named(&members, request.who.trim(), me, owner)?;
+        let heard = open.folder.view(|e| e.has_heard_from_another()).await?;
         let mut removed = Vec::new();
         for device in devices {
             let last = open.folder.view(move |e| e.last_here(device)).await?;
-            let via = self.remove(&open, &members, device, last).await?;
+            let (via, kept) = self.remove(&open, &members, device, last).await?;
             let member = members.get(device);
             let names = member.map(|m| (m.agent.clone(), m.person.clone()));
             let (agent, person) = names.unwrap_or_default();
@@ -54,23 +55,32 @@ impl Daemon {
                 person,
                 last_op: last.map(|tip| tip.seq),
                 via: via.into(),
+                kept: kept.iter().map(ToString::to_string).collect(),
             });
         }
+        let by_members = removed.iter().any(|removed| removed.via == "members");
+        let warning = (by_members && !heard).then(|| {
+            "this device has heard from no other member since it started, so it may not know \
+             every device that the removed one invited: those that it does not name are out \
+             everywhere, and their changes do not count; they pair again, with a new key"
+                .to_owned()
+        });
         Ok(MemberRemoveReply {
             folder: open.genesis.name.clone(),
             removed,
+            warning,
         })
     }
 
     /// Removes one device: from member to member if this device is the owner, or else in the
-    /// channel.
+    /// channel. With the first, also gives the devices that it invited and that stay.
     async fn remove(
         &self,
         open: &Open,
         members: &MemberSet,
         device: DeviceId,
         last: Option<Tip>,
-    ) -> Result<&'static str, ApiError> {
+    ) -> Result<(&'static str, Vec<DeviceId>), ApiError> {
         let me = self.device();
         if me == open.genesis.owner {
             let invited = lock(&open.records).invited_by(device);
@@ -78,14 +88,14 @@ impl Daemon {
                 folder: open.id(),
                 device,
                 last,
-                invited,
+                invited: invited.clone(),
                 by: me,
                 issued_ms: now_ms(),
             };
             let signed = removal.sign(&self.0.key);
             self.take_removals(open, vec![signed], Source::Paired)
                 .await?;
-            return Ok("members");
+            return Ok(("members", invited));
         }
         let who = self.me();
         let theirs = device == me
@@ -117,7 +127,7 @@ impl Daemon {
             .post(&channel, &text, &client_id)
             .await
             .map_err(|error| ApiError::new("myllra", error.to_string()))?;
-        Ok("channel")
+        Ok(("channel", Vec::new()))
     }
 }
 

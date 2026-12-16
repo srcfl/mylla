@@ -17,10 +17,13 @@
 //! Someone on the network can connect first and use up the code, with one guess in 2^24, just as
 //! anyone who can post in the person's Myllra channel can. Three codes used up so pause pairing on
 //! that member for ten minutes. An announcer that is not the member, with the same number, gets the
-//! new device's one try and nothing else: the PAKE fails, the new device says that the code is
-//! used up, and the member's code waits on. One that names an endpoint whose key it does not have
-//! cannot finish the QUIC handshake, which costs no try. After the PAKE, all is sealed, and the
-//! inviter is the device that signed the invitation, whatever announced it.
+//! new device's try there and nothing else: the PAKE fails, or the announcer says nothing more and
+//! the new device stops waiting after 20 s ([`REPLY`](super::REPLY)). The member's code waits on,
+//! and the new device goes on to the next place, the channel, where the member may wait too; only
+//! if no place works does it say why the first try failed, such as that the code is used up
+//! ([`as_new`](super::as_new)). One that names an endpoint whose key it does not have cannot finish
+//! the QUIC handshake, which costs no try. After the PAKE, all is sealed, and the inviter is the
+//! device that signed the invitation, whatever announced it.
 
 use std::{
     any::Any,
@@ -290,23 +293,24 @@ impl Rendezvous for Lan {
 
 impl Lan {
     /// Looks for a member with this number, and connects to the first one that has the key that
-    /// it announced. Nothing is sent yet, so no try is used.
+    /// it announced. Nothing is sent yet, so no try is used. One that lets no stream be opened
+    /// holds it up for [`PATIENCE`] at most.
     async fn find(&self, nameplate: u16) -> Result<Box<dyn Pipe>, MeetError> {
         let (endpoint, connection) = self.connect(nameplate).await?;
-        match connection.open_bi().await {
-            Ok((to, from)) => {
+        let error = match timeout(PATIENCE, connection.open_bi()).await {
+            Ok(Ok((to, from))) => {
                 let streams = Streams {
                     connection,
                     to,
                     from,
                 };
-                Ok(Box::new(LanPipe::new(endpoint, None, Some(streams))))
+                return Ok(Box::new(LanPipe::new(endpoint, None, Some(streams))));
             }
-            Err(error) => {
-                endpoint.close().await;
-                Err(failed(error))
-            }
-        }
+            Ok(Err(error)) => failed(error),
+            Err(_) => failed("the member lets no stream be opened"),
+        };
+        endpoint.close().await;
+        Err(error)
     }
 
     /// Connects to each announcement as it is found, at the same time, so that one that does not
