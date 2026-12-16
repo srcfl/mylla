@@ -1253,8 +1253,12 @@ mod tests {
         // Alice's part holds the laptop alone.
         let (persons, void) = lock(&open.records).tally();
         assert_eq!((persons.get("alice"), void), (Some(&1), MAX_VOID));
+        // Which of them are kept follows the order of their hashes, and so the folder's id.
         let members = members_of(&open).await;
-        assert!(!members.is_member(key(1).id()) && members.knows(key(1).id()));
+        let minted = (1..MAX_VOID as u32 + 10).map(|n| key(n).id());
+        assert!(minted.clone().all(|device| !members.is_member(device)));
+        let known = minted.filter(|device| members.knows(*device)).count();
+        assert_eq!(known, MAX_VOID);
         let phone = invitation(&owner, folder, &key(10_000), "alice");
         let bound = daemon.take_records(&open, vec![phone], Source::Peers).await;
         assert_eq!(bound.unwrap().0, [key(10_000).id()]);
