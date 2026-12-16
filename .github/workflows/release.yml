@@ -109,7 +109,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           file "target/$TARGET/release/mylla"
-          file "target/$TARGET/release/mylla" | grep -Eq 'static(-pie)? linked'
+          file "target/$TARGET/release/mylla" | grep -Eq 'statically linked|static-pie linked'
       # There is no Apple certificate yet, so the signature is ad hoc: enough to run, not notarized
       # (docs/OPEN-QUESTIONS.md).
       - name: Sign ad hoc

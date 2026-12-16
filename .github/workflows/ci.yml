@@ -111,7 +111,7 @@ jobs:
       - name: Static
         run: |
           file "target/$TARGET/debug/mylla"
-          file "target/$TARGET/debug/mylla" | grep -Eq 'static(-pie)? linked'
+          file "target/$TARGET/debug/mylla" | grep -Eq 'statically linked|static-pie linked'
       - name: Two daemons
         run: scripts/smoke.sh "target/$TARGET/debug/mylla"
 

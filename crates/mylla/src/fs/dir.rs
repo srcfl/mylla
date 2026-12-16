@@ -19,8 +19,8 @@ use mylla_core::{
 };
 use rustix::{
     fs::{
-        AtFlags, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, linkat, mkdirat, open,
-        openat, renameat, renameat_with, stat, statat, unlinkat,
+        AtFlags, FileType, Mode, OFlags, RawMode, RenameFlags, Stat, fchmod, fstat, linkat,
+        mkdirat, open, openat, renameat, renameat_with, stat, statat, unlinkat,
     },
     io::Errno,
 };
@@ -665,8 +665,8 @@ fn identity(inode: u64, other: Option<u128>) -> u64 {
 
 /// Permissions with or without the executable bit. Whoever can read the file can also run it, and
 /// its owner always can. The mask of the process does not take that away, or a file would not be
-/// what its version says.
-fn with_exec(mode: u32, exec: bool) -> u32 {
+/// what its version says. A mode has 16 bits on macOS, 32 on Linux.
+fn with_exec(mode: RawMode, exec: bool) -> RawMode {
     match exec {
         true => mode | 0o100 | (mode & 0o044) >> 2,
         false => mode & !0o111,
