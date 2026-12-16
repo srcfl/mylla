@@ -143,7 +143,7 @@ On the new device: `mylla pair 42-otter-pencil-violin ~/notes`, or without a dir
 | `mylla daemon [--seed]` | Runs the daemon. A seed keeps folders without directories |
 | `mylla share <dir> [--channel <ch>]` | Shares a directory and prints a `mylla:` ticket. With a channel, the ticket and this device's binding are posted there, and the channel's bindings decide who is a member |
 | `mylla join <ticket> [<dir>] [--existing]` | Joins a folder into a new or empty directory; without one, a new directory with the folder's name in the current one. Files that are in the directory already would go to every member, so they are refused unless `--existing` says that they may. With `-`, the ticket is read from standard input, so it need not be on a command line |
-| `mylla status` | Per folder: in sync or not, and why not (a change on disk that is not in the folder yet counts); members, connected directly or through a relay; conflict copies; files that are skipped, held or refused, or that can never be put together; the leases that agents hold |
+| `mylla status` | Per folder: in sync or not, and why not (a change on disk that is not in the folder yet counts, and so does one that the folder refused); members, connected directly or through a relay; conflict copies; files that are skipped, held or refused, or that can never be put together; the leases that agents hold |
 | `mylla list [<prefix>]` | The files, with conflict copies |
 | `mylla log <path>` | Every version: who (agent and person), which session, exact or best effort, why |
 | `mylla why <path>` | The last change and its reason |

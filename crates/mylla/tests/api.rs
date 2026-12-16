@@ -1099,6 +1099,15 @@ async fn the_owner_makes_a_reader_and_removes_a_device_in_the_channel() {
             .is_some_and(|f| f.refused.contains_key("late.md"))
     })
     .await;
+    // D18: the change is only on bob's disk, so it is not safe to close his laptop.
+    until("all else is done at bob's", || async {
+        let status = b.status_of_folder().await;
+        let files = status.files.as_ref().unwrap();
+        files.ready && !files.waiting && !files.pending && status.waiting_for_content == 0
+    })
+    .await;
+    let status = b.status_of_folder().await;
+    assert!(!status.in_sync, "{status:?}");
     assert!(content(&a.client, "late.md").await.is_none());
     let entry = a.client.why(&target("bob.md")).await.unwrap();
     assert!(entry.counts && entry.agent == "bob-claude", "{entry:?}");

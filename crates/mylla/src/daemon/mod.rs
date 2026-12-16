@@ -986,9 +986,13 @@ impl Daemon {
                 ..FilesStatus::default()
             })
         });
-        // A seed has no files, so none wait.
+        // A seed has no files, so none wait. A refused change is only on this disk.
         let files_done = files.as_ref().is_none_or(|files| {
-            files.ready && !files.waiting && !files.pending && files.stopped.is_none()
+            files.ready
+                && !files.waiting
+                && !files.pending
+                && files.stopped.is_none()
+                && files.refused.is_empty()
         });
         let meta = open.meta();
         let (leases, lease_error) = match self.leases_of(open).await {

@@ -1129,6 +1129,12 @@ fn folder_status(folder: &FolderStatus) -> String {
             if files.pending {
                 why.push("changes on disk are not in the folder yet".to_owned());
             }
+            if !files.refused.is_empty() {
+                why.push(format!(
+                    "{} changes on disk are refused",
+                    files.refused.len()
+                ));
+            }
         }
         if folder.waiting_for_content > 0 {
             why.push(format!("{} files on their way", folder.waiting_for_content));
@@ -1288,7 +1294,10 @@ fn bytes(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::api::types::FilesStatus;
 
     #[test]
     fn sizes_are_shown_as_people_read_them() {
@@ -1320,6 +1329,44 @@ mod tests {
             removed_line("notes", &removed),
             "Removed alice-codex (alice) 0123456789ab from notes: none of its changes count; posted \
              in the channel; it counts once the members read it.\n"
+        );
+    }
+
+    #[test]
+    fn a_refused_change_is_why_a_folder_is_not_in_sync() {
+        let mut refused = BTreeMap::new();
+        refused.insert("a.md".to_owned(), "this device is a reader".to_owned());
+        let folder = FolderStatus {
+            id: "0123456789abcdef".into(),
+            name: "notes".into(),
+            path: None,
+            channel: None,
+            role: "reader".into(),
+            members: Vec::new(),
+            ops: 3,
+            held: 0,
+            waiting_for_content: 0,
+            waiting_for_history: 0,
+            bad: BTreeMap::new(),
+            conflicts: Vec::new(),
+            held_files: Vec::new(),
+            kept_out: Vec::new(),
+            stored: None,
+            shared_with: 1,
+            in_sync: false,
+            files: Some(FilesStatus {
+                ready: true,
+                refused,
+                ..FilesStatus::default()
+            }),
+            channel_error: None,
+            leases: Vec::new(),
+            lease_error: None,
+        };
+        let text = folder_status(&folder);
+        assert!(
+            text.contains("NOT in sync: 1 changes on disk are refused\n"),
+            "{text}"
         );
     }
 

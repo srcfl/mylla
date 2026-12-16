@@ -131,7 +131,8 @@ pub struct FolderStatus {
     /// How many connected devices have all ops of this one. Their content may still be on its way.
     pub shared_with: usize,
     /// Whether nothing waits: all that others changed is here, every change on disk is in the
-    /// folder, and another device has every change from here, or no other device is a member yet.
+    /// folder, none refused, and another device has every change from here, or no other device is
+    /// a member yet.
     /// That device may still be fetching the content of the latest ones.
     pub in_sync: bool,
     pub files: Option<FilesStatus>,
