@@ -1953,8 +1953,13 @@ mod tests {
             .unwrap();
         until("removed", || !root.join(&temp).exists()).await;
         assert_eq!(fs::read_to_string(root.join("a.md")).unwrap(), "two\n");
-        let files = folder.view(|engine| engine.files().clone()).await.unwrap();
-        assert!(files.swaps.is_empty());
+        // The swap is noted as done right after its file goes.
+        let start = Instant::now();
+        let has_swaps = || folder.view(|engine| !engine.files().swaps.is_empty());
+        while has_swaps().await.unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(30), "never done");
+            sleep(Duration::from_millis(5)).await;
+        }
         // Nothing was new.
         assert_eq!(ops(&folder).await, 2);
 
