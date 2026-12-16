@@ -6,6 +6,7 @@
 
 mod channel;
 mod keys;
+mod leases;
 mod members;
 mod ops;
 mod pairing;
@@ -176,6 +177,8 @@ struct Open {
     records: Mutex<records::Records>,
     /// Held while invitations are taken, so that two takes do not miss each other's.
     taking: tokio::sync::Mutex<()>,
+    /// What Myllra last said about the leases on its files.
+    leases: Mutex<leases::Known>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -485,6 +488,7 @@ impl Daemon {
             channel_error: Mutex::default(),
             records: Mutex::default(),
             taking: tokio::sync::Mutex::default(),
+            leases: Mutex::default(),
         });
         if let Some(path) = meta.path.as_ref().filter(|_| !self.0.seed) {
             match Mount::open(&open.folder, path, MountOptions::default()).await {
@@ -980,6 +984,10 @@ impl Daemon {
             files.ready && !files.waiting && !files.pending && files.stopped.is_none()
         });
         let meta = open.meta();
+        let (leases, lease_error) = match self.leases_of(open).await {
+            Ok(leases) => (leases, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
         Ok(FolderStatus {
             id: open.id().to_string(),
             name: open.genesis.name.clone(),
@@ -1005,6 +1013,8 @@ impl Daemon {
             shared_with: shared,
             files,
             channel_error: lock(&open.channel_error).clone(),
+            leases,
+            lease_error,
         })
     }
 }

@@ -32,10 +32,10 @@ use tokio_util::sync::CancellationToken;
 
 pub use self::client::{Client, ClientError};
 use self::types::{
-    BlameRequest, CeremonyRequest, DiffRequest, ErrorBody, ErrorReply, JoinRequest,
+    BlameRequest, CeremonyRequest, DiffRequest, ErrorBody, ErrorReply, JoinRequest, LeaseRequest,
     PairAcceptRequest, PairAnswerRequest, PairNextRequest, PairOfferRequest, PurgeRequest,
-    ReadRequest, RegisterRequest, RemoveRequest, RestoreRequest, ShareRequest, Target,
-    WriteRequest,
+    ReadRequest, RegisterRequest, ReleaseRequest, RemoveRequest, RestoreRequest, ShareRequest,
+    Target, WriteRequest,
 };
 use crate::daemon::{ApiError, Daemon};
 
@@ -81,6 +81,8 @@ pub fn router(daemon: Daemon, stop: CancellationToken) -> Router {
         .route("/v0/why", post(why))
         .route("/v0/diff", post(diff))
         .route("/v0/blame", post(blame))
+        .route("/v0/lease", post(lease))
+        .route("/v0/lease/release", post(release))
         .route("/v0/watch", get(watch))
         .route("/v0/passkey/register", post(register_passkey))
         .route("/v0/passkey/login", post(login_passkey))
@@ -209,6 +211,20 @@ async fn blame(
     Json(r): Json<BlameRequest>,
 ) -> Reply<types::BlameReply> {
     Ok(Json(daemon.blame(r).await?))
+}
+
+async fn lease(
+    State(daemon): State<Daemon>,
+    Json(r): Json<LeaseRequest>,
+) -> Reply<types::LeaseReply> {
+    Ok(Json(daemon.lease(r).await?))
+}
+
+async fn release(
+    State(daemon): State<Daemon>,
+    Json(r): Json<ReleaseRequest>,
+) -> Reply<types::ReleaseReply> {
+    Ok(Json(daemon.release(r).await?))
 }
 
 /// How long a call waits for a ceremony to end. The client asks again.

@@ -1,14 +1,15 @@
 //! Channels in a directory instead of a Myllra server: for tests, and for trying Mylla on one
 //! machine.
 //!
-//! Each channel is a file of JSON lines. Nothing checks who posts: anyone who can write to the
-//! directory can post as anyone. So this is never for real use.
+//! Each channel is a file of JSON lines, and the leases are in `leases.json`. Nothing checks who
+//! posts: anyone who can write to the directory can post as anyone. So this is never for real use.
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -16,11 +17,13 @@ use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use tokio::task::spawn_blocking;
 
-use super::{Identity, MAX_POST, Message, MsgId, Myllra, MyllraError};
-use crate::{secret, ticket::is_channel};
+use super::{Identity, Lease, Leased, MAX_POST, Message, MsgId, Myllra, MyllraError};
+use crate::{secret, ticket::is_channel, time::now_ms};
 
 /// How many messages a read gives at most, as Myllra does.
 const PAGE: usize = 100;
+/// The file with the leases. It is not the file of a channel, whose names end in `.jsonl`.
+const LEASES: &str = "leases.json";
 
 #[derive(Clone)]
 pub struct Local {
@@ -56,6 +59,62 @@ impl Local {
             return Err(MyllraError::NotFound);
         }
         Ok(self.dir.join(format!("{channel}.jsonl")))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct KeptLease {
+    resource: String,
+    agent: String,
+    person: String,
+    note: String,
+    expires_ms: i64,
+}
+
+impl KeptLease {
+    fn lease(&self) -> Lease {
+        Lease {
+            resource: self.resource.clone(),
+            holder: Identity {
+                agent: self.agent.clone(),
+                person: self.person.clone(),
+            },
+            note: self.note.clone(),
+            expires_ms: Some(self.expires_ms),
+        }
+    }
+}
+
+impl Local {
+    /// Changes the leases that are held now, under a lock, and keeps what `change` leaves.
+    async fn with_leases<T: Send + 'static>(
+        &self,
+        change: impl FnOnce(&mut Vec<KeptLease>) -> Result<T, MyllraError> + Send + 'static,
+    ) -> Result<T, MyllraError> {
+        let path = self.dir.join(LEASES);
+        let changed = move || {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .map_err(io)?;
+            flock(&file, FlockOperation::LockExclusive).map_err(|e| io(e.into()))?;
+            let mut text = String::new();
+            file.read_to_string(&mut text).map_err(io)?;
+            let mut leases: Vec<KeptLease> = serde_json::from_str(&text).unwrap_or_default();
+            let now = now_ms();
+            leases.retain(|lease| lease.expires_ms > now);
+            let result = change(&mut leases)?;
+            let text = serde_json::to_vec(&leases).map_err(|e| io(e.into()))?;
+            file.set_len(0).map_err(io)?;
+            file.rewind().map_err(io)?;
+            file.write_all(&text).map_err(io)?;
+            Ok(result)
+        };
+        spawn_blocking(changed).await.map_err(|e| io(e.into()))?
     }
 }
 
@@ -144,6 +203,65 @@ impl Myllra for Local {
         };
         spawn_blocking(read).await.map_err(|e| io(e.into()))?
     }
+
+    async fn lease(
+        &self,
+        resource: &str,
+        note: &str,
+        ttl: Duration,
+    ) -> Result<Leased, MyllraError> {
+        if let Some(shape) = secret::first_shape(note) {
+            return Err(MyllraError::SecretInText(shape.into()));
+        }
+        let ttl = i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX);
+        let taken = KeptLease {
+            resource: resource.into(),
+            agent: self.me.agent.clone(),
+            person: self.me.person.clone(),
+            note: note.into(),
+            expires_ms: now_ms().saturating_add(ttl),
+        };
+        self.with_leases(move |leases| {
+            match leases
+                .iter_mut()
+                .find(|lease| lease.resource == taken.resource)
+            {
+                Some(held) if held.agent != taken.agent => {
+                    return Ok(Leased::Held(Some(held.lease())));
+                }
+                Some(mine) => *mine = taken.clone(),
+                None => leases.push(taken.clone()),
+            }
+            Ok(Leased::Taken(taken.lease()))
+        })
+        .await
+    }
+
+    async fn release(&self, resource: &str) -> Result<bool, MyllraError> {
+        let (resource, me) = (resource.to_owned(), self.me.agent.clone());
+        self.with_leases(move |leases| {
+            let Some(at) = leases.iter().position(|lease| lease.resource == resource) else {
+                return Ok(false);
+            };
+            if leases[at].agent != me {
+                return Err(MyllraError::Forbidden);
+            }
+            leases.remove(at);
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn leases(&self, prefix: &str) -> Result<Vec<Lease>, MyllraError> {
+        let prefix = prefix.to_owned();
+        self.with_leases(move |leases| {
+            let held = leases
+                .iter()
+                .filter(|lease| lease.resource.starts_with(&prefix));
+            Ok(held.map(KeptLease::lease).collect())
+        })
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -180,6 +298,52 @@ mod tests {
         let secret = "ghp_abcdefghijklmnopqrstu";
         assert!(matches!(
             a.post("hw", secret, "z").await,
+            Err(MyllraError::SecretInText(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_lease_is_one_agents_until_it_runs_out_or_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Local::new(dir.path(), me("a")).unwrap();
+        let b = Local::new(dir.path(), me("b")).unwrap();
+        let long = Duration::from_secs(600);
+        let taken = a.lease("mylla:n/x.md", "rewriting", long).await.unwrap();
+        assert!(
+            matches!(&taken, Leased::Taken(lease) if lease.holder == me("a")),
+            "{taken:?}"
+        );
+        let held = b.lease("mylla:n/x.md", "mine", long).await.unwrap();
+        assert!(
+            matches!(&held, Leased::Held(Some(lease)) if lease.note == "rewriting"),
+            "{held:?}"
+        );
+        // The holder renews it.
+        let renewed = a.lease("mylla:n/x.md", "still", long).await.unwrap();
+        assert!(
+            matches!(&renewed, Leased::Taken(lease) if lease.note == "still"),
+            "{renewed:?}"
+        );
+        let listed = b.leases("mylla:n/").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(b.leases("mylla:m/").await.unwrap().is_empty());
+        assert!(matches!(
+            b.release("mylla:n/x.md").await,
+            Err(MyllraError::Forbidden)
+        ));
+        assert!(a.release("mylla:n/x.md").await.unwrap());
+        assert!(!a.release("mylla:n/x.md").await.unwrap());
+
+        // One that ran out is nobody's.
+        a.lease("mylla:n/y.md", "", Duration::from_millis(1))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let taken = b.lease("mylla:n/y.md", "", long).await.unwrap();
+        assert!(matches!(&taken, Leased::Taken(_)), "{taken:?}");
+        let secret = "ghp_abcdefghijklmnopqrstu";
+        assert!(matches!(
+            a.lease("mylla:n/z.md", secret, long).await,
             Err(MyllraError::SecretInText(_))
         ));
     }

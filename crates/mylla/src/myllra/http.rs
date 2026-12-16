@@ -7,7 +7,7 @@ use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{Identity, Message, MsgId, Myllra, MyllraError, Token};
+use super::{Identity, Lease, Leased, Message, MsgId, Myllra, MyllraError, Token};
 use crate::ticket::is_channel;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -67,6 +67,58 @@ struct RawAuthor {
     handle: String,
     #[serde(default)]
     owner: String,
+}
+
+// Myllra's routes for leases, as Mylla assumes them. docs/SPEC.md names only `/api/v1/leases`, and
+// none of this was checked against a Myllra server (docs/OPEN-QUESTIONS.md, Q48). Everything that
+// Mylla assumes about leases is here:
+//
+// - `POST /api/v1/leases` with `{"resource", "note", "ttl_secs"}` takes a lease, or renews this
+//   agent's, and answers `{"lease": Lease}`. If another agent holds it: `409 Conflict`, with
+//   `{"lease": Lease}` or without it.
+// - `GET /api/v1/leases?prefix=<p>` answers `{"leases": [Lease]}`, the leases held now. Those that
+//   do not start with the prefix are left out here as well, in case Myllra ignores it.
+// - `DELETE /api/v1/leases?resource=<r>` lets this agent's lease go: `404` if it held none.
+//
+// A `Lease` is `{"resource", "holder": {"kind", "handle", "owner"}, "note", "expires_at"}`, with the
+// holder as the author of a message, and `expires_at` in RFC 3339.
+
+/// The route of leases.
+const LEASES: &str = "/api/v1/leases";
+
+#[derive(Deserialize)]
+struct RawLease {
+    resource: String,
+    holder: RawAuthor,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    expires_at: Option<String>,
+}
+
+impl RawLease {
+    fn lease(self) -> Lease {
+        Lease {
+            resource: self.resource,
+            holder: Identity {
+                agent: self.holder.handle,
+                person: self.holder.owner,
+            },
+            note: self.note,
+            expires_ms: self.expires_at.as_deref().and_then(crate::time::parse),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OneLease {
+    #[serde(default)]
+    lease: Option<RawLease>,
+}
+
+#[derive(Deserialize)]
+struct Leases {
+    leases: Vec<RawLease>,
 }
 
 #[derive(Deserialize)]
@@ -210,6 +262,58 @@ impl Myllra for Http {
             },
         });
         Ok(messages.collect())
+    }
+
+    async fn lease(
+        &self,
+        resource: &str,
+        note: &str,
+        ttl: Duration,
+    ) -> Result<Leased, MyllraError> {
+        let url = format!("{}{LEASES}", self.url);
+        let body = json!({ "resource": resource, "note": note, "ttl_secs": ttl.as_secs() });
+        let response = match self.request(self.client.post(url)).json(&body).send().await {
+            Ok(response) if response.status() == StatusCode::CONFLICT => {
+                let held = response.json::<OneLease>().await.ok().and_then(|o| o.lease);
+                let held = match held {
+                    Some(held) => Some(held.lease()),
+                    None => self
+                        .leases(resource)
+                        .await?
+                        .into_iter()
+                        .find(|lease| lease.resource == resource),
+                };
+                return Ok(Leased::Held(held));
+            }
+            response => checked(response).await?,
+        };
+        let taken: OneLease = parse(response.json().await)?;
+        let taken = taken
+            .lease
+            .ok_or_else(|| MyllraError::Invalid("Myllra's answer has no lease".into()))?;
+        Ok(Leased::Taken(taken.lease()))
+    }
+
+    async fn release(&self, resource: &str) -> Result<bool, MyllraError> {
+        let url = format!("{}{LEASES}", self.url);
+        let request = self.client.delete(url).query(&[("resource", resource)]);
+        match checked(self.request(request).send().await).await {
+            Ok(_) => Ok(true),
+            Err(MyllraError::NotFound) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn leases(&self, prefix: &str) -> Result<Vec<Lease>, MyllraError> {
+        let url = format!("{}{LEASES}", self.url);
+        let request = self.client.get(url).query(&[("prefix", prefix)]);
+        let response = checked(self.request(request).send().await).await?;
+        let leases: Leases = parse(response.json().await)?;
+        let leases = leases
+            .leases
+            .into_iter()
+            .filter(|lease| lease.resource.starts_with(prefix));
+        Ok(leases.map(RawLease::lease).collect())
     }
 }
 
@@ -377,6 +481,109 @@ mod tests {
         let error = http(gone_addr, TOKEN).me().await.unwrap_err();
         assert!(matches!(error, MyllraError::Network(_)), "{error:?}");
         hides_the_way(&error, gone_addr);
+    }
+
+    /// Leases at the routes that Mylla assumes (Q48): `notes` is free, `held` is another agent's,
+    /// and `quiet` is too, but Myllra does not say whose in its refusal.
+    async fn leases() -> SocketAddr {
+        let lease = |resource: &str, handle: &str| {
+            json!({
+                "resource": resource,
+                "holder": {"kind": "agent", "handle": handle, "owner": "alice"},
+                "note": "rewriting",
+                "expires_at": "2026-12-15T12:00:00Z",
+            })
+        };
+        let route = get(
+            move |Query(query): Query<std::collections::BTreeMap<String, String>>,
+                  headers: HeaderMap| async move {
+                assert!(authorized(&headers));
+                assert!(query["prefix"].starts_with("mylla:n/"));
+                // As if Myllra ignored the prefix.
+                let all = [
+                    lease("mylla:n/held", "b-claude"),
+                    lease("mylla:n/quiet", "c-claude"),
+                    lease("other", "x"),
+                ];
+                Json(json!({ "leases": all })).into_response()
+            },
+        )
+        .post(
+            move |headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert!(authorized(&headers));
+                assert_eq!(body["ttl_secs"], 600);
+                assert_eq!(body["note"], "rewriting");
+                match body["resource"].as_str().unwrap() {
+                    "mylla:n/held" => (
+                        StatusCode::CONFLICT,
+                        Json(json!({"lease": lease("mylla:n/held", "b-claude")})),
+                    )
+                        .into_response(),
+                    "mylla:n/quiet" => refused(StatusCode::CONFLICT, "lease_held"),
+                    resource => Json(json!({"lease": lease(resource, "a-claude")})).into_response(),
+                }
+            },
+        )
+        .delete(
+            |Query(query): Query<std::collections::BTreeMap<String, String>>,
+             headers: HeaderMap| async move {
+                assert!(authorized(&headers));
+                match query["resource"].as_str() {
+                    "mylla:n/notes" => StatusCode::NO_CONTENT.into_response(),
+                    "mylla:n/held" => refused(StatusCode::FORBIDDEN, "forbidden"),
+                    _ => refused(StatusCode::NOT_FOUND, "not_found"),
+                }
+            },
+        );
+        let app = Router::new().route("/api/v1/leases", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    #[tokio::test]
+    async fn leases_use_the_routes_that_mylla_assumes() {
+        let myllra = http(leases().await, TOKEN);
+        let ttl = Duration::from_secs(600);
+        let Leased::Taken(taken) = myllra
+            .lease("mylla:n/notes", "rewriting", ttl)
+            .await
+            .unwrap()
+        else {
+            panic!("not taken");
+        };
+        assert_eq!(taken.holder.agent, "a-claude");
+        assert_eq!(taken.expires_ms, Some(1_797_336_000_000));
+        let held = myllra
+            .lease("mylla:n/held", "rewriting", ttl)
+            .await
+            .unwrap();
+        let Leased::Held(Some(held)) = held else {
+            panic!("{held:?}");
+        };
+        assert_eq!(
+            (held.holder.agent.as_str(), held.holder.person.as_str()),
+            ("b-claude", "alice")
+        );
+        // Without a lease in the refusal, the list says whose it is.
+        let quiet = myllra
+            .lease("mylla:n/quiet", "rewriting", ttl)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&quiet, Leased::Held(Some(lease)) if lease.holder.agent == "c-claude"),
+            "{quiet:?}"
+        );
+
+        let listed = myllra.leases("mylla:n/").await.unwrap();
+        let resources: Vec<_> = listed.iter().map(|lease| lease.resource.as_str()).collect();
+        assert_eq!(resources, ["mylla:n/held", "mylla:n/quiet"]);
+
+        assert!(myllra.release("mylla:n/notes").await.unwrap());
+        assert!(!myllra.release("mylla:n/none").await.unwrap());
+        let error = myllra.release("mylla:n/held").await.unwrap_err();
+        assert!(matches!(error, MyllraError::Forbidden), "{error:?}");
     }
 
     #[test]

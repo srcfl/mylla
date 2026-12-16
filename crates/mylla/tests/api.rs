@@ -11,8 +11,8 @@ use mylla::{
     api::{
         self, Client,
         types::{
-            BlameRequest, Caller, DiffRequest, JoinRequest, Outcome, PurgeRequest, ReadRequest,
-            RestoreRequest, ShareRequest, Target, WriteRequest,
+            BlameRequest, Caller, DiffRequest, JoinRequest, LeaseRequest, Outcome, PurgeRequest,
+            ReadRequest, ReleaseRequest, RestoreRequest, ShareRequest, Target, WriteRequest,
         },
     },
     daemon::{Daemon, Options, SOCKET},
@@ -1454,6 +1454,118 @@ async fn history_is_one_command_away() {
     assert!(content(&a.client, "api.md").await.is_none());
     let log = a.client.log(&target("api.md")).await.unwrap();
     assert_eq!(log.entries[0].kind, "delete");
+    a.stop().await;
+}
+
+fn lease(path: &str, note: Option<&str>) -> LeaseRequest {
+    LeaseRequest {
+        target: target(path),
+        caller: caller("s"),
+        note: note.map(Into::into),
+        ttl_secs: None,
+    }
+}
+
+fn release(path: &str) -> ReleaseRequest {
+    ReleaseRequest {
+        target: target(path),
+        caller: caller("s"),
+    }
+}
+
+/// Spec story S2: an agent takes a lease before a long rewrite. Another agent sees it when it reads
+/// the file or asks for the status, and cannot take it. Leases only advise: its write still works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_tells_other_agents_to_hold_off() {
+    let channels = tempdir();
+    let a = Device::start("alice", Some(channels.path())).await;
+    let b = Device::start("bob", Some(channels.path())).await;
+    let join = JoinRequest {
+        ticket: a.share(Some("team")).await,
+        path: Some(b.files.display().to_string()),
+        existing: false,
+    };
+    b.client.join(&join).await.unwrap();
+    a.client
+        .write(&write("api.md", "one\n", "s"))
+        .await
+        .unwrap();
+
+    let taken = a
+        .client
+        .lease(&lease("api.md", Some("rewriting")))
+        .await
+        .unwrap();
+    assert!(taken.taken);
+    assert_eq!(taken.resource, "mylla:files/api.md");
+    let mine = taken.lease.unwrap();
+    assert!(mine.mine && mine.agent == "alice-claude", "{mine:?}");
+    assert!(mine.expires_ms.is_some());
+
+    until("bob reads the file and sees alice's lease", || async {
+        let read = b.client.read(&read("api.md", "s")).await;
+        let lease = read.ok().and_then(|read| read.lease);
+        lease.is_some_and(|l| l.agent == "alice-claude" && !l.mine && l.note == "rewriting")
+    })
+    .await;
+    let status = b.status_of_folder().await;
+    let leased: Vec<_> = status
+        .leases
+        .iter()
+        .map(|l| (l.path.as_str(), l.mine))
+        .collect();
+    assert_eq!(leased, [("api.md", false)]);
+    assert_eq!(status.lease_error, None);
+    let held = b.client.lease(&lease("api.md", None)).await.unwrap();
+    assert!(!held.taken);
+    assert_eq!(held.lease.unwrap().agent, "alice-claude");
+    let written = b.client.write(&write("api.md", "one\nbob\n", "s")).await;
+    assert_eq!(written.unwrap().outcome, Outcome::Written);
+
+    // Only the holder lets it go.
+    let error = b.client.release(&release("api.md")).await.unwrap_err();
+    assert_eq!(error.code(), "forbidden");
+    assert!(a.client.release(&release("api.md")).await.unwrap().released);
+    assert!(!a.client.release(&release("api.md")).await.unwrap().released);
+    assert!(b.client.lease(&lease("api.md", None)).await.unwrap().taken);
+
+    // A file that is not there yet can be leased, with a note that is not a secret.
+    assert!(
+        a.client
+            .lease(&lease("new/plan.md", None))
+            .await
+            .unwrap()
+            .taken
+    );
+    let secret = lease("x.md", Some("ghp_abcdefghijklmnopqrstu"));
+    let error = a.client.lease(&secret).await.unwrap_err();
+    assert_eq!(error.code(), "secret_in_text");
+    let mut forever = lease("x.md", None);
+    forever.ttl_secs = Some(0);
+    assert_eq!(
+        a.client.lease(&forever).await.unwrap_err().code(),
+        "invalid"
+    );
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_myllra_there_are_no_leases() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    a.client
+        .write(&write("api.md", "one\n", "s"))
+        .await
+        .unwrap();
+    let error = a.client.lease(&lease("api.md", None)).await.unwrap_err();
+    assert_eq!(error.code(), "unavailable");
+    assert_eq!(
+        a.client.read(&read("api.md", "s")).await.unwrap().lease,
+        None
+    );
+    let status = a.status_of_folder().await;
+    assert!(status.leases.is_empty() && status.lease_error.is_none());
     a.stop().await;
 }
 

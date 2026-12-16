@@ -103,7 +103,10 @@ impl Reads {
 
 /// Refuses text that looks like a secret (spec §4.7). The scan looks at every byte, so it runs
 /// off the async workers.
-async fn refuse_secrets(content: Option<Bytes>, notes: Vec<String>) -> Result<(), ApiError> {
+pub(super) async fn refuse_secrets(
+    content: Option<Bytes>,
+    notes: Vec<String>,
+) -> Result<(), ApiError> {
     let scan = move || {
         let content = content.as_deref().map(String::from_utf8_lossy);
         let texts = content.iter().map(AsRef::as_ref);
@@ -511,6 +514,9 @@ impl Daemon {
             Ok(text) => (Encoding::Utf8, text),
             Err(_) => (Encoding::Base64, BASE64.encode(&bytes)),
         };
+        // Who holds a lease on it, as far as Myllra says in time. A read goes on without that.
+        let leases = self.leases_of(&open).await.unwrap_or_default();
+        let lease = leases.into_iter().find(|lease| lease.path == name.as_str());
         Ok(ReadReply {
             path: name.as_str().to_owned(),
             size: shown.content.size,
@@ -519,6 +525,7 @@ impl Daemon {
             content,
             base: hex_versions(&shown.versions),
             conflict_of: (shown.path != name).then(|| shown.path.as_str().to_owned()),
+            lease,
         })
     }
 

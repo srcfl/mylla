@@ -21,14 +21,16 @@ use crate::{
         self, Client,
         mcp::Mcp,
         types::{
-            BlameRequest, Caller, CeremonyReply, DiffRequest, FolderStatus, JoinRequest, LogEntry,
-            MemberRemoveRequest, Outcome, PairAcceptRequest, PairOfferRequest, PurgeRequest,
-            RemoveRequest, Removed, RestoreRequest, ShareRequest, Target,
+            BlameRequest, Caller, CeremonyReply, DiffRequest, FolderStatus, JoinRequest, LeaseInfo,
+            LeaseRequest, LogEntry, MemberRemoveRequest, Outcome, PairAcceptRequest,
+            PairOfferRequest, PurgeRequest, ReleaseRequest, RemoveRequest, Removed, RestoreRequest,
+            ShareRequest, Target,
         },
     },
     config,
     daemon::{Daemon, Options, SOCKET},
     text::shown,
+    time::shown as time,
 };
 
 #[derive(Parser)]
@@ -133,6 +135,23 @@ enum Command {
         /// Purge even if the reason looks like it has a secret in it.
         #[arg(long)]
         force: bool,
+    },
+    /// Takes an advisory lease on a file in Myllra, so that other agents hold off while you change
+    /// it: `mylla lease notes.md --note "rewriting"`. Running it again renews it. A write without a
+    /// lease still works, and nothing is lost either way.
+    Lease {
+        path: String,
+        /// What others see, such as what you are doing.
+        #[arg(long)]
+        note: Option<String>,
+        /// How long it lasts unless renewed, such as 90s, 10m or 2h. 10 minutes without it.
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Let your lease on the file go instead.
+        #[arg(long, conflicts_with_all = ["note", "ttl"])]
+        release: bool,
+        #[arg(long)]
+        folder: Option<String>,
     },
     /// Who changed a file last, and why.
     Why {
@@ -401,6 +420,54 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     text.push_str(&log_line(entry));
                 }
                 text
+            })
+        }
+        Command::Lease {
+            path,
+            note,
+            ttl,
+            release,
+            folder,
+        } => {
+            let (target, caller, client) = (target(folder, &path)?, cli_caller(), client()?);
+            if release {
+                let reply = client.release(&ReleaseRequest { target, caller }).await?;
+                return print.out(&reply, || match reply.released {
+                    true => format!("Released the lease on {}.\n", shown(&reply.path)),
+                    false => format!("This agent held no lease on {}.\n", shown(&reply.path)),
+                });
+            }
+            let ttl_secs = match ttl {
+                Some(ttl) => {
+                    let ttl = crate::time::parse_duration(&ttl);
+                    Some(
+                        ttl.context("say how long, such as 90s, 10m or 2h")?
+                            .as_secs(),
+                    )
+                }
+                None => None,
+            };
+            let request = LeaseRequest {
+                target,
+                caller,
+                note,
+                ttl_secs,
+            };
+            let reply = client.lease(&request).await?;
+            if !reply.taken {
+                if print.json {
+                    print.out(&reply, String::new)?;
+                }
+                match &reply.lease {
+                    Some(lease) => {
+                        bail!("{} holds a lease on {}", holder(lease), lease_line(lease))
+                    }
+                    None => bail!("another agent holds a lease on {}", shown(&reply.path)),
+                }
+            }
+            print.out(&reply, || match &reply.lease {
+                Some(lease) => format!("Leased {}.\n", lease_line(lease)),
+                None => format!("Leased {}.\n", shown(&reply.path)),
             })
         }
         Command::Why { path, folder } => {
@@ -847,6 +914,24 @@ fn removed_line(folder: &str, removed: &Removed) -> String {
     )
 }
 
+/// Who holds a lease.
+fn holder(lease: &LeaseInfo) -> String {
+    format!("{} ({})", name(&lease.agent), name(&lease.person))
+}
+
+/// A lease: the file, until when, and the note.
+fn lease_line(lease: &LeaseInfo) -> String {
+    let until = lease.expires_ms.map(|ms| format!(" until {}", time(ms)));
+    let note = Some(lease.note.as_str()).filter(|note| !note.is_empty());
+    let note = note.map(|note| format!(": \"{}\"", shown(note)));
+    format!(
+        "{}{}{}",
+        shown(&lease.path),
+        until.unwrap_or_default(),
+        note.unwrap_or_default()
+    )
+}
+
 fn short(id: &str) -> &str {
     &id[..id.len().min(12)]
 }
@@ -1018,6 +1103,16 @@ fn folder_status(folder: &FolderStatus) -> String {
     if let Some(error) = &folder.channel_error {
         text.push_str(&format!("  channel: {}\n", shown(error)));
     }
+    for lease in &folder.leases {
+        let whose = match lease.mine {
+            true => "this agent".to_owned(),
+            false => holder(lease),
+        };
+        text.push_str(&format!("  leased by {whose}: {}\n", lease_line(lease)));
+    }
+    if let Some(error) = &folder.lease_error {
+        text.push_str(&format!("  leases: {}\n", shown(error)));
+    }
     if let Some(files) = &folder.files {
         if let Some(stopped) = &files.stopped {
             text.push_str(&format!(
@@ -1069,39 +1164,9 @@ fn bytes(n: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
-/// UTC, to the second.
-fn time(wall_ms: i64) -> String {
-    let secs = wall_ms.div_euclid(1000);
-    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Howard Hinnant's days-to-civil.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z",
-        rest / 3600,
-        rest % 3600 / 60,
-        rest % 60
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn times_are_utc() {
-        assert_eq!(time(0), "1970-01-01 00:00:00Z");
-        assert_eq!(time(1_765_800_000_000), "2025-12-15 12:00:00Z");
-        assert_eq!(time(951_782_400_000), "2000-02-29 00:00:00Z");
-        assert_eq!(time(-1000), "1969-12-31 23:59:59Z");
-    }
 
     #[test]
     fn sizes_are_shown_as_people_read_them() {

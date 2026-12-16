@@ -1,14 +1,14 @@
 //! Myllra: who we are, and the channel that says who the members of a folder are (spec §4.6, §5.3).
 //!
-//! Only routes that Myllra has today are used: `GET /api/v1/me`, and posting and reading messages in
-//! a channel. Nothing in Myllra's core changes.
+//! Only routes that Myllra has today are used: `GET /api/v1/me`, posting and reading messages in a
+//! channel, and advisory leases (`/api/v1/leases`). Nothing in Myllra's core changes.
 
 pub(crate) mod http;
 mod local;
 pub mod record;
 pub mod summary;
 
-use std::{env, fmt, path::PathBuf};
+use std::{env, fmt, path::PathBuf, time::Duration};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -37,6 +37,27 @@ pub struct Message {
     /// `None` if a hook or something else than an agent wrote it.
     pub author: Option<Identity>,
     pub text: String,
+}
+
+/// An advisory lease in Myllra on a resource, such as `mylla:notes/plan.md` for a file of a folder
+/// (spec §3, story S2). Nothing stops a write without it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub resource: String,
+    /// The agent that holds it, and its person.
+    pub holder: Identity,
+    pub note: String,
+    /// When it runs out, in milliseconds since 1970, if Myllra says.
+    pub expires_ms: Option<i64>,
+}
+
+/// What came of asking for a lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Leased {
+    /// This agent holds it, until it runs out or is let go. Asking again renews it.
+    Taken(Lease),
+    /// Another agent holds it: this one, if Myllra says.
+    Held(Option<Lease>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -80,6 +101,33 @@ pub trait Myllra: Send + Sync + 'static {
     /// The next messages of a channel after `after`, oldest first. An empty list means that there
     /// are no more for now.
     async fn read(&self, channel: &str, after: Option<MsgId>) -> Result<Vec<Message>, MyllraError>;
+
+    /// Takes a lease on `resource` for `ttl`, or renews this agent's.
+    async fn lease(
+        &self,
+        resource: &str,
+        note: &str,
+        ttl: Duration,
+    ) -> Result<Leased, MyllraError> {
+        let _ = (resource, note, ttl);
+        Err(no_leases())
+    }
+
+    /// Lets this agent's lease on `resource` go. `false` if it held none.
+    async fn release(&self, resource: &str) -> Result<bool, MyllraError> {
+        let _ = resource;
+        Err(no_leases())
+    }
+
+    /// The leases that are held now on resources that start with `prefix`.
+    async fn leases(&self, prefix: &str) -> Result<Vec<Lease>, MyllraError> {
+        let _ = prefix;
+        Err(no_leases())
+    }
+}
+
+fn no_leases() -> MyllraError {
+    MyllraError::Invalid("this Myllra has no leases".into())
 }
 
 /// A key or token for Myllra. It is never shown, nor written anywhere by Mylla.

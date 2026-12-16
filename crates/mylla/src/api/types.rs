@@ -137,6 +137,12 @@ pub struct FolderStatus {
     pub files: Option<FilesStatus>,
     /// What went wrong with the channel, if anything.
     pub channel_error: Option<String>,
+    /// The advisory leases that agents hold on the folder's files now, in Myllra.
+    #[serde(default)]
+    pub leases: Vec<LeaseInfo>,
+    /// Why Myllra did not say which leases are held, if it did not.
+    #[serde(default)]
+    pub lease_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +213,66 @@ pub struct ReadReply {
     /// The versions that the file shows. A write from the same session builds on them.
     pub base: Vec<String>,
     pub conflict_of: Option<String>,
+    /// The advisory lease on the file, if an agent holds one. Another agent's means that it is
+    /// changing the file: hold off if you can.
+    #[serde(default)]
+    pub lease: Option<LeaseInfo>,
+}
+
+/// An advisory lease in Myllra on a file of a folder (spec §4.4). Nothing stops a write without
+/// it, and nothing is lost either way.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseInfo {
+    pub path: String,
+    pub agent: String,
+    pub person: String,
+    pub note: String,
+    /// When it runs out, in milliseconds since 1970, if Myllra says.
+    pub expires_ms: Option<i64>,
+    /// Whether the agent that this daemon writes as holds it. Leases are an agent's, so every
+    /// session of the agent sees its leases as its own.
+    pub mine: bool,
+}
+
+/// Takes an advisory lease on a file, or renews this agent's. The file need not be there yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseRequest {
+    #[serde(flatten)]
+    pub target: Target,
+    #[serde(flatten)]
+    pub caller: Caller,
+    /// What others see, such as what you are doing.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// How long it lasts, unless it is renewed or let go. 10 minutes without it.
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseReply {
+    pub path: String,
+    /// The name of the lease in Myllra.
+    pub resource: String,
+    /// Whether this agent holds it now. If not, `lease` says who does, if Myllra says.
+    pub taken: bool,
+    pub lease: Option<LeaseInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseRequest {
+    #[serde(flatten)]
+    pub target: Target,
+    #[serde(flatten)]
+    pub caller: Caller,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseReply {
+    pub path: String,
+    pub resource: String,
+    /// `false` if this agent held no lease on the file.
+    pub released: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

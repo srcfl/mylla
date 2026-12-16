@@ -8,11 +8,12 @@ use tokio::time::{Instant, timeout_at};
 
 use super::types::{
     BlameReply, BlameRequest, CeremonyOutcome, CeremonyReply, CeremonyRequest, DiffReply,
-    DiffRequest, ErrorReply, JoinReply, JoinRequest, ListReply, LogEntry, LogReply,
-    MemberRemoveReply, MemberRemoveRequest, PairAcceptReply, PairAcceptRequest, PairAnswerRequest,
-    PairNextRequest, PairOfferReply, PairOfferRequest, PairState, PasskeyInfo, PasskeyList,
-    PurgeReply, PurgeRequest, ReadReply, ReadRequest, RegisterRequest, RemoveRequest,
-    RestoreRequest, ShareReply, ShareRequest, Status, Target, WriteReply, WriteRequest,
+    DiffRequest, ErrorReply, JoinReply, JoinRequest, LeaseReply, LeaseRequest, ListReply, LogEntry,
+    LogReply, MemberRemoveReply, MemberRemoveRequest, PairAcceptReply, PairAcceptRequest,
+    PairAnswerRequest, PairNextRequest, PairOfferReply, PairOfferRequest, PairState, PasskeyInfo,
+    PasskeyList, PurgeReply, PurgeRequest, ReadReply, ReadRequest, RegisterRequest, ReleaseReply,
+    ReleaseRequest, RemoveRequest, RestoreRequest, ShareReply, ShareRequest, Status, Target,
+    WriteReply, WriteRequest,
 };
 
 /// The host name in the URLs. The socket decides where they go.
@@ -148,6 +149,14 @@ impl Client {
 
     pub async fn blame(&self, request: &BlameRequest) -> Result<BlameReply, ClientError> {
         self.post("blame", request).await
+    }
+
+    pub async fn lease(&self, request: &LeaseRequest) -> Result<LeaseReply, ClientError> {
+        self.post("lease", request).await
+    }
+
+    pub async fn release(&self, request: &ReleaseRequest) -> Result<ReleaseReply, ClientError> {
+        self.post("lease/release", request).await
     }
 
     pub async fn register_passkey(&self, label: &str) -> Result<CeremonyReply, ClientError> {
