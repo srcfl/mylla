@@ -72,13 +72,15 @@ struct Peer {
     /// Blobs that only purged content has, as of the last collection. The store does not send them.
     /// It forgets this when it stops.
     refused: BTreeSet<Hash>,
+    /// The trees of purged content, as of the last collection. It forgets this when it stops.
+    purged: BTreeSet<Hash>,
     /// Content that was imported, and when, since the start. A collection keeps it for a while.
     pins: Vec<(u64, Content)>,
     /// How many purges the engine knew of the last time we looked.
     purges: usize,
-    /// Whether a blob that it refused was stored again, for a file that stays, or as a file that
-    /// shows purged content was read. Then a collection comes soon, which works out again what to
-    /// refuse (`Gc::storing`).
+    /// Whether a fetch found a blob here that it refused, or stored one, or an import of content
+    /// that is not purged stored one. Then a collection comes soon, which works out again what to
+    /// refuse (`Gc::fetched`, `Gc::imported_refused`).
     is_due: bool,
     backup: (Disk, BTreeSet<Hash>),
     /// Its files, which outlive a crash.
@@ -117,13 +119,15 @@ impl Peer {
             .all(|part| self.store.contains(&part.id()))
     }
 
-    /// Puts content in the store, as when a file is read or an API write comes.
+    /// Puts content in the store, as when a file is read or an API write comes. A file that shows
+    /// purged content is read again and again, and a collection would only find the same.
     fn import(&mut self, now: u64, content: &Content) {
         let ids = parts(content)
             .iter()
             .map(|part| part.id())
             .collect::<Vec<_>>();
-        self.is_due |= ids.iter().any(|id| self.refused.contains(id));
+        let is_refused = ids.iter().any(|id| self.refused.contains(id));
+        self.is_due |= is_refused && !self.purged.contains(&content.tree);
         self.store.extend(ids);
         self.pins.push((now, without_exec(content)));
     }
@@ -295,6 +299,7 @@ impl World {
                 engine: start(disk.clone(), key(n), file_system(n)),
                 store: BTreeSet::new(),
                 refused: BTreeSet::new(),
+                purged: BTreeSet::new(),
                 pins: Vec::new(),
                 purges: 0,
                 is_due: false,
@@ -630,14 +635,18 @@ impl World {
     }
 
     /// The next blobs of a walk that are not here, as `mylla::store::next_missing` finds them: it
-    /// goes into each node that is here, and past one that is not, at most `limit` times.
-    fn next_missing(&self, i: usize, walk: &mut Walk, limit: usize) -> Vec<Part> {
-        let store = &self.peers[i].store;
+    /// goes into each node that is here, and past one that is not, at most `limit` times. A blob
+    /// that is here and that the store refuses was purged with other content before this file's op
+    /// came, so a collection comes soon (`Gc::fetched`).
+    fn next_missing(&mut self, i: usize, walk: &mut Walk, limit: usize) -> Vec<Part> {
+        let peer = &mut self.peers[i];
         let (mut missing, mut places) = (Vec::new(), 0);
         while places < limit
             && let Some(part) = walk.next_part()
         {
-            match (part, store.contains(&part.id())) {
+            let is_here = peer.store.contains(&part.id());
+            peer.is_due |= is_here && peer.refused.contains(&part.id());
+            match (part, is_here) {
                 (Part::Node(id), true) => walk.enter(blob(id)).unwrap(),
                 (Part::Chunk(_), true) => {}
                 (part, false) => {
@@ -1278,6 +1287,7 @@ impl World {
         peer.told.clear();
         // What the store kept in memory.
         (peer.pins, peer.refused, peer.purges) = (Vec::new(), BTreeSet::new(), 0);
+        peer.purged.clear();
         peer.is_due = false;
         peer.starts += 1;
         self.recover(i);
@@ -1371,10 +1381,11 @@ impl World {
         peer.pins.retain(|(at, _)| now < at + PIN);
         let pinned = peer.pins.iter().map(|(_, content)| *content);
         let mut keep = peer.engine.kept();
-        keep.extend(pinned.filter(|content| !purged.contains(content)));
-        // What a head or a version that it keeps needs (spec §4.8), worked out from the ops.
+        // What a head or a version that it keeps needs (spec §4.8), worked out from the ops. The
+        // engine keeps it, not only a pin: those go after an hour, or at a restart.
         let needed = needed(state, peer.cutoff);
         assert!(needed.is_subset(&keep), "{:?}", needed.difference(&keep));
+        keep.extend(pinned.filter(|content| !purged.contains(content)));
         let live = mark(&peer.store, &keep);
         let mut gone = mark(&peer.store, &purged);
         let all = gone.len();
@@ -1383,6 +1394,7 @@ impl World {
         let before = peer.store.len();
         peer.store.retain(|id| live.contains(id));
         peer.refused = gone;
+        peer.purged = purged.iter().map(|content| content.tree).collect();
         let is_less = peer.store.len() < before;
         if is_shared {
             self.saw("a purge kept a shared blob");
@@ -1749,14 +1761,16 @@ impl World {
 impl World {
     /// After the last collection, no member has a blob that only purged content has. The daemon never
     /// writes it to disk either (`prepare`). A file on disk can still show it if it was there
-    /// before, and `check_files` says which may stay.
+    /// before, and `check_files` says which may stay. What may stay is worked out without any
+    /// purged content, so that this fails as well if the engine kept some and the collection with it.
     fn check_purged(&self, members: &[usize]) {
         for i in members {
             let peer = &self.peers[*i];
             let state = peer.state();
             let pinned = peer.pins.iter().map(|(_, content)| *content);
             let mut keep = peer.engine.kept();
-            keep.extend(pinned.filter(|content| !state.is_purged(content)));
+            keep.extend(pinned);
+            keep.retain(|content| !state.is_purged(content));
             let live = mark(&peer.store, &keep);
             for content in state.purged().keys() {
                 for part in parts(content).iter() {
@@ -1798,9 +1812,13 @@ impl World {
         }
         let tree = engine.state().tree();
         let version = |ids: &Vec<VersionId>| engine.state().version(&ids[0]).unwrap();
-        let mut contents = tree.values().map(|ids| version(ids).content.unwrap());
-        if !contents.all(|content| engine.has(&content)) {
-            return seen.push("content is gone");
+        // What no member can send cannot come (check 3), so the file at that name stays as it was,
+        // or away.
+        let lacks =
+            |(_, ids): &(&RelPath, &Vec<VersionId>)| !engine.has(&version(ids).content.unwrap());
+        let gone: BTreeSet<_> = tree.iter().filter(lacks).map(|(name, _)| name).collect();
+        if !gone.is_empty() {
+            seen.push("content is gone");
         }
         let files = engine.files().entries.values();
         let on_disk = files.map(|entry| {
@@ -1837,7 +1855,8 @@ impl World {
         if !out.is_empty() {
             seen.push("held file in the way");
         }
-        let here = |name: &&RelPath| !held.contains(*name) && !out.contains(*name);
+        let here =
+            |name: &&RelPath| !held.contains(*name) && !out.contains(*name) && !gone.contains(name);
         for (name, file) in expected.iter().filter(|(name, _)| here(name)) {
             assert_eq!(on_disk.get(name), Some(file), "{name:?} on device {i}");
         }
@@ -1850,8 +1869,9 @@ impl World {
             .chain(&held)
             .collect::<BTreeSet<_>>();
         // A file that was moved to the name of a held file, or to one that a held file keeps out,
-        // stays where it was until then (decision D7). No other file waits. A conflict copy was
-        // moved if the file it shows was, at the name the folder had for it.
+        // or to one whose content is gone, stays where it was until then (decision D7). No other
+        // file waits. A conflict copy was moved if the file it shows was, at the name the folder
+        // had for it.
         let state = engine.state();
         let moved_to = |name: &RelPath| {
             let shows = engine.files().entries[name].versions.first();
@@ -1868,19 +1888,26 @@ impl World {
             });
             to.collect::<Vec<_>>()
         };
-        let waiting = on_disk.keys().filter(|name| !shown.contains(name));
+        let stale = on_disk
+            .keys()
+            .filter(|name| gone.contains(name) && !shown.contains(name));
+        let stale = stale.count();
+        let waiting = on_disk
+            .keys()
+            .filter(|name| !shown.contains(name) && !gone.contains(name));
         let waiting: Vec<_> = waiting.collect();
         for name in &waiting {
             let to = moved_to(name);
             assert!(
-                to.iter().any(|to| held.contains(to) || out.contains(to)),
+                to.iter()
+                    .any(|to| held.contains(to) || out.contains(to) || gone.contains(&to)),
                 "{name:?} on device {i} waits, but was moved to {to:?}, and {held:?} are held, \
                  {out:?} kept out"
             );
         }
         assert_eq!(
             dir.files.len(),
-            shown.len() + waiting.len() + temps.len(),
+            shown.len() + stale + waiting.len() + temps.len(),
             "{names:?} {paths:?} {held:?} on device {i}"
         );
         if !temps.is_empty() {

@@ -1117,6 +1117,20 @@ mod content {
         assert_eq!(fetches(&mut net), []);
         net.step(0, 0, Event::Fetched(content("4"), Fetched::All));
         assert_eq!(fetches(&mut net), [(content("3"), vec![key(2).id()])]);
+
+        // Or only a part of another file, from a peer that has gone since.
+        let (mut net, mut writer, _) = wrote("5");
+        fetches(&mut net);
+        let op = writer.write(put("b.md", "6"));
+        net.step(0, 0, Event::Msg(Link(2), Msg::Ops(vec![op])));
+        assert_eq!(fetches(&mut net).len(), 1);
+        for link in [1, 2] {
+            net.step(0, 0, Event::Down(Link(link)));
+        }
+        net.step(0, 0, Event::Fetched(content("5"), Fetched::Nothing));
+        assert_eq!(fetches(&mut net), []);
+        net.step(0, 0, Event::Fetched(content("6"), Fetched::Some));
+        assert_eq!(fetches(&mut net), [(content("5"), vec![key(2).id()])]);
     }
 
     /// The new one may be about to get it.

@@ -56,7 +56,7 @@ async fn fetched(store: &dyn ContentStore, data: &[u8]) -> Content {
         .await
         .unwrap();
     for blob in blobs(&other, &content).await {
-        store.put(blob).await.unwrap();
+        store.receive(blob).await.unwrap();
     }
     content
 }
@@ -337,6 +337,82 @@ async fn a_refused_blob_that_comes_again_asks_for_a_collection() {
             store.read(&later, u64::MAX).await.unwrap(),
             data[..1_000_000]
         );
+    }
+}
+
+/// A file on this disk that still shows purged content is read again at every look, and each read
+/// stores the purged blobs again. That asks for no collection: it would only delete them for the next
+/// look to store them again, a minute after the one before, for as long as the file stays. An import
+/// of a file that shares them, and is not purged, still asks for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn purged_content_that_is_read_again_asks_for_no_collection() {
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let data = noise("secret", 2_000_000);
+        let secret = fetched(&**store, &data).await;
+        let gc = store.gc().unwrap();
+        for _ in 0..2 {
+            store.retain(plan(&[], &[secret])).await.unwrap();
+            assert!(gc.refuses(secret.tree));
+            let again = store
+                .import(Box::new(io::Cursor::new(data.clone())), false)
+                .await
+                .unwrap();
+            assert_eq!(again, secret);
+            assert!(gc.wasted().now_or_never().is_none());
+        }
+
+        let part = data[..1_000_000].to_vec();
+        let later = store
+            .import(Box::new(io::Cursor::new(part)), false)
+            .await
+            .unwrap();
+        let blobs = blobs(&**store, &later).await;
+        let refused = blobs
+            .iter()
+            .filter(|blob| gc.refuses(Hash::of(blob)))
+            .count();
+        assert!(refused > 10, "{refused} refused");
+        tokio::time::timeout(Duration::from_secs(1), gc.wasted())
+            .await
+            .unwrap();
+    }
+}
+
+/// A file whose op comes after the collection of a purge can share blobs with the purged one, and
+/// they can all be here already, as when a file on this disk still shows the purged content. Then
+/// nothing that it shares is stored again, but its fetch goes through its tree, and that asks for a
+/// collection. Until then, the store would not send them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_that_finds_a_refused_blob_here_asks_for_a_collection() {
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let data = noise("secret", 2_000_000);
+        let secret = fetched(&**store, &data).await;
+        store.retain(plan(&[], &[secret])).await.unwrap();
+        let gc = store.gc().unwrap();
+        let shown = io::Cursor::new(data.clone());
+        assert_eq!(store.import(Box::new(shown), false).await.unwrap(), secret);
+        // The rest of a file that has most of it comes from a peer.
+        let other = MemStore::default();
+        let part = io::Cursor::new(data[..1_000_000].to_vec());
+        let later = other.import(Box::new(part), false).await.unwrap();
+        for blob in blobs(&other, &later).await {
+            if !store.has(Hash::of(&blob)).await.unwrap() {
+                store.receive(blob).await.unwrap();
+            }
+        }
+        assert!(gc.wasted().now_or_never().is_none());
+
+        let mut walk = Walk::new(&later).unwrap();
+        let fetch = store::next_missing(&**store, &mut walk, usize::MAX, false, store.gc());
+        assert_eq!(fetch.await.unwrap(), []);
+        tokio::time::timeout(Duration::from_secs(1), gc.wasted())
+            .await
+            .unwrap();
+        store.retain(plan(&[later], &[secret])).await.unwrap();
+        let blobs = blobs(&**store, &later).await;
+        assert!(blobs.iter().all(|blob| !gc.refuses(Hash::of(blob))));
     }
 }
 

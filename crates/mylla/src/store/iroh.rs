@@ -198,7 +198,7 @@ impl ContentStore for IrohStore {
 
     async fn put(&self, blob: Bytes) -> Result<Hash> {
         let (id, len) = (Hash::of(&blob), blob.len() as u64);
-        let _storing = self.gc.storing(id).await;
+        let _storing = self.gc.storing().await;
         // Not `has`: a damaged blob still counts as complete, and storing it again repairs it.
         let found = self.get(id, len).await;
         // A deletion that a collection gave up waiting for may still run, and this blob may be on

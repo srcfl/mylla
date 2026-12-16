@@ -423,7 +423,7 @@ async fn fetch_in_windows<T>(
     let (mut walk, mut result) = (Walk::new(content)?, Fetched::Nothing);
     let mut since = store.gc().map(Gc::epoch);
     loop {
-        let mut parts = next_missing(store, &mut walk, window, repair).await?;
+        let mut parts = next_missing(store, &mut walk, window, repair, store.gc()).await?;
         if parts.is_empty() {
             // A collection may have deleted a blob that was here when the walk went past it, if
             // it did not know yet that this file was kept. Then the walk goes again.
@@ -710,7 +710,7 @@ async fn get_blobs<T>(
         workers[n].running -= 1;
         match blob {
             Ok(Some(blob)) => {
-                store.put(blob).await?;
+                store.receive(blob).await?;
                 workers[n].misses = 0;
                 jobs[job].is_here = true;
                 for (n, request) in running.remove(&job).into_iter().flat_map(|r| r.by) {

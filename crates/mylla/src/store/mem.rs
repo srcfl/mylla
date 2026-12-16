@@ -29,7 +29,7 @@ impl MemStore {
 impl ContentStore for MemStore {
     async fn put(&self, blob: Bytes) -> Result<Hash> {
         let id = Hash::of(&blob);
-        let _storing = self.gc.storing(id).await;
+        let _storing = self.gc.storing().await;
         self.blobs().insert(id, blob);
         Ok(id)
     }

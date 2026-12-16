@@ -198,7 +198,7 @@ async fn an_edit_needs_a_few_nodes_and_at_most_two_chunks() {
         // Each round goes a level further down.
         let mut rounds = 0;
         loop {
-            let missing = next_missing(&**store, &mut walk, usize::MAX, false).await;
+            let missing = next_missing(&**store, &mut walk, usize::MAX, false, None).await;
             let missing = missing.unwrap();
             if missing.is_empty() {
                 break;
@@ -232,7 +232,9 @@ async fn a_file_comes_a_few_blobs_at_a_time() {
     let content = import(&writer, &data).await.unwrap();
     let (mut walk, mut asked) = (Walk::new(&content).unwrap(), Vec::new());
     loop {
-        let window = next_missing(&store, &mut walk, 3, false).await.unwrap();
+        let window = next_missing(&store, &mut walk, 3, false, None)
+            .await
+            .unwrap();
         if window.is_empty() {
             break;
         }
@@ -279,7 +281,9 @@ async fn a_node_named_many_times_counts_as_often_as_it_is_named() {
     // A level at a time, and then the chunk.
     for round in 0..LEVELS + 2 {
         let before = store.looks();
-        let window = next_missing(&store, &mut walk, LIMIT, false).await.unwrap();
+        let window = next_missing(&store, &mut walk, LIMIT, false, None)
+            .await
+            .unwrap();
         let looks = store.looks() - before;
         assert_eq!(window.len(), 1, "round {round}: {window:?}");
         // The places where the blob is missing, and the nodes that it went through to them.

@@ -61,6 +61,8 @@ pub struct Gc {
     pins: Mutex<VecDeque<(Instant, Content)>>,
     /// Blobs of purged files that no file that stays has.
     refused: Mutex<HashSet<Hash>>,
+    /// The trees of the purged files.
+    purged: Mutex<HashSet<Hash>>,
     /// Told when an import failed, so that a collection can free what it stored, and when a blob
     /// that the store refuses was stored again, so that one works out again what to refuse.
     wasted: Notify,
@@ -96,16 +98,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Gc {
-    /// Held by each `put`: no collection deletes anything meanwhile. A blob that the store refuses
-    /// can come again: for a file that stays, whose op came after the last collection, and then the
-    /// store sends it only after the next one, or for a purged file, from a fetch that the purge
-    /// stopped too late. Either way, the next collection comes soon.
-    pub(crate) async fn storing(&self, id: Hash) -> RwLockReadGuard<'_, ()> {
-        let storing = self.gate.read().await;
+    /// Held by each `put`: no collection deletes anything meanwhile.
+    pub(crate) async fn storing(&self) -> RwLockReadGuard<'_, ()> {
+        self.gate.read().await
+    }
+
+    /// Notes that a fetch found a blob of its file here, or stored one that a peer sent. One that
+    /// the store refuses belongs to a file that stays as well, whose op came after the last
+    /// collection, so the store sends it only after the next one. Or it comes from a fetch of a
+    /// purged file that the purge stopped too late. Either way, the next collection comes soon.
+    pub(crate) fn fetched(&self, id: Hash) {
         if self.refuses(id) {
             self.waste();
         }
-        storing
+    }
+
+    /// Notes that an import stored a blob that the store refuses. The next collection comes soon,
+    /// as for a fetch, unless the file is purged itself: a file on this disk that still shows
+    /// purged content is read again at every look, and each collection would only delete its blobs
+    /// for the next look to store them again. The store refuses them all the same, and a later
+    /// collection deletes them, or the next fetch of a file that has them as well asks for one.
+    pub(crate) fn imported_refused(&self, content: &Content) {
+        if !lock(&self.purged).contains(&content.tree) {
+            self.waste();
+        }
     }
 
     pub(crate) fn importing(&self) -> Importing<'_> {
@@ -203,6 +219,7 @@ impl Gc {
             }
         };
         *lock(&self.refused) = gone.blobs;
+        *lock(&self.purged) = purged.iter().map(|content| content.tree).collect();
         match waits {
             true => Err(StoreError::Collect(
                 "a file that is kept is damaged, so nothing is deleted until another device sends \

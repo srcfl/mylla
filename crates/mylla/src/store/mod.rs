@@ -129,7 +129,11 @@ pub trait ContentStore: Send + Sync + 'static {
     /// Stops when the disk of the store has no room for more (Q11). What was stored before an
     /// error stays in the store until the next garbage collection.
     async fn import(&self, source: Source, exec: bool) -> Result<Content> {
-        let _importing = self.gc().map(Gc::importing);
+        let gc = self.gc();
+        let _importing = gc.map(Gc::importing);
+        // Whether it stored a blob that the store refuses. No collection starts while it runs, so
+        // what the store refuses does not change meanwhile.
+        let mut is_refused = false;
         let imported = async {
             let (tx, mut blobs) = mpsc::channel(4);
             let splitter = spawn_blocking(move || {
@@ -146,20 +150,36 @@ pub trait ContentStore: Send + Sync + 'static {
                     disk.fits(blob.len() as u64)?;
                     checked = read + ROOM_EVERY;
                 }
-                self.put(blob).await?;
+                let id = self.put(blob).await?;
+                is_refused |= gc.is_some_and(|gc| gc.refuses(id));
             }
             let content = splitter.await.map_err(io::Error::from)??;
             self.flush().await?;
             Ok(content)
         };
         let imported = imported.await;
-        if let Some(gc) = self.gc() {
+        if let Some(gc) = gc {
             match &imported {
-                Ok(content) => gc.pin(*content),
+                Ok(content) => {
+                    gc.pin(*content);
+                    if is_refused {
+                        gc.imported_refused(content);
+                    }
+                }
                 Err(_) => gc.waste(),
             }
         }
         imported
+    }
+
+    /// Stores a blob that a peer sent, as [`put`](Self::put) does. One that the store refuses
+    /// starts a collection soon, which works out again what to refuse.
+    async fn receive(&self, blob: Bytes) -> Result<Hash> {
+        let id = self.put(blob).await?;
+        if let Some(gc) = self.gc() {
+            gc.fetched(id);
+        }
+        Ok(id)
     }
 
     /// At most `limit` of the blobs to fetch before `content` can be read, in the order of the
@@ -170,7 +190,7 @@ pub trait ContentStore: Send + Sync + 'static {
     /// whole file. [`next_missing`] with `repair` does that.
     async fn missing(&self, content: &Content, limit: usize) -> Result<Vec<Hash>> {
         let mut walk = Walk::new(content)?;
-        let missing = next_missing(self, &mut walk, limit, false).await?;
+        let missing = next_missing(self, &mut walk, limit, false, None).await?;
         Ok(missing.into_iter().map(Part::id).collect())
     }
 
@@ -262,20 +282,31 @@ impl<'a, S: ContentStore + ?Sized> Chunks<'a, S> {
 ///
 /// With `repair`, every chunk is read, so one that was damaged on disk counts as not here. A damaged
 /// node always does.
+///
+/// A fetch, of a file that this device keeps, passes the store's `gc`, and it hears of each blob
+/// that is here: one that the store refuses asks for a collection.
 pub async fn next_missing<S: ContentStore + ?Sized>(
     store: &S,
     walk: &mut Walk,
     limit: usize,
     repair: bool,
+    gc: Option<&Gc>,
 ) -> Result<Vec<Part>> {
     let (mut missing, mut seen, mut places) = (Vec::new(), BTreeSet::new(), 0);
     while places < limit
         && let Some(part) = walk.next_part()
     {
-        if !look_at(store, walk, part, repair).await? {
-            places += 1;
-            if seen.insert(part.id()) {
-                missing.push(part);
+        match look_at(store, walk, part, repair).await? {
+            true => {
+                if let Some(gc) = gc {
+                    gc.fetched(part.id());
+                }
+            }
+            false => {
+                places += 1;
+                if seen.insert(part.id()) {
+                    missing.push(part);
+                }
             }
         }
     }

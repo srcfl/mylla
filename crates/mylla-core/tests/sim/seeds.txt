@@ -9,3 +9,4 @@
 99    # content that came in part while no peer was there was not asked for again when shared chunks completed it (engine.rs: what_waits_for_a_peer_is_looked_for_again_when_other_content_comes)
 468   # a merge that came out as purged content was tried again and again (files.rs: a_merge_that_comes_out_as_purged_content_is_a_conflict)
 212   # a blob of purged content that came back for a file that stays was not sent until the next collection (mylla tests/gc.rs: a_refused_blob_that_comes_again_asks_for_a_collection)
+321   # the same, when a read of a file that shows purged content had stored the shared blobs again, so nothing came for the later file (mylla tests/gc.rs: a_fetch_that_finds_a_refused_blob_here_asks_for_a_collection)
