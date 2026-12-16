@@ -155,7 +155,8 @@ struct Inner {
     adding: tokio::sync::Mutex<()>,
     /// Held while a folder's stored content is scrubbed: one at a time.
     scrubbing: tokio::sync::Mutex<()>,
-    /// Held while a folder is exported to Git: one at a time.
+    /// Held while a folder is exported to Git, one at a time, or while one deletes content that it
+    /// no longer keeps: an export reads what it saw here, even if a purge came since.
     exporting: tokio::sync::Mutex<()>,
     /// The folders that this device is pairing into, one pairing each.
     pairing_into: Mutex<BTreeSet<FolderId>>,

@@ -12,9 +12,9 @@
 //! not, and the branch moves to the new commits. Content that is no longer on this device, as after
 //! retention, comes from the commits that it replaces.
 //!
-//! After a purge or new rules, the commits that were replaced have content that no commit may have.
-//! Git deletes them, but only in a repository that the export made, and the export says so until
-//! they are gone.
+//! After a purge, new rules or a change that stopped counting, the commits that were replaced have
+//! content that no commit may have. Git deletes them, but only in a repository that the export
+//! made, and the export says so until they are gone.
 //!
 //! Git does the writing, through `git fast-import`: the program is there wherever a Git repository
 //! is wanted, and a library for it would be by far the largest dependency of all (PLAN section 3).
@@ -43,7 +43,7 @@ use tokio::{
 
 use crate::{
     secret,
-    store::{self, ContentStore},
+    store::{self, ContentStore, StoreError},
     text::shown,
 };
 
@@ -119,7 +119,7 @@ pub struct Exported {
     /// How many files the commits of this run left out, since their content is not on this device.
     pub missing: usize,
     /// Whether Git deleted the commits that were replaced, since they had content that was purged
-    /// since, or that the folder ignores now.
+    /// since, that the folder ignores now, or of a change that no longer counts.
     pub pruned: bool,
     /// Why the repository still has such commits, and how they go. None if it has none.
     pub kept: Option<String>,
@@ -137,30 +137,35 @@ pub struct Folder<'a> {
 /// are `.git` on Windows (`git~1`, `.git.`, `.git `, `.git:x`, also after a `\`), and a commit
 /// with one of them would fail as a whole.
 ///
-/// Nor is `.gitmodules` exported, under any name that Git takes for it: the export has no
-/// submodules, and a host that checks what is pushed would refuse the branch over a bad one, in
-/// every later run too.
+/// Nor are the files that Git reads for itself exported, under any name that Git takes for them:
+/// `.gitmodules` and `.gitattributes`, since a host that checks what is pushed (`git fsck`) would
+/// refuse the branch over a bad one, in every later run too, and attributes would change the files
+/// that a checkout writes; and `.mailmap`, which would change who `git log` says made a change.
 pub fn takes(path: &RelPath) -> bool {
     let ignorable = |c: &char| matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}');
     !path.as_str().split(['/', '\\']).any(|part| {
         let part: String = part.chars().filter(|c| !ignorable(c)).collect();
         let part = part.split(':').next().unwrap_or_default();
         let part = part.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-        matches!(part.as_str(), ".git" | "git~1" | ".gitmodules") || is_short_gitmodules(&part)
+        let git = [".git", "git~1", ".gitmodules", ".gitattributes", ".mailmap"];
+        git.contains(&part.as_str())
+            || is_short(&part, "gitmod", "gi7eba")
+            || is_short(&part, "gitatt", "gi7d29")
     })
 }
 
-/// Whether Git takes a name, in lower case, for a short name that Windows gives `.gitmodules`:
-/// `gitmod~1` to `gitmod~4`, or eight characters: the start of `gi7eba`, a `~` and digits.
-fn is_short_gitmodules(name: &str) -> bool {
-    if let Some(n) = name.strip_prefix("gitmod~") {
+/// Whether Git takes a name, in lower case, for a short name that Windows gives a file whose name
+/// starts with `.` and `long`: `long~1` to `long~4`, or eight characters: the start of `hashed`, a
+/// `~` and digits.
+fn is_short(name: &str, long: &str, hashed: &str) -> bool {
+    if let Some(n) = name.strip_prefix(long).and_then(|n| n.strip_prefix('~')) {
         return matches!(n, "1" | "2" | "3" | "4");
     }
     let Some((start, n)) = name.split_once('~') else {
         return false;
     };
     name.len() == 8
-        && "gi7eba".starts_with(start)
+        && hashed.starts_with(start)
         && n.starts_with(|c: char| matches!(c, '1'..='9'))
         && n.chars().all(|c| c.is_ascii_digit())
 }
@@ -318,20 +323,20 @@ impl Git {
         Ok(made.last().is_some_and(|made| made == "true"))
     }
 
-    /// Notes that the commits from `first` on have content that must go, before the branch leaves
-    /// them: then a run that stops before they are gone leaves the note for the next one.
-    async fn must_prune(&self, branch: &str, first: &str) -> Result<(), ExportError> {
-        let key = pending(branch);
-        if !self.values(&key).await?.iter().any(|sha| sha == first) {
-            self.run(&["config", "--add", &key, first]).await?;
+    /// Notes that the commits from `first` to `head` have content that must go, before the branch
+    /// leaves them: then a run that stops before they are gone leaves the note for the next one.
+    async fn must_prune(&self, branch: &str, first: &str, head: &str) -> Result<(), ExportError> {
+        let (key, note) = (pending(branch), format!("{first} {head}"));
+        if !self.values(&key).await?.contains(&note) {
+            self.run(&["config", "--add", &key, &note]).await?;
         }
         Ok(())
     }
 
-    /// Deletes the commits that runs replaced after a purge or new rules, and that `must_prune`
-    /// noted, with what only they had. Only in a repository that the export made: elsewhere, Git
-    /// would delete every object that no ref has, the owner's too. Returns whether they are gone
-    /// now, and if some are not, why and how they go.
+    /// Deletes the commits that runs replaced after a purge, new rules or a change that no longer
+    /// counts, and that `must_prune` noted, with what only they had. Only in a repository that the
+    /// export made: elsewhere, Git would delete every object that no ref has, the owner's too.
+    /// Returns whether they are gone now, and if some are not, why and how they go.
     async fn prune(
         &self,
         branch: &str,
@@ -356,26 +361,25 @@ impl Git {
             true => self.run(&["gc", "--prune=now", "--quiet"]).await.err(),
             false => None,
         };
-        let mut left = Vec::new();
-        for sha in noted {
-            match self.run(&["cat-file", "-e", &sha]).await {
-                Ok(_) => left.push(sha),
-                Err(_) => drop(
-                    self.run(&["config", "--unset-all", &key, &format!("^{sha}$")])
-                        .await?,
-                ),
+        let (mut left, mut refs) = (false, BTreeSet::new());
+        for note in noted {
+            let mut shas = note.split_whitespace();
+            let first = shas.next().unwrap_or_default();
+            let head = shas.next().unwrap_or(first);
+            let keeping = self.keeping(first, reference).await?;
+            if keeping.is_empty()
+                && self.is_done(first, reference).await
+                && self.is_done(head, reference).await
+            {
+                let value = format!("^{note}$");
+                self.run(&["config", "--unset-all", &key, &value]).await?;
+            } else {
+                left = true;
+                refs.extend(keeping);
             }
         }
-        if left.is_empty() {
+        if !left {
             return Ok((true, None));
-        }
-        let mut refs = BTreeSet::new();
-        for sha in &left {
-            let format = "--format=%(refname)";
-            let found = self
-                .run(&["for-each-ref", "--contains", sha, format])
-                .await?;
-            refs.extend(found.lines().map(|name| shown(name).into_owned()));
         }
         let refs: Vec<_> = refs.into_iter().collect();
         let held = match refs.is_empty() {
@@ -383,7 +387,7 @@ impl Git {
             false => format!(" {} still has them.", refs.join(", ")),
         };
         let what = "The repository still has commits that the export replaced, with content that \
-                    was purged or that the folder ignores now.";
+                    was purged, that the folder ignores now, or of changes that no longer count.";
         let why = match (gc, made) {
             (Some(error), _) => format!("{what} {error}; the next export tries again."),
             (None, true) => format!(
@@ -397,6 +401,28 @@ impl Git {
             ),
         };
         Ok((false, Some(why)))
+    }
+
+    /// Whether a commit that a run replaced is gone, or the branch has it again: the same ops give
+    /// the same commits, so a run can write it again, as after rules that changed back.
+    async fn is_done(&self, sha: &str, reference: &str) -> bool {
+        let ancestor = ["merge-base", "--is-ancestor", sha, reference];
+        self.run(&ancestor).await.is_ok() || self.run(&["cat-file", "-e", sha]).await.is_err()
+    }
+
+    /// The refs that have the commit `sha`, if it is here, and commits after it that the branch
+    /// does not have: those that keep commits that a run replaced from `sha` on.
+    async fn keeping(&self, sha: &str, reference: &str) -> Result<Vec<String>, ExportError> {
+        if self.run(&["cat-file", "-e", sha]).await.is_err() {
+            return Ok(Vec::new());
+        }
+        let mut args = vec!["for-each-ref", "--format=%(refname)", "--contains", sha];
+        let branch = ["rev-parse", "--verify", "--quiet", reference];
+        if self.run(&branch).await.is_ok() {
+            args.extend(["--no-merged", reference]);
+        }
+        let found = self.run(&args).await?;
+        Ok(found.lines().map(|name| shown(name).into_owned()).collect())
     }
 
     /// The commits of the branch, oldest first, along first parents: each with its number of
@@ -751,16 +777,12 @@ pub async fn export(
     branch: &str,
     folder: &Folder<'_>,
     changes: &[Change],
+    void: &BTreeSet<OpId>,
     options: &Options,
     store: &dyn ContentStore,
 ) -> Result<Exported, ExportError> {
     let reference = format!("refs/heads/{branch}");
     let existing = existing(git, &reference, branch, folder).await?;
-    // Whether the commits that this run may replace have content that no commit may have now.
-    let was_purged: BTreeSet<_> = existing.iter().flat_map(|(_, keys)| &keys.purged).collect();
-    let newly_purged = changes
-        .iter()
-        .any(|change| change.purged && !was_purged.contains(&change.id.to_string()));
     let rules_changed = existing
         .first()
         .is_some_and(|(_, keys)| keys.rules.as_ref() != Some(&folder.rules));
@@ -783,7 +805,7 @@ pub async fn export(
         if writer.is_none() {
             let old = existing.get(at).filter(|(_, old)| old.fits(&keys));
             if let Some((_, old)) = old
-                && !has_now(&old.missing, &differs, store).await
+                && !has_now(&old.missing, &differs, store).await?
             {
                 tree.take(differs, &old.missing);
                 continue;
@@ -827,8 +849,9 @@ pub async fn export(
     // What the branch had from the first commit that this run wrote, or that it no longer has.
     let first = groups.len() - written;
     let replaced = existing.len().saturating_sub(first);
-    if replaced > 0 && (newly_purged || rules_changed) {
-        git.must_prune(branch, &existing[first].0).await?;
+    if replaced > 0 && (rules_changed || drops_content(&existing, first, changes, void)) {
+        let (first, head) = (&existing[first].0, &existing[existing.len() - 1].0);
+        git.must_prune(branch, first, head).await?;
     }
     match writer {
         Some(writer) => writer.finish().await?,
@@ -884,22 +907,54 @@ async fn existing(
     Ok(existing)
 }
 
+/// Whether the commits of an earlier run from `first` on may have content that no commit may have
+/// now: what an op wrote that was purged since, or that this run leaves out, as the op no longer
+/// counts or the folder ignores it now. `void` has the ops that wrote content and no longer count.
+///
+/// A commit names its ops, but the one before `--since` only by a hash: it may have any op that is
+/// purged or void now, and that no other commit names.
+fn drops_content(
+    existing: &[(String, Keys)],
+    first: usize,
+    changes: &[Change],
+    void: &BTreeSet<OpId>,
+) -> bool {
+    let exported: BTreeMap<_, _> = changes
+        .iter()
+        .map(|change| (change.id.to_string(), change.purged))
+        .collect();
+    let named: BTreeSet<_> = existing.iter().flat_map(|(_, keys)| &keys.ops).collect();
+    let purged = changes.iter().filter(|change| change.purged);
+    let gone: Vec<_> = purged
+        .map(|change| &change.id)
+        .chain(void)
+        .map(OpId::to_string)
+        .collect();
+    existing.iter().skip(first).any(|(_, keys)| {
+        let had = |op: &&String| !keys.purged.contains(op);
+        match keys.base {
+            None => (keys.ops.iter().filter(had)).any(|op| exported.get(op) != Some(&false)),
+            Some(_) => gone.iter().filter(had).any(|op| !named.contains(op)),
+        }
+    })
+}
+
 /// Whether content that an earlier commit lacked is here now, so that the commit can be written
 /// in full.
 async fn has_now(
     missing: &BTreeSet<String>,
     differs: &[(RelPath, Wanted)],
     store: &dyn ContentStore,
-) -> bool {
+) -> Result<bool, ExportError> {
     for (_, wanted) in differs {
         if let Some((content, op)) = wanted
             && missing.contains(&op.to_string())
-            && is_here(store, content).await
+            && is_whole(store, content).await?
         {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Whether all of a file is in the store, as far as a tree of its size can name blobs. A tree that
@@ -908,6 +963,20 @@ async fn is_here(store: &dyn ContentStore, content: &Content) -> bool {
     let most = 2 * (content.size / MIN_CHUNK as u64 + 1) + 64;
     let here = store::is_all_here(store, content, false, most).await;
     here.unwrap_or(false)
+}
+
+/// Whether a file is here and can be put together: it is read in full. A record whose chunks
+/// cannot be the file, or a blob that was damaged on disk, is as if it were not here (Q11), so
+/// that it fails no export: Git cannot take back part of a blob that it was given.
+async fn is_whole(store: &dyn ContentStore, content: &Content) -> Result<bool, ExportError> {
+    if !is_here(store, content).await {
+        return Ok(false);
+    }
+    match store.export(content, &mut tokio::io::sink()).await {
+        Ok(()) => Ok(true),
+        Err(StoreError::Missing(_) | StoreError::Content(_) | StoreError::TooLarge(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn keys(folder: &Folder, group: &Group, ops: &[Change], options: &Options, is_first: bool) -> Keys {
@@ -1200,7 +1269,7 @@ impl Writer {
         if let Some(blob) = self.blobs.get(&key) {
             return Ok(Some(blob.clone()));
         }
-        if !is_here(store, content).await {
+        if !is_whole(store, content).await? {
             return Ok(None);
         }
         let mark = format!(":{}", self.marks + 1);
@@ -1355,6 +1424,15 @@ mod tests {
             "gi7eb~12",
             "x/g~123456",
             "~1234567",
+            ".gitattributes",
+            "x/.GitAttributes .",
+            ".gitattributes:x",
+            ".gitattributes/y",
+            "gitatt~1",
+            "GI7D29~1",
+            "gi7d2~12",
+            ".mailmap",
+            "a/.MailMap.",
         ];
         for name in refused {
             assert!(!takes(&path(name)), "{name}");
@@ -1371,7 +1449,13 @@ mod tests {
             "ä.md",
             "gitmodules",
             ".gitmodules2",
-            ".gitattributes",
+            ".gitattributes2",
+            "gitattributes",
+            "gitatt~5",
+            "gi7d29~0",
+            "gi7d30~1",
+            "mailmap",
+            ".mailmap2",
             "gitmod~5",
             "gi7eba~0",
             "gi7ebb~1",
@@ -1583,7 +1667,8 @@ mod tests {
             async move {
                 let git = Git::open(&dir.join(repo), "mylla/notes").await.unwrap();
                 let options = Options::default();
-                let exported = export(&git, "mylla/notes", folder, ops, &options, store);
+                let none = BTreeSet::new();
+                let exported = export(&git, "mylla/notes", folder, ops, &none, &options, store);
                 let exported = exported.await.unwrap();
                 let files = git
                     .run(&["ls-tree", "-r", "--name-only", "mylla/notes"])
@@ -1650,9 +1735,21 @@ mod tests {
     }
 
     async fn export_to(repo: &Path, ops: &[Change], store: &dyn ContentStore) -> Exported {
+        export_with(repo, ops, &BTreeSet::new(), Options::default(), "r", store).await
+    }
+
+    /// An export of `ops`, while the ops in `void` no longer count, with these options and rules.
+    async fn export_with(
+        repo: &Path,
+        ops: &[Change],
+        void: &BTreeSet<OpId>,
+        options: Options,
+        rules: &str,
+        store: &dyn ContentStore,
+    ) -> Exported {
         let git = Git::open(repo, "mylla/notes").await.unwrap();
-        let (options, folder) = (Options::default(), notes("r"));
-        let exported = export(&git, "mylla/notes", &folder, ops, &options, store);
+        let folder = notes(rules);
+        let exported = export(&git, "mylla/notes", &folder, ops, void, &options, store);
         exported.await.unwrap()
     }
 
@@ -1686,6 +1783,229 @@ mod tests {
         assert!(!objects(&repo).await.contains("secret 7a1c"));
         let after = export_to(&repo, &ops, &store).await;
         assert_eq!((after.pruned, after.kept), (false, None));
+    }
+
+    /// What an op wrote goes from a repository that the export made once the op no longer counts,
+    /// as after a removal, whether the owner purged it before the export saw that or after. So it
+    /// does from the commit before `--since`, which names its ops only by a hash.
+    #[tokio::test]
+    async fn content_of_a_change_that_no_longer_counts_is_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ops, store) = secret_then_clean().await;
+        let mut purge = change(3, 2_000, &[("s.md", None)]);
+        (purge.kind, purge.results) = ("purge", Vec::new());
+        let after = [ops[1].clone(), purge];
+        let (none, void) = (BTreeSet::new(), BTreeSet::from([ops[0].id]));
+        for since_ms in [None, Some(500)] {
+            let options = Options {
+                since_ms,
+                batch_ms: None,
+            };
+            let at = |name: &str| dir.path().join(format!("{name} {since_ms:?}"));
+
+            // Purged by the time the export sees that it no longer counts.
+            let repo = at("purged");
+            export_with(&repo, &ops, &none, options, "r", &store).await;
+            assert!(objects(&repo).await.contains("secret 7a1c"));
+            let purged = export_with(&repo, &after, &void, options, "r", &store).await;
+            assert_eq!(
+                (purged.replaced, purged.pruned, purged.kept),
+                (2, true, None)
+            );
+            assert!(!objects(&repo).await.contains("secret 7a1c"));
+
+            // Purged later, when the branch no longer names the op.
+            let repo = at("void");
+            export_with(&repo, &ops, &none, options, "r", &store).await;
+            let voided = export_with(&repo, &ops[1..], &void, options, "r", &store).await;
+            assert_eq!((voided.pruned, voided.kept), (true, None));
+            assert!(!objects(&repo).await.contains("secret 7a1c"));
+            let purged = export_with(&repo, &after, &void, options, "r", &store).await;
+            assert_eq!((purged.written, purged.replaced), (1, 0));
+            assert_eq!((purged.pruned, purged.kept), (false, None));
+            assert!(!objects(&repo).await.contains("secret 7a1c"));
+        }
+    }
+
+    /// A commit that a run writes again, as after rules that changed back, is the export's again:
+    /// the note to delete it goes, and the export no longer names its own branch as keeping it.
+    #[tokio::test]
+    async fn a_noted_commit_that_is_back_is_no_longer_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("work");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "--initial-branch", "main"]).await;
+        let (ops, store) = secret_then_clean().await;
+        let none = BTreeSet::new();
+        let run = |rules| export_with(&repo, &ops, &none, Options::default(), rules, &store);
+        let first = run("r1").await;
+        assert!(run("r2").await.kept.is_some());
+        let back = run("r1").await;
+        assert_eq!(back.head, first.head);
+        let kept = back.kept.unwrap();
+        assert!(!kept.contains("refs/heads/mylla/notes"), "{kept}");
+
+        // What the export says to do.
+        let expire = ["reflog", "expire", "--expire-unreachable=now", "--all"];
+        git(&repo, &expire).await;
+        git(&repo, &["gc", "--prune=now", "--quiet"]).await;
+        let after = run("r1").await;
+        assert_eq!((after.written, after.pruned, after.kept), (0, true, None));
+        let notes = Git { repo: repo.clone() };
+        let notes = notes.values("mylla.mylla/notes.prune").await.unwrap();
+        assert_eq!(notes, Vec::<String>::new());
+    }
+
+    /// A commit that a run writes again is the export's again, but another ref can still have the
+    /// commits after it that the run replaced before: the export names that ref, not its own
+    /// branch, until it no longer has them.
+    #[tokio::test]
+    async fn a_ref_with_commits_after_one_that_is_back_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r");
+        let (secret, store) = secret_then_clean().await;
+        let mut plain = change(9, 0, &[("p.md", None)]);
+        let content = store.import(Box::new("plain\n".as_bytes()), false).await;
+        plain.results[0].1 = Some(content.unwrap());
+        let mut ops = vec![plain];
+        ops.extend(secret);
+        let none = BTreeSet::new();
+        let options = Options::default();
+        let pushed = export_with(&repo, &ops, &none, options, "r1", &store).await;
+        let tracking = "refs/remotes/origin/mylla/notes";
+        git(&repo, &["update-ref", tracking, &pushed.head.unwrap()]).await;
+        export_with(&repo, &ops, &none, options, "r2", &store).await;
+        ops[1].purged = true;
+        let back = export_with(&repo, &ops, &none, options, "r1", &store).await;
+        assert_eq!((back.written, back.pruned), (3, false));
+        let first = git(&repo, &["rev-list", "--max-parents=0", "mylla/notes"]).await;
+        assert_eq!(
+            first,
+            git(&repo, &["rev-list", "--max-parents=0", tracking]).await
+        );
+        let kept = back.kept.unwrap();
+        assert!(kept.contains(tracking), "{kept}");
+        assert!(!kept.contains("refs/heads/"), "{kept}");
+        assert!(objects(&repo).await.contains("secret 7a1c"));
+
+        // As a push with --force-with-lease leaves it.
+        git(&repo, &["update-ref", tracking, &back.head.unwrap()]).await;
+        let after = export_with(&repo, &ops, &none, options, "r1", &store).await;
+        assert_eq!((after.written, after.pruned, after.kept), (0, true, None));
+        assert!(!objects(&repo).await.contains("secret 7a1c"));
+    }
+
+    /// What the export writes passes `git fsck --strict`, which a host that checks what is pushed
+    /// runs, whatever the folder has in files that Git reads for itself.
+    #[tokio::test]
+    async fn an_export_passes_fsck() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r");
+        let store = crate::store::MemStore::default();
+        let long = format!("* text {}\n", "a".repeat(3000));
+        let files = [
+            (".gitattributes", long.as_str()),
+            ("x/.GitAttributes", &long),
+            ("GI7D29~1", &long),
+            (".gitattributes/y", "y\n"),
+            (
+                ".gitmodules",
+                "[submodule \"a\"]\n\tpath = -x\n\turl = --upload-pack=x\n",
+            ),
+            (".mailmap", "Mallory <m@x> <alice-claude@mylla>\n"),
+            ("notes.md", "fine\n"),
+        ];
+        let mut ops = Vec::new();
+        for (n, (at, text)) in (1..).zip(files) {
+            let mut op = change(n, i64::from(n), &[(at, None)]);
+            let text = std::io::Cursor::new(text.as_bytes().to_vec());
+            let content = store.import(Box::new(text), false).await;
+            op.results[0].1 = Some(content.unwrap());
+            ops.push(op);
+        }
+        // As the daemon leaves them out.
+        ops.retain(|op| takes(&op.path));
+        export_to(&repo, &ops, &store).await;
+        git(&repo, &["fsck", "--strict", "--no-dangling"]).await;
+        let files = git(&repo, &["ls-tree", "-r", "--name-only", "mylla/notes"]).await;
+        assert_eq!(files, "notes.md\n");
+    }
+
+    /// A store whose copy of each chunk with `damaged` in it was damaged on disk.
+    struct Damaged(crate::store::MemStore);
+
+    #[async_trait::async_trait]
+    impl ContentStore for Damaged {
+        async fn put(&self, blob: bytes::Bytes) -> store::Result<mylla_core::id::Hash> {
+            self.0.put(blob).await
+        }
+
+        async fn get(&self, id: Hash, max: u64) -> store::Result<Option<bytes::Bytes>> {
+            let blob = self.0.get(id, max).await?;
+            let is_damaged = |blob: &bytes::Bytes| blob.windows(7).any(|it| it == b"damaged");
+            Ok(blob.map(|blob| match is_damaged(&blob) {
+                true => vec![0; blob.len()].into(),
+                false => blob,
+            }))
+        }
+
+        async fn has(&self, id: Hash) -> store::Result<bool> {
+            self.0.has(id).await
+        }
+
+        async fn flush(&self) -> store::Result<()> {
+            Ok(())
+        }
+
+        async fn size(&self) -> store::Result<u64> {
+            self.0.size().await
+        }
+
+        async fn serve(
+            &self,
+            to: ::iroh::endpoint::SendStream,
+            from: ::iroh::endpoint::RecvStream,
+        ) -> store::Result<()> {
+            self.0.serve(to, from).await
+        }
+    }
+
+    /// A record whose chunks cannot be the file, or a chunk that was damaged on disk, is left out
+    /// as content that is not here, and fails no export. It is not written again while it stays so.
+    #[tokio::test]
+    async fn content_that_cannot_be_put_together_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r");
+        let store = Damaged(crate::store::MemStore::default());
+        let text = |text: &'static str| Box::new(text.as_bytes());
+        let good = store.import(text("good\n"), false).await.unwrap();
+        let other = store.import(text("other\n"), false).await.unwrap();
+        let damaged = store.import(text("damaged\n"), false).await.unwrap();
+        let contents = [
+            good,
+            Content {
+                root: Hash([7; 32]),
+                ..other
+            },
+            Content {
+                size: other.size + 5,
+                ..other
+            },
+            damaged,
+        ];
+        let paths = ["a.md", "b.md", "c.md", "d.md"];
+        let ops = (1..).zip(paths).zip(contents).map(|((n, at), content)| {
+            let mut op = change(n, i64::from(n), &[(at, None)]);
+            op.results[0].1 = Some(content);
+            op
+        });
+        let ops: Vec<_> = ops.collect();
+        let exported = export_to(&repo, &ops, &store).await;
+        assert_eq!((exported.written, exported.missing), (4, 3));
+        let files = git(&repo, &["ls-tree", "-r", "--name-only", "mylla/notes"]).await;
+        assert_eq!(files, "a.md\n");
+        let again = export_to(&repo, &ops, &store).await;
+        assert_eq!((again.written, again.head), (0, exported.head));
     }
 
     /// A ref that still has the commits that a purge replaced keeps them, and the export says so
@@ -1780,7 +2100,8 @@ mod tests {
                     batch_ms: None,
                 };
                 let folder = notes(rules);
-                export(&git, "mylla/notes", &folder, ops, &options, store)
+                let none = BTreeSet::new();
+                export(&git, "mylla/notes", &folder, ops, &none, &options, store)
                     .await
                     .unwrap()
             }

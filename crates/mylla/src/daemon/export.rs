@@ -13,13 +13,16 @@ use super::{Daemon, ops::ApiError, resolved};
 use crate::{
     api::types::{GitExportReply, GitExportRequest},
     fs::Rules,
-    git::{self, Change, ExportError, Git},
+    git::{self, Change, ExportError, Exported, Git},
     text::shown,
     time,
 };
 
 /// How many times an export runs at most, if purges keep coming while it runs.
 const AGAIN: usize = 3;
+/// What the reply says if they did.
+const LATE: &str = "Purges came while the export ran, so the branch may still have content that \
+                    was purged; the next export takes it out.";
 
 impl From<ExportError> for ApiError {
     fn from(error: ExportError) -> Self {
@@ -69,7 +72,8 @@ impl Daemon {
             )));
         }
 
-        // One at a time, so that two do not write the same branch.
+        // One at a time, so that two do not write the same branch. Nor does a collection delete
+        // content meanwhile, as after a purge, so that the export can read all that it saw here.
         let _one = self.0.exporting.lock().await;
         let git = Git::open(&repo, &branch).await?;
         let rules = Rules::of(&open.folder).await?;
@@ -80,27 +84,20 @@ impl Daemon {
         };
         let options = git::Options { since_ms, batch_ms };
         let store = open.folder.store().as_ref();
-        let mut tries = 0;
-        let exported = loop {
+        let (open, git, branch, folder, rules) = (&open, &git, &branch, &folder, &rules);
+        let run = move || async move {
             // Only what needs the engine is done there: it waits meanwhile.
-            let view = open.folder.view(|engine| {
-                let state = engine.state();
-                (in_order(state), purged(state))
-            });
-            let (ops, before) = view.await?;
-            let changes = changes(ops, &rules);
-            let exported = git::export(&git, &branch, &folder, &changes, &options, store).await?;
-            // A purge that came while the export read content may have come too late for it: then
-            // once more, which writes the commits again without it.
+            let (ops, void, before) = open.folder.view(|engine| view(engine.state())).await?;
+            let changes = changes(ops, rules);
+            let exported = git::export(git, branch, folder, &changes, &void, &options, store);
+            let exported = exported.await;
             let now = open.folder.view(|engine| purged(engine.state()));
-            tries += 1;
-            if now.await? == before || tries == AGAIN {
-                break exported;
-            }
+            Ok((exported, now.await? != before))
         };
+        let exported = until_no_purge(run).await?;
         Ok(GitExportReply {
             repo: repo.display().to_string(),
-            branch,
+            branch: branch.clone(),
             head: exported.head,
             commits: exported.commits,
             written: exported.written,
@@ -112,7 +109,7 @@ impl Daemon {
     }
 }
 
-/// An op that counts, as `in_order` gives it.
+/// An op that counts, as `view` gives it.
 struct Counted {
     id: OpId,
     op: Op,
@@ -122,16 +119,27 @@ struct Counted {
     verified: bool,
 }
 
-/// The ops that count, in order.
-fn in_order(state: &FolderState) -> Vec<Counted> {
-    let entries = state.in_order().into_iter().filter(|entry| entry.counts);
-    let ops = entries.map(|entry| Counted {
-        id: entry.id,
-        op: entry.op.clone(),
-        purged: is_purged(state, entry.op),
-        verified: entry.verified,
-    });
-    ops.collect()
+/// What the export needs of the folder: the ops that count, in order; the ops that wrote content
+/// and no longer count; and the ops whose content the owner purged, whether they count or not.
+fn view(state: &FolderState) -> (Vec<Counted>, BTreeSet<OpId>, BTreeSet<OpId>) {
+    let (mut counted, mut void, mut purged) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
+    for entry in state.in_order() {
+        let is_purged = is_purged(state, entry.op);
+        if is_purged {
+            purged.insert(entry.id);
+        }
+        if entry.counts {
+            counted.push(Counted {
+                id: entry.id,
+                op: entry.op.clone(),
+                purged: is_purged,
+                verified: entry.verified,
+            });
+        } else if entry.op.kind.content().is_some() {
+            void.insert(entry.id);
+        }
+    }
+    (counted, void, purged)
 }
 
 fn is_purged(state: &FolderState, op: &Op) -> bool {
@@ -196,4 +204,112 @@ fn changes(ops: Vec<Counted>, rules: &Rules) -> Vec<Change> {
         })
     });
     changes.collect()
+}
+
+/// Runs an export until no purge came while it ran, at most [`AGAIN`] times: content that a purge
+/// took may be in the commits of a run that it came too late for, and the next run writes them
+/// again without it. `run` returns what the export did, and whether a purge came meanwhile. If one
+/// came while the last run ran, the reply says so.
+async fn until_no_purge<F>(mut run: impl FnMut() -> F) -> Result<Exported, ApiError>
+where
+    F: Future<Output = Result<(Result<Exported, ExportError>, bool), ApiError>>,
+{
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let (exported, purged) = run().await?;
+        let last = tries == AGAIN;
+        match exported {
+            // A collection waits for an export, but one that began before it may still delete.
+            Err(ExportError::Store(_)) if purged && !last => {}
+            Err(error) => return Err(error.into()),
+            Ok(exported) if !purged => return Ok(exported),
+            Ok(mut exported) if last => {
+                let kept = exported.kept.take().into_iter().chain([LATE.to_owned()]);
+                exported.kept = Some(kept.collect::<Vec<_>>().join(" "));
+                return Ok(exported);
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::VecDeque};
+
+    use mylla_core::{chunk::ContentError, id::Hash};
+
+    use super::*;
+    use crate::store::StoreError;
+
+    fn exported(kept: Option<&str>) -> Exported {
+        Exported {
+            head: None,
+            commits: 1,
+            written: 1,
+            replaced: 0,
+            missing: 0,
+            pruned: false,
+            kept: kept.map(str::to_owned),
+        }
+    }
+
+    fn damaged() -> ExportError {
+        let blob = ContentError::BadBlob(Hash([1; 32]));
+        ExportError::Store(StoreError::Content(blob))
+    }
+
+    /// `n` runs that each saw a purge.
+    fn purging(n: usize) -> Vec<(Result<Exported, ExportError>, bool)> {
+        (0..n).map(|_| (Ok(exported(None)), true)).collect()
+    }
+
+    /// Runs `until_no_purge` with runs that go as `runs` says, and returns how it went and how many
+    /// runs it took.
+    async fn with(
+        runs: Vec<(Result<Exported, ExportError>, bool)>,
+    ) -> (Result<Exported, ApiError>, usize) {
+        let runs = RefCell::new(VecDeque::from(runs));
+        let count = RefCell::new(0);
+        let run = || {
+            *count.borrow_mut() += 1;
+            let next = runs.borrow_mut().pop_front().expect("no more runs");
+            async move { Ok(next) }
+        };
+        let result = until_no_purge(run).await;
+        (result, count.into_inner())
+    }
+
+    /// A purge that came while the export ran makes it run again, and the last run says that its
+    /// commits may still have what a purge took.
+    #[tokio::test]
+    async fn an_export_runs_again_after_a_purge_and_says_if_it_kept_coming() {
+        let (settled, runs) = with(vec![
+            (Ok(exported(None)), true),
+            (Ok(exported(None)), false),
+        ])
+        .await;
+        assert_eq!((settled.unwrap().kept, runs), (None, 2));
+
+        let (late, runs) = with(purging(AGAIN)).await;
+        assert_eq!((late.unwrap().kept.as_deref(), runs), (Some(LATE), AGAIN));
+        let mut purges = purging(AGAIN);
+        purges[AGAIN - 1].0 = Ok(exported(Some("A ref still has them.")));
+        let kept = with(purges).await.0.unwrap().kept.unwrap();
+        assert_eq!(kept, format!("A ref still has them. {LATE}"));
+    }
+
+    /// Content that a purge deleted while the export read it fails that run, not the export.
+    #[tokio::test]
+    async fn content_that_a_purge_deleted_meanwhile_is_tried_again() {
+        let (settled, runs) = with(vec![(Err(damaged()), true), (Ok(exported(None)), false)]).await;
+        assert_eq!((settled.unwrap().kept, runs), (None, 2));
+        // Without a purge, the store failed.
+        let (failed, runs) = with(vec![(Err(damaged()), false)]).await;
+        assert_eq!((failed.unwrap_err().code, runs), ("internal", 1));
+        let mut purges = purging(AGAIN);
+        purges[AGAIN - 1] = (Err(damaged()), true);
+        assert!(with(purges).await.0.is_err());
+    }
 }

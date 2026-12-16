@@ -64,10 +64,12 @@ pub(super) async fn collect(daemon: Daemon, open: Arc<Open>) {
             },
         }
         let cutoff = daemon.cutoff(daemon.retention_days(&open));
-        // A collection can stop at any point.
+        // A collection can stop at any point. It waits for an export, which reads content that it
+        // saw here before a purge, say, and writes its commits again without it (export.rs).
+        let collect = in_turn(&daemon.0.exporting, folder.collect(cutoff));
         let collected = select! {
             () = folder.closed() => return,
-            collected = folder.collect(cutoff) => collected,
+            collected = collect => collected,
         };
         match collected {
             Ok(()) => debug!(folder = %open.id(), "old content is deleted"),
@@ -129,10 +131,10 @@ fn until_scrub(scrubbed: Option<i64>, now_ms: i64) -> Duration {
     DAY.saturating_sub(since.unwrap_or(DAY)).max(FIRST_SCRUB)
 }
 
-/// Runs a scrub once no other folder's scrub runs.
-async fn in_turn<T>(turn: &Mutex<()>, scrub: impl Future<Output = T>) -> T {
+/// Runs a scrub once no other folder's scrub runs, or a collection once no export runs.
+async fn in_turn<T>(turn: &Mutex<()>, work: impl Future<Output = T>) -> T {
     let _turn = turn.lock().await;
-    scrub.await
+    work.await
 }
 
 #[cfg(test)]

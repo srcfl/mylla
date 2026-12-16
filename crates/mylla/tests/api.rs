@@ -1942,6 +1942,81 @@ async fn an_export_keeps_to_its_own_branch() {
     a.stop().await;
 }
 
+/// A change that was exported and stops counting, as when a binding that came late makes its
+/// device a reader from before it, goes from the repository that the export made (Q49).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_stops_counting_leaves_the_export() {
+    let channels = tempdir();
+    let a = Device::start("alice", Some(channels.path())).await;
+    let b = Device::start("bob", Some(channels.path())).await;
+    let ticket = a.share(Some("team")).await;
+    let folder = ticket
+        .parse::<mylla::ticket::Ticket>()
+        .unwrap()
+        .genesis
+        .id();
+    let join = JoinRequest {
+        ticket,
+        path: Some(b.files.display().to_string()),
+        existing: false,
+    };
+    b.client.join(&join).await.unwrap();
+    until("bob is a writer at alice's", || async {
+        let status = a.status_of_folder().await;
+        status.members.iter().any(|m| m.agent == "bob-claude")
+    })
+    .await;
+    b.client
+        .write(&write("bob.md", "bob's 5e2a\n", "s"))
+        .await
+        .unwrap();
+    until("bob's write is at alice's", || async {
+        content(&a.client, "bob.md").await.is_some()
+    })
+    .await;
+    let dir = tempdir();
+    // Also where the first commit names its ops only by a hash.
+    let since = GitExportRequest {
+        since: Some("2999-01-01".into()),
+        ..GitExportRequest::default()
+    };
+    let repos = [
+        (dir.path().join("team.git"), GitExportRequest::default()),
+        (dir.path().join("since.git"), since),
+    ];
+    for (repo, request) in &repos {
+        a.export(repo, request.clone()).await;
+        assert!(objects(repo).contains("bob's 5e2a"));
+    }
+
+    let alice = Identity {
+        agent: "alice-claude".into(),
+        person: "alice".into(),
+    };
+    let alice = Local::new(channels.path(), alice).unwrap();
+    let reader = Record::Bind {
+        device: b.daemon.device(),
+        agent: "bob-claude".into(),
+        person: "bob".into(),
+        role: Role::Reader(None),
+    };
+    let alice_key = identity::device_key(&a.home()).unwrap();
+    let text = reader.sign(folder, &alice_key).unwrap();
+    alice.post("team", &text, "bob-reader").await.unwrap();
+    until("bob's write no longer counts at alice's", || async {
+        let log = a.client.log(&target("bob.md")).await;
+        log.is_ok_and(|log| log.entries.iter().all(|entry| !entry.counts))
+    })
+    .await;
+    for (repo, request) in repos {
+        let exported = a.export(&repo, request).await;
+        assert_eq!((exported.pruned, exported.kept), (true, None));
+        assert!(!objects(&repo).contains("bob's 5e2a"));
+    }
+    a.stop().await;
+    b.stop().await;
+}
+
 /// Spec §4.8: the owner purges a version that was written by mistake. It stays in the log as
 /// purged, nothing shows it again, nobody can write it again, and the daemon deletes its bytes.
 #[tokio::test(flavor = "multi_thread")]
