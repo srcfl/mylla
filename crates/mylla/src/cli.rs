@@ -33,10 +33,13 @@ use crate::{
     time::shown as time,
 };
 
+/// What `mylla --version` prints: the version and the commit that it was built from.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("MYLLA_COMMIT"), ")");
+
 #[derive(Parser)]
 #[command(
     name = "mylla",
-    version,
+    version = VERSION,
     about = "A live, attributed shared folder for agents and people"
 )]
 pub struct Cli {
@@ -855,13 +858,15 @@ async fn daemon(home: &Path, seed: bool, agent: Option<String>) -> anyhow::Resul
         .with_writer(io::stderr)
         .with_ansi(io::stderr().is_terminal())
         .init();
+    // Before the daemon starts, so that nothing is left half started.
+    let socket = home.join(SOCKET);
+    api::check_socket(&socket)?;
     let options = Options {
         seed,
         agent,
         ..Options::default()
     };
     let daemon = Daemon::start(home, options).await?;
-    let socket = home.join(SOCKET);
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
     tokio::spawn(async move {

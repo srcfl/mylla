@@ -400,6 +400,52 @@ fn join_without_a_directory_makes_a_new_one() {
     assert!(here.join("notes").is_dir());
 }
 
+#[test]
+fn the_version_names_the_commit() {
+    let output = Command::new(env!("CARGO_BIN_EXE_mylla"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let commit = env!("MYLLA_COMMIT");
+    let expected = format!("mylla {} ({commit})\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    // Built in a checkout, without a commit given: the one that Git has checked out.
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output();
+    if let Ok(head) = head
+        && head.status.success()
+        && std::env::var_os("MYLLA_COMMIT").is_none()
+    {
+        let head = String::from_utf8(head.stdout).unwrap();
+        assert!(
+            commit.len() == 12 && head.starts_with(commit),
+            "{commit}, {head}"
+        );
+    }
+}
+
+/// A unix socket has room for a path of about 100 bytes, fewer on macOS than on Linux. A home that
+/// is deeper than that is refused with the reason, and before the daemon starts.
+#[test]
+fn a_home_too_deep_for_its_socket_says_so() {
+    let dir = tempdir();
+    let home = dir.path().join("h".repeat(120));
+    let env = dir.path().join("env");
+    for args in [&["status"][..], &["daemon"]] {
+        let output = command(&home, &env).args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(
+            stderr.contains("too long for a unix socket"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert!(!home.exists(), "the daemon started");
+}
+
 /// A command that runs on, and the lines of its standard error as they come.
 fn spawn(daemon: &Daemon, args: &[&str]) -> (Child, std::sync::mpsc::Receiver<String>) {
     use std::io::BufRead;

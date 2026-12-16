@@ -105,9 +105,27 @@ pub fn router(daemon: Daemon, stop: CancellationToken) -> Router {
 #[derive(Clone)]
 struct Stop(CancellationToken);
 
+/// Whether a unix socket can have this path. Its address has room for 103 bytes on macOS and 107 on
+/// Linux, and a home that is deep enough leaves too few: say so, rather than that nothing answers.
+pub fn check_socket(socket: &Path) -> io::Result<()> {
+    match std::os::unix::net::SocketAddr::from_pathname(socket) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the socket {} would have a path of {} bytes, too long for a unix socket on this \
+                 system; give the daemon a home with a shorter path (--home or MYLLA_HOME)",
+                socket.display(),
+                socket.as_os_str().len()
+            ),
+        )),
+    }
+}
+
 /// Answers on the socket until `cancel`. A socket that is left from a daemon that is gone is
 /// replaced; one that answers is not.
 pub async fn serve(daemon: Daemon, socket: &Path, cancel: CancellationToken) -> io::Result<()> {
+    check_socket(socket)?;
     if UnixStream::connect(socket).await.is_ok() {
         return Err(io::Error::new(
             io::ErrorKind::AddrInUse,

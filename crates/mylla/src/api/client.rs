@@ -23,6 +23,9 @@ const BASE: &str = "http://mylla";
 pub enum ClientError {
     #[error("no daemon answers at {0}; start one with `mylla daemon`")]
     NotRunning(String),
+    /// No socket can be at that path.
+    #[error("{0}")]
+    BadSocket(String),
     #[error("{message}")]
     Api { code: String, message: String },
     #[error("the daemon: {0}")]
@@ -35,6 +38,7 @@ impl ClientError {
         match self {
             Self::Api { code, .. } => code,
             Self::NotRunning(_) => "not_running",
+            Self::BadSocket(_) => "bad_socket",
             Self::Other(_) => "internal",
         }
     }
@@ -48,6 +52,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(socket: &Path) -> Result<Self, ClientError> {
+        super::check_socket(socket).map_err(|error| ClientError::BadSocket(error.to_string()))?;
         // Not used on the socket, but the client needs it.
         crate::install_crypto();
         let http = reqwest::Client::builder()
