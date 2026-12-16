@@ -330,14 +330,16 @@ fn no_write_is_lost_when_a_daemon_is_killed() {
         };
         until(&format!("in sync after round {round}"), checked);
         let synced = started.elapsed();
+        // The file that a write replaced stays for a second, for a program that still writes into
+        // it (PLAN 5.8).
+        let no_temps = || {
+            daemons
+                .iter()
+                .all(|daemon| files(&daemon.files).1.is_empty())
+        };
+        until(&format!("no temporary files after round {round}"), no_temps);
         for daemon in &daemons {
-            let (files, temps) = files(&daemon.files);
-            assert_eq!(
-                temps,
-                Vec::<String>::new(),
-                "{} after round {round}",
-                daemon.name
-            );
+            let (files, _) = files(&daemon.files);
             let copies: Vec<_> = files
                 .keys()
                 .filter(|name| name.contains(".conflict-"))
