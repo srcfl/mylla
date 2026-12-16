@@ -42,10 +42,29 @@ fn tempdir() -> TempDir {
 }
 
 #[track_caller]
-fn until(what: &str, mut check: impl FnMut() -> bool) {
+fn until(what: &str, check: impl FnMut() -> bool) {
+    until_or_show(what, &[], check);
+}
+
+/// The same, and if it never comes, shows why: what each daemon says, and the end of its log.
+#[track_caller]
+fn until_or_show(what: &str, daemons: &[Daemon], mut check: impl FnMut() -> bool) {
     let start = Instant::now();
     while !check() {
-        assert!(start.elapsed() < Duration::from_secs(90), "never {what}");
+        if start.elapsed() >= Duration::from_secs(90) {
+            for daemon in daemons {
+                let status = daemon.status().map(|status| {
+                    let status = serde_json::to_string_pretty(&status);
+                    status.unwrap_or_else(|error| error.to_string())
+                });
+                let log = fs::read_to_string(&daemon.log).unwrap_or_default();
+                let lines: Vec<_> = log.lines().collect();
+                let tail = lines[lines.len().saturating_sub(100)..].join("\n");
+                let name = daemon.name;
+                eprintln!("{name} says {status:?}\nThe end of its log:\n{tail}\n");
+            }
+            panic!("never {what}");
+        }
         sleep(Duration::from_millis(100));
     }
 }
@@ -287,7 +306,7 @@ fn no_write_is_lost_when_a_daemon_is_killed() {
         .find(|word| word.starts_with("mylla:"))
         .unwrap();
     bob.ok(&["join", ticket, bob.files.to_str().unwrap()]);
-    until("both are in sync", || daemons.iter().all(in_sync));
+    until_or_show("both are in sync", &daemons, || daemons.iter().all(in_sync));
 
     let saved: Saved = Saved::default();
     let taken: Taken = Taken::default();
@@ -328,7 +347,7 @@ fn no_write_is_lost_when_a_daemon_is_killed() {
             let has_saved = saved.iter().all(|(name, text)| a.get(name) == Some(text));
             a == b && has_saved
         };
-        until(&format!("in sync after round {round}"), checked);
+        until_or_show(&format!("in sync after round {round}"), &daemons, checked);
         let synced = started.elapsed();
         // The file that a write replaced stays for a second, for a program that still writes into
         // it (PLAN 5.8).
