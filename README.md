@@ -29,15 +29,16 @@ curl -fL -O "$base/mylla-$version-$target.tar.gz" -O "$base/SHA256SUMS"
 grep " mylla-$version-$target.tar.gz\$" SHA256SUMS | shasum -a 256 -c   # or sha256sum -c
 tar -xzf "mylla-$version-$target.tar.gz"
 mkdir -p ~/.local/bin && cp "mylla-$version-$target/mylla" ~/.local/bin/
-mylla --version                # the version, and the commit it was built from
+~/.local/bin/mylla --version   # the version, and the commit it was built from
 ```
 
 GitHub Actions builds each release from its tag and attests where each archive came from: `gh attestation verify mylla-$version-$target.tar.gz --repo srcfl/mylla` checks that. The macOS binaries are not notarized, since there is no Apple certificate yet; they have an ad-hoc signature. Downloaded with `curl`, they run. A browser marks a download as quarantined, and macOS then refuses to open it; after you checked the checksum, `xattr -d com.apple.quarantine ~/.local/bin/mylla` takes the mark off.
 
-**In the background.** Each archive also has a launchd agent for macOS and a systemd user unit for Linux, both in [dist/](dist) too. They run `~/.local/bin/mylla daemon` as you, with the home `~/.local/share/mylla`, and start it again if it fails:
+**In the background.** Each archive also has a launchd agent for macOS and a systemd user unit for Linux, both in [dist/](dist) too. They run `~/.local/bin/mylla daemon` as you, with the home `~/.local/share/mylla`, and start it again if it fails. A service does not see the variables of your shell, such as `MYLLRA_URL`: put the server in `config.toml` (`myllra = "https://..."`), and log in with the Myllra command line.
 
 ```sh
 # macOS:
+mkdir -p ~/Library/LaunchAgents
 sed "s|USER_HOME|$HOME|g" io.github.srcfl.mylla.plist > ~/Library/LaunchAgents/io.github.srcfl.mylla.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.srcfl.mylla.plist   # log: ~/Library/Logs/mylla.log
 
@@ -187,7 +188,7 @@ For an MCP client, add the server `mylla mcp`. It has the tools `status`, `list`
 
 Chunking, the content store, the signed op log with its history, sync between members, live and after time apart, folders in directories with merges and conflict copies, the daemon, the commands above, the agent API and MCP, tickets, and folders bound to a Myllra channel: its `mylla:bind` messages make devices members, and the daemon posts a summary of the changes there, at most every 30 s per folder. Passkeys, sign-in to Myllra in the browser, pairing with a code on the local network or through Myllra, whose invitations go from member to member without a channel, and removing a member. Old content goes after `retention_days`, the owner can purge a version, and a daily scrub mends damaged content from other devices. Advisory leases in Myllra, and `mylla git export`.
 
-Not yet: `mylla git mirror` and `mylla import` from Git (spec §6). Not planned for v0.1.0: rarest-first fetches, bandwidth caps, deduplication across folders, keys in the macOS keychain or Secret Service, Myllra's `feed`, and signed or notarized macOS binaries. Only Linux has run it; macOS is not tested yet. See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults and deviations.
+Not yet: `mylla git mirror` and `mylla import` from Git (spec §6). Not planned for v0.1.0: rarest-first fetches, bandwidth caps, deduplication across folders, keys in the macOS keychain or Secret Service, Myllra's `feed`, and signed or notarized macOS binaries. CI runs the tests on Linux, also with musl, and on macOS on Apple silicon and Intel, and runs the daemon under launchd there; nobody uses it on a Mac day to day yet, and pairing over real mDNS has only run on Linux. See [docs/PLAN.md](docs/PLAN.md) for the phases and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults and deviations.
 
 ## License
 

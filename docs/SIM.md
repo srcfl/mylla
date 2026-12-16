@@ -57,6 +57,11 @@ It found two ways in which the directory in memory was kinder than a real one. B
 - It had no empty directories. A directory went away with its last file, but `rm plan/a.md` leaves `plan` behind, and nothing syncs empty directories. With them, the simulation found the first bug below at once.
 - `mv plan plan/a.md` worked, since it took the file away before it looked at the path.
 
+On macOS in CI (2026-12-16), on APFS, which ignores letter case, it found two more, both in `mv`, and both are fixed in the test code too:
+
+- A file that is moved onto another whose name differs only in letter case keeps the spelling of the one that it replaces: `mv a/b/c Notes.md` over `notes.md` leaves `notes.md`. The model took the new spelling.
+- `mv Notes.md Notes.md`, where the file is spelled `notes.md`, changes nothing. The model gave the file the new spelling.
+
 ## Bugs found in this phase
 
 | Seed | What happened | Fix | Its own test |

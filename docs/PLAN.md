@@ -68,7 +68,7 @@ T1 and T6 with files on disk, measured once on 2026-12-15 in a debug build on Li
 
 ## 3. Pinned versions
 
-Checked against crates.io on 2026-12-14. `Cargo.toml` uses `=` for the crates below, and `Cargo.lock` is committed. This set resolves and type-checks together on Linux aarch64 with Rust 1.100. The macOS and musl builds are not tried yet.
+Checked against crates.io on 2026-12-14. `Cargo.toml` uses `=` for the crates below, and `Cargo.lock` is committed. This set resolves and type-checks together on Linux aarch64 with Rust 1.100. CI builds and tests it on macOS and with musl too, and with Rust 1.91 (section 8).
 
 Edition 2024, `rust-version = "1.91"` (required by iroh).
 
@@ -153,7 +153,7 @@ crates/mylla/              library + the `mylla` binary
                            (export.rs), passkeys and presence (keys.rs),
                            pairing (pairing.rs), invitations and removals of a folder
                            (records.rs), removing a device (members.rs)
-  src/cli.rs, src/main.rs  clap commands and their output
+  src/cli.rs, src/main.rs  clap commands and their output; build.rs names the commit for --version
   src/secret.rs            secret-shaped text, as Myllra finds it
   src/text.rs              escaping for terminals and channel posts (D13)
   src/ticket.rs            `mylla:` tickets (D16)
@@ -161,6 +161,11 @@ crates/mylla/              library + the `mylla` binary
   src/time.rs              times as people read and write them, in UTC
   src/config.rs            the defaults that can be set; OPEN-QUESTIONS.md says where the others are
   tests/                   two-daemon, API, CLI and pairing tests; crash.rs, kill -9 (T4)
+dist/                      a launchd agent and a systemd user unit for the daemon
+scripts/                   for CI and releases: smoke.sh (two daemons from a built binary),
+                           launchd.sh, musl-setup.sh, package.sh
+docs/releases/             the notes of each release, by tag
+.github/workflows/         ci.yml; release.yml, which builds a release from a tag
 ~~~
 
 The bans are in `crates/mylla-core/clippy.toml`: `HashMap` and `HashSet` (random order), clocks, files, sockets, processes and threads. They go by name, so a new way to do I/O in `std` has to be added there.
@@ -663,7 +668,7 @@ Found by the simulation in Sync, each with a test of its own now: ops that build
 
 **As built in Sim.** [SIM.md](SIM.md) has the details, the seeds and the results. The simulation now has 2 to 5 devices, as the seed decides, files of more than 1 MiB with their own turns, people who make directories, and a check after every step that no file on any disk has content that nobody wrote. Its directory in memory keeps empty directories, as a real one does, and the daemon in it removes the empty ones that it leaves and those in the way of a new file, as `mylla::fs` does. A failing seed no longer stops the others; `MYLLA_SIM_FROM` picks where to start, and `seeds.txt` lists the seeds that found bugs, which run every time. `fs::in_memory` puts the directory in memory and a real one through the same random changes and compares them after each, so the mock stays honest. `tests/crash.rs` kills a real daemon with `kill -9` while files are saved and written on both devices (T4). Found: an empty directory that a person left blocked a file for good (seed 7), and a refused change that was taken back kept its file from the folder's changes until a restart (seed 2598). CI runs 1,000 more seeds in a release build. Before the PR, 30,000 seeds passed (T3), and so did 50 rounds of `kill -9`, 25 for each daemon (T4).
 
-**Gate for every phase:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. CI runs on Ubuntu. Locally, use at most 2 parallel build jobs.
+**Gate for every phase:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. CI runs it on Ubuntu, and the tests also on macOS, with musl and with Rust 1.91 (section 8). Locally, use at most 2 parallel build jobs.
 
 ## 8. Phases
 
@@ -683,6 +688,8 @@ The simulation starts in Core and grows with each phase, as the spec asks ("from
 If time runs short, cut in this order: Git export, leases, `purge`, LAN discovery for sync. Never cut D1 to D15.
 
 **The first release, v0.1.0** (Fredrik, 2026-12-15) adds LAN pairing, removing a member, retention and garbage collection with `mylla purge`, the background scrub, leases, `mylla git export`, CI on macOS, musl and the MSRV 1.91, and the power-loss test, and ships prebuilt binaries from a tag (OPEN-QUESTIONS).
+
+**As built for the release.** `mylla --version` names the version and the commit (`build.rs`). CI (`.github/workflows/ci.yml`) runs the gate on Ubuntu, and the tests on macOS 15 on Apple silicon and Intel, with musl on x86_64 and aarch64, and with Rust 1.91. The built binary then runs two daemons (`scripts/smoke.sh`), and on macOS the daemon runs under launchd with the agent in `dist/` (`scripts/launchd.sh`). `.github/workflows/release.yml` builds a release from a pushed tag `v*`. It checks that the tag is the version in `Cargo.toml` and that `docs/releases/<tag>.md` has the notes, builds the four targets without a cache, each on its own kind of runner, signs the macOS ones ad hoc, runs two daemons from each, and packs `mylla-<version>-<target>.tar.gz` with the license, the README and the service files. Then it writes `SHA256SUMS`, attests the build provenance (`actions/attest-build-provenance`) and publishes the release, with the built-in token, which may write only in those last two jobs. A pull request that changes how a release is built, or a run by hand, does all but attest and publish.
 
 ## 9. Known risks
 
@@ -706,7 +713,7 @@ If time runs short, cut in this order: Git export, leases, `purge`, LAN discover
 - **Late writes to a replaced file.** A program that still writes into the old file more than 1 s after Mylla replaced it writes into a file that is gone. Before that, the write is kept (D3). Between the last look at the old file and its removal there are microseconds in which a save would be lost. Editors that save into a new file and rename it are safe.
 - **Which directory it is.** When a directory was made is part of its id. On a Mac, setting the folder's own mtime earlier than that also moves it, and then the mount refuses the directory until it is opened with `has_moved`. File systems that number inodes anew each time a disk is mounted (FAT and exFAT on Linux, as we read the kernel) cause the same refusal. A copy that keeps both the inode and the time when the directory was made, such as a block-level clone of a disk, cannot be told from the original. Not tested on those file systems.
 - **A held file waits for the next start.** If the names of a file have changed but the directory cannot be synced, or a swap cannot be sorted out after a crash, the file is left alone until the mount is opened again, also after the disk has recovered.
-- **macOS is not tested yet.** The code has the paths for it (`RENAME_SWAP`, names in decomposed form, names that differ only in letter case, FSEvents through `notify`), but only Linux has run it. A directory that is renamed only in letter case on a Mac is not seen as a move.
+- **macOS runs only in CI.** The tests pass on macOS 15 on Apple silicon and Intel, on APFS, which ignores letter case and Unicode form, with FSEvents through `notify` and `RENAME_SWAP`, and the daemon runs under launchd there. The test that runs the simulation's directory in memory against a real one found two ways in which APFS renames differently, and the model follows them now. Nobody uses Mylla on a Mac day to day yet. Multicast does not come back on GitHub's macOS runners, so pairing over real mDNS has only run on Linux. A directory that is renamed only in letter case on a Mac is not seen as a move.
 - **inotify needs one watch per directory,** ignored ones included. If the system limit is reached, Mylla looks at everything every 10 s and says so in `status`. A large `node_modules/` or `target/` makes that more likely.
 - **Members are trusted.** A member can write a script into the folder that someone else runs. Mylla shows who did it, but does not prevent it.
 - **A reader whose word is lost.** A new device that joins as a reader and then crashes, or whose `Joined` post is lost, before the member hears it, is not bound, since its claim could be an old one (6.3). It has the folder, nobody lets it in, and it cannot pair again into a folder that it has. A new device that stops in an orderly way says that it did not join. A writer in the same spot is bound.
