@@ -1209,6 +1209,9 @@ async fn the_newest_version_comes_before_those_that_it_replaced() {
     a.write("first.md", b"1").await.unwrap();
     synced(&[&a, &b], 1).await;
     a.store.slow_down(20);
+    // Faster than the line, also on a slow machine, where a save can take longer than sending a
+    // version: nothing is sent until all are saved and their ops are there.
+    let line = a.store.line.lock().await;
     for i in 0..VERSIONS {
         let data = noise(&i.to_string(), 1_500_000);
         a.write("a.bin", &data).await.unwrap();
@@ -1218,6 +1221,7 @@ async fn the_newest_version_comes_before_those_that_it_replaced() {
         b.folder.view(counts).await.unwrap()
     };
     until("told", async || b.ops().await == VERSIONS + 1).await;
+    drop(line);
     until("there", async || counts().await.0 == 0).await;
     let (_, older) = counts().await;
     println!("{older} older versions to come");
