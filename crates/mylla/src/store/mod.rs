@@ -95,6 +95,12 @@ pub trait ContentStore: Send + Sync + 'static {
     /// The number of bytes that the store takes up.
     async fn size(&self) -> Result<u64>;
 
+    /// Writes everything down and lets the store's files go, so that it can be opened again at
+    /// once. After this, every other call fails.
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// The room on the disk that the store is on. `None` for one in memory.
     async fn disk(&self) -> Result<Option<Disk>> {
         Ok(None)

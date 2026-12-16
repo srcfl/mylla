@@ -409,7 +409,7 @@ impl Daemon {
     pub async fn close(&self) {
         self.0.cancel.cancel();
         let folders: Vec<_> = lock(&self.0.folders).values().cloned().collect();
-        for open in folders {
+        for open in &folders {
             if let Some(mount) = open.mount.lock().await.take() {
                 mount.close().await;
             }
@@ -417,6 +417,13 @@ impl Daemon {
         self.0.tasks.close();
         self.0.tasks.wait().await;
         self.0.node.shutdown().await;
+        // iroh-blobs lets its files go only once it has shut down, which dropping it does not
+        // wait for.
+        for open in &folders {
+            if let Err(error) = open.folder.store().close().await {
+                warn!(folder = %open.id(), %error, "cannot close the content store");
+            }
+        }
     }
 
     /// Opens a folder from its directory in the home directory. `members` are added before its
@@ -1206,5 +1213,32 @@ mod tests {
         assert!(server.is_some());
         let nothing = connect(&Settings::default(), &me(), |_| None).unwrap();
         assert!(nothing.is_none());
+    }
+
+    /// Once `close` returns, the folders' indexes and stores are let go: a daemon that starts
+    /// right after opens every folder, however soon.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_daemon_that_starts_right_after_has_the_folders() {
+        crate::install_crypto();
+        let dir = tempfile::tempdir().unwrap();
+        let (home, files) = (dir.path().join("home"), dir.path().join("files"));
+        for dir in [&home, &files] {
+            fs::create_dir(dir).unwrap();
+        }
+        let config = "agent = \"alice-claude\"\nperson = \"alice\"\nrelay = \"off\"\n\
+                      lookup = \"off\"\nlisten = \"127.0.0.1:0\"\nmyllra = \"off\"\n";
+        fs::write(home.join("config.toml"), config).unwrap();
+        let mut daemon = Daemon::start(&home, Options::default()).await.unwrap();
+        daemon.share(&files, None).await.unwrap();
+        for _ in 0..10 {
+            let dir = daemon.folders().pop().unwrap().dir.clone();
+            daemon.close().await;
+            drop(daemon);
+            let store = IrohStore::open(&dir.join("blobs")).await;
+            store.unwrap().close().await.unwrap();
+            daemon = Daemon::start(&home, Options::default()).await.unwrap();
+            assert_eq!(daemon.folders().len(), 1);
+        }
+        daemon.close().await;
     }
 }

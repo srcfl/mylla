@@ -192,6 +192,10 @@ async fn offer(shared: &Shared, live: &mut HashSet<iroh_blobs::Hash>) -> Protect
 
 #[async_trait]
 impl ContentStore for IrohStore {
+    async fn close(&self) -> Result<()> {
+        IrohStore::close(self).await
+    }
+
     async fn put(&self, blob: Bytes) -> Result<Hash> {
         let _storing = self.gc.storing().await;
         let (id, len) = (Hash::of(&blob), blob.len() as u64);
