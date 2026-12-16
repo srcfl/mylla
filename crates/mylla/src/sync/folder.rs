@@ -12,7 +12,7 @@ use std::{
 use bytes::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
 use mylla_core::{
-    chunk::{Content, ContentError, MIN_CHUNK},
+    chunk::{Content, ContentError},
     engine::{Effect, Engine, Event, Fetched, Link, WriteError},
     id::{DeviceId, FolderId, OpId},
     member::MemberSet,
@@ -64,12 +64,6 @@ const RECORDS_AT_ONCE: usize = 32;
 /// A peer gets the records once, and then only new ones, but all of them again this often, for
 /// those that it could not take or check yet.
 const RECORDS_AGAIN: Duration = Duration::from_secs(3600);
-/// A version that does not fit on the disk is not fetched, but it may be here all the same, as
-/// after a start. To find that out, a fetch looks up at most this many blobs for each 16 KiB of the
-/// disk. A file whose chunks are on the disk has no more: at most a chunk for each 16 KiB, and a node
-/// for every four entries. So a record that claims any size costs no more than one of about the
-/// size of the disk (Q11).
-const LOOKUPS: u64 = 2;
 
 /// Records from peers, with the device that sent them.
 pub struct Found {
@@ -384,10 +378,12 @@ impl Folder {
     /// Makes an op of a change on this device, and sends it to all peers.
     ///
     /// Import the content into the [`store`](Self::store) first. If it is not there, as can be with
-    /// an older version, it is fetched, and without it there is no op.
+    /// an older version, it is fetched, and without it there is no op. Finding out costs no more
+    /// than a fetch would (Q11): the content may be a peer's, as for a restore.
     pub async fn write(&self, write: LocalWrite) -> Result<OpId, SyncError> {
         if let Some(content) = write.kind.content()
-            && !self.0.store.missing(content, 1).await?.is_empty()
+            && !self.is_here_without_room(content, false).await?
+            && !store::is_all_here(&*self.0.store, content, false, u64::MAX).await?
         {
             self.repair(content).await?;
         }
@@ -510,29 +506,16 @@ impl Folder {
         priority: Priority,
         writers: &BTreeSet<DeviceId>,
     ) -> Result<Fetched, StoreError> {
+        if self.is_here_without_room(content, repair).await? {
+            return Ok(Fetched::All);
+        }
         let Shared {
             id,
             store,
             peers,
             coming,
-            not_here,
             ..
         } = &*self.0;
-        // What does not fit is not fetched (Q11). It may be here all the same.
-        if let Some(disk) = store.disk().await?
-            && let Err(no_room) = disk.fits(content.size)
-        {
-            let not_here = || not_here.lock().unwrap_or_else(PoisonError::into_inner);
-            if not_here().contains(content) {
-                return Err(no_room.into());
-            }
-            let most = disk.size / MIN_CHUNK as u64 * LOOKUPS;
-            if store::is_all_here(&**store, content, repair, most).await? {
-                return Ok(Fetched::All);
-            }
-            not_here().insert(*content);
-            return Err(no_room.into());
-        }
         let sources = |ready: &BTreeMap<Link, DeviceId>| {
             let devices: BTreeSet<_> = ready.values().copied().collect();
             let found = devices.into_iter().filter_map(|device| {
@@ -559,6 +542,34 @@ impl Folder {
         };
         let ready = self.0.ready.subscribe();
         fetch::fetch(&**store, coming, content, repair, priority, ready, sources).await
+    }
+
+    /// What does not fit on the disk of the store is not fetched (Q11), but it may be here all the
+    /// same. Then this is `true`, and if not, it fails with [`NoRoom`](StoreError::NoRoom). `false`
+    /// for a file that fits: its size bounds the work.
+    async fn is_here_without_room(
+        &self,
+        content: &Content,
+        repair: bool,
+    ) -> Result<bool, StoreError> {
+        let Shared {
+            store, not_here, ..
+        } = &*self.0;
+        let Some(disk) = store.disk().await? else {
+            return Ok(false);
+        };
+        let Err(no_room) = disk.fits(content.size) else {
+            return Ok(false);
+        };
+        let not_here = || not_here.lock().unwrap_or_else(PoisonError::into_inner);
+        if not_here().contains(content) {
+            return Err(no_room.into());
+        }
+        if store::is_all_here(&**store, content, repair, disk.most_lookups()).await? {
+            return Ok(true);
+        }
+        not_here().insert(*content);
+        Err(no_room.into())
     }
 
     /// Talks to a device about this folder until the stream ends.

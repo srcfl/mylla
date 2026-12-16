@@ -11,6 +11,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -388,6 +389,41 @@ async fn the_start_of_a_file() {
         assert_eq!(start, first[..1000]);
         let error = store.read_start(&content, first.len() as u64 + 1).await;
         assert!(matches!(error, Err(StoreError::Missing(id)) if id == missing));
+    }
+}
+
+/// A writer can put a few nodes in every member's store, each naming the one below 32 times, over
+/// the empty blob, which iroh-blobs has without any put. Reading the start of that file, as of the
+/// rules about what to ignore, went on for 2^50 chunks of no bytes. Now it takes what the bytes need
+/// (D13).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_of_a_tree_of_empty_chunks_is_refused_at_once() {
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let mut below = store.put(Bytes::new()).await.unwrap();
+        assert_eq!(below, Hash::of(b""));
+        for level in 0..=9 {
+            below = store.put(node(level, &[below; 32])).await.unwrap();
+        }
+        let content = Content {
+            size: u64::MAX,
+            exec: false,
+            tree: below,
+            root: Hash::of(b"file"),
+        };
+        let read = tokio::time::timeout(Duration::from_secs(10), async {
+            (
+                store.read_start(&content, 64 * 1024).await,
+                store.read(&content, u64::MAX).await,
+            )
+        });
+        let (start, whole) = read.await.expect("it stops");
+        for refused in [start, whole] {
+            assert!(
+                matches!(refused, Err(StoreError::Content(ContentError::BadFile))),
+                "{refused:?}"
+            );
+        }
     }
 }
 

@@ -998,9 +998,15 @@ async fn has_now(
 }
 
 /// Whether all of a file is in the store, as far as a tree of its size can name blobs. A tree that
-/// names more is not looked through (decision D13).
+/// names more is not looked through (decision D13). Nor is one of a size that does not fit on the
+/// disk of the store, past what a file on that disk can name, as for a fetch (Q11).
 async fn is_here(store: &dyn ContentStore, content: &Content) -> bool {
-    let most = 2 * (content.size / MIN_CHUNK as u64 + 1) + 64;
+    let mut most = 2 * (content.size / MIN_CHUNK as u64 + 1) + 64;
+    if let Ok(Some(disk)) = store.disk().await
+        && disk.fits(content.size).is_err()
+    {
+        most = most.min(disk.most_lookups());
+    }
     let here = store::is_all_here(store, content, false, most).await;
     here.unwrap_or(false)
 }
@@ -1983,6 +1989,79 @@ mod tests {
         ) -> store::Result<()> {
             self.0.serve(to, from).await
         }
+    }
+
+    /// A store on a full disk of 64 MiB.
+    struct Full(crate::store::MemStore);
+
+    #[async_trait::async_trait]
+    impl ContentStore for Full {
+        async fn put(&self, blob: bytes::Bytes) -> store::Result<Hash> {
+            self.0.put(blob).await
+        }
+
+        async fn get(&self, id: Hash, max: u64) -> store::Result<Option<bytes::Bytes>> {
+            self.0.get(id, max).await
+        }
+
+        async fn has(&self, id: Hash) -> store::Result<bool> {
+            self.0.has(id).await
+        }
+
+        async fn flush(&self) -> store::Result<()> {
+            Ok(())
+        }
+
+        async fn size(&self) -> store::Result<u64> {
+            self.0.size().await
+        }
+
+        async fn disk(&self) -> store::Result<Option<store::Disk>> {
+            Ok(Some(store::Disk {
+                free: 0,
+                size: 64 << 20,
+            }))
+        }
+
+        async fn serve(
+            &self,
+            to: ::iroh::endpoint::SendStream,
+            from: ::iroh::endpoint::RecvStream,
+        ) -> store::Result<()> {
+            self.0.serve(to, from).await
+        }
+    }
+
+    /// A writer can put a few nodes in every member's store that name each other over and over,
+    /// over one chunk, and a record that claims any size over them (Q11). The export looked up
+    /// every place of that tree, 2^50 of them, before it wrote any. Now it looks up at most what a
+    /// file on the disk of the store can have, and a file that is here still counts as here.
+    #[tokio::test]
+    async fn a_record_that_claims_more_than_the_disk_costs_what_the_disk_holds() {
+        let store = Full(crate::store::MemStore::default());
+        let here = store
+            .0
+            .import(Box::new(&b"here\n"[..]), false)
+            .await
+            .unwrap();
+        assert!(is_whole(&store, &here).await.unwrap());
+
+        let chunk = bytes::Bytes::from(vec![7; MIN_CHUNK]);
+        let mut below = store.put(chunk).await.unwrap();
+        for level in 0..=9 {
+            let node: Vec<u8> = std::iter::once(level)
+                .chain((0..32).flat_map(|_| below.0))
+                .collect();
+            below = store.put(node.into()).await.unwrap();
+        }
+        let claims = Content {
+            size: u64::MAX,
+            exec: false,
+            tree: below,
+            root: Hash::of(b"file"),
+        };
+        let whole = timeout(Duration::from_secs(10), is_whole(&store, &claims));
+        assert!(!whole.await.expect("it stops").unwrap());
     }
 
     /// What an op wrote goes from a repository that the export made once the op no longer counts,

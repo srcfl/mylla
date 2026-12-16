@@ -356,12 +356,17 @@ impl Verifier {
     }
 
     /// Checks the next chunk. Use `data` only if this returns `Ok`.
+    ///
+    /// Each chunk but the last has at least [`MIN_CHUNK`] bytes, as [`split`] cuts them, and none is
+    /// empty. So whoever reads the start of a file reads no more chunks than its bytes need, however
+    /// many the tree names (decision D13).
     pub fn chunk(&mut self, id: Hash, data: &[u8]) -> Result<(), ContentError> {
         if Hash::of(data) != id {
             return Err(ContentError::BadBlob(id));
         }
         self.size += data.len() as u64;
-        if self.size > self.content.size {
+        let is_short = data.len() < MIN_CHUNK && self.size < self.content.size;
+        if data.is_empty() || is_short || self.size > self.content.size {
             return Err(ContentError::BadFile);
         }
         self.root.update(data);
@@ -755,6 +760,59 @@ mod tests {
             let content = Content { size, ..swapped };
             assert_eq!(join(&content, &blobs), refused);
         }
+    }
+
+    /// `split` cuts no empty chunk, and no short one but the last. A tree that names such chunks,
+    /// as a writer can make one, is not the file. Otherwise a tree of a few nodes over the empty
+    /// blob, which every store has, would keep whoever reads the start of the file going for good,
+    /// and with any number of short chunks it would read far more chunks than bytes (D13).
+    #[test]
+    fn refuses_empty_chunks_and_short_ones_before_the_end() {
+        let refused = Err(ContentError::BadFile);
+        let (empty, mut blobs) = (Hash::of(b""), Blobs::new());
+        blobs.insert(empty, Bytes::new());
+        let mut below = empty;
+        for level in 0..=6 {
+            let node = node(level, &[below; 32]);
+            below = Hash::of(&node);
+            blobs.insert(below, node);
+        }
+        let content = Content {
+            size: u64::MAX,
+            exec: false,
+            tree: below,
+            root: Hash::of(b"file"),
+        };
+        assert_eq!(join(&content, &blobs), refused);
+
+        // An empty chunk after the last byte.
+        let (content, mut blobs) = cut(noise("whole").take(1_000_000));
+        assert!(join(&content, &blobs).is_ok());
+        let (root, nodes) = tree(chunks(&content, &blobs).into_iter().chain([empty]));
+        blobs.extend(nodes);
+        blobs.insert(empty, Bytes::new());
+        let content = Content {
+            tree: root,
+            ..content
+        };
+        assert_eq!(join(&content, &blobs), refused);
+
+        // A short chunk before the last, for a size that has room for two.
+        let (first, second) = (bytes("first", 100), bytes("second", MIN_CHUNK));
+        let ids = [&first, &second].map(|chunk| Hash::of(chunk));
+        let (root, nodes) = tree(ids);
+        blobs.extend(nodes);
+        blobs.extend(
+            ids.into_iter()
+                .zip([&first, &second].map(|c| c.clone().into())),
+        );
+        let content = Content {
+            size: (MIN_CHUNK + 100) as u64,
+            exec: false,
+            tree: root,
+            root: Hash::of(&[first, second].concat()),
+        };
+        assert_eq!(join(&content, &blobs), refused);
     }
 
     /// No size limit: a file of more than 64 GiB, which v0 refused before it had a tree.

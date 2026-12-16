@@ -124,8 +124,9 @@ struct Store {
     /// How many milliseconds it takes to send a blob. Without it, as fast as possible.
     pace: AtomicU64,
     line: Mutex<()>,
-    /// Whether its disk looks full.
+    /// Whether its disk looks full, and how large it looks then.
     is_full: AtomicBool,
+    full_size: AtomicU64,
     /// How often a blob was looked up here.
     looks: AtomicU64,
 }
@@ -140,6 +141,7 @@ impl Store {
             pace: AtomicU64::new(0),
             line: Mutex::new(()),
             is_full: AtomicBool::new(false),
+            full_size: AtomicU64::new(1 << 40),
             looks: AtomicU64::new(0),
         }
     }
@@ -190,7 +192,7 @@ impl ContentStore for Store {
         match self.is_full.load(Ordering::Relaxed) {
             true => Ok(Some(Disk {
                 free: 0,
-                size: 1 << 40,
+                size: self.full_size.load(Ordering::Relaxed),
             })),
             false => self.inner.disk().await,
         }
@@ -1010,6 +1012,53 @@ async fn a_file_that_is_here_stays_here_on_a_full_disk() {
     assert_eq!(store.count().1, 0, "nothing came");
     node.close().await;
     store.inner.close().await.unwrap();
+}
+
+/// A writer can put a few nodes in every member's store that name each other over and over, and a
+/// record that claims any size over them (Q11). A write of that content, as a restore of the
+/// writer's version or the deletion of a conflict copy that keeps it, looked up every place of the
+/// tree before it made an op: 2^50 of them. Now it costs what a fetch does, at most two lookups for
+/// each 16 KiB of the disk, and once until the next start. A file that is here is still written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_of_a_record_that_claims_any_size_looks_up_what_the_disk_holds() {
+    let b = Device::new(0, &[0]).await;
+    let here = b.import(&noise("here", 300_000)).await;
+    b.store.full_size.store(64 << 20, Ordering::Relaxed);
+    b.store.is_full.store(true, Ordering::Relaxed);
+    b.put("here.bin", here).await.unwrap();
+
+    let mut below = b.store.put(noise("chunk", MIN_CHUNK).into()).await.unwrap();
+    for level in 0..=9u8 {
+        let node: Vec<u8> = [level].into_iter().chain([below.0; 32].concat()).collect();
+        below = b.store.put(node.into()).await.unwrap();
+    }
+    let content = Content {
+        size: u64::MAX,
+        exec: false,
+        tree: below,
+        root: Hash::of(b"file"),
+    };
+    let write = local_write(
+        0,
+        OpKind::Put {
+            path: path("copy"),
+            content,
+        },
+        vec![],
+    );
+    for most in [2 * 4096, 0] {
+        let before = b.store.looks.load(Ordering::Relaxed);
+        let written = timeout(Duration::from_secs(20), b.folder.write(write.clone())).await;
+        let error = written.expect("it stops").unwrap_err();
+        assert!(
+            matches!(error, SyncError::Store(StoreError::NoRoom(_))),
+            "{error}"
+        );
+        let looks = b.store.looks.load(Ordering::Relaxed) - before;
+        assert!(looks <= most, "{looks}");
+    }
+    assert_eq!(b.heads("copy").await, []);
+    b.close().await;
 }
 
 /// A tree that cannot be the file's is the fault of its record, so no peer can help. The folder

@@ -4,6 +4,8 @@
 
 use std::{io, os::fd::AsFd, path::Path};
 
+use mylla_core::chunk::MIN_CHUNK;
+
 #[cfg(target_vendor = "apple")]
 use rustix::fs::{fstatfs as fstat_disk, statfs as stat_disk};
 #[cfg(not(target_vendor = "apple"))]
@@ -12,6 +14,12 @@ use rustix::fs::{fstatvfs as fstat_disk, statvfs as stat_disk};
 /// How much of a disk stays free: one part in this many, as in Syncthing (`minDiskFree`). Other
 /// programs, and the folder's own index, need room as well.
 const SPARE: u64 = 100;
+/// A version that does not fit on the disk is not fetched, but it may be here all the same, as
+/// after a start. To find that out, a fetch, a write of it or `mylla git export` looks up at most
+/// this many blobs for each 16 KiB of the disk. A file whose chunks are on the disk has no more: at most a chunk for each 16 KiB, and a node
+/// for every four entries. So a record that claims any size costs no more than one of about the
+/// size of the disk (Q11).
+const LOOKUPS: u64 = 2;
 
 /// The room on the file system of a file or directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +59,12 @@ impl Disk {
                 free: self.free,
             }),
         }
+    }
+
+    /// The most blobs to look up to find out whether all of a file is here, whatever size its record
+    /// claims: as many as a file whose blobs are on this disk can have.
+    pub fn most_lookups(self) -> u64 {
+        self.size / MIN_CHUNK as u64 * LOOKUPS
     }
 
     /// How many bytes fit.
