@@ -100,6 +100,19 @@ impl Ignore {
     }
 }
 
+/// A hash of all that decides what [`Ignore::all`] ignores with these versions of the rules: also
+/// the rules that are Mylla's own, which a later version of Mylla may change.
+pub fn key(versions: &[impl AsRef<str>]) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key("mylla 2026-12-16 ignore rules");
+    let lists = [ALWAYS.join("\n"), DEFAULTS.join("\n")];
+    let texts = lists.iter().map(String::as_str);
+    for text in texts.chain(versions.iter().map(AsRef::as_ref)) {
+        hasher.update(&(text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// The rules at the start of a file of `size` bytes. Only the first [`MAX_RULES`] count, and if that
 /// cuts off a line, the rest of it does not count either.
 pub fn rules_in(start: &[u8], size: u64) -> String {

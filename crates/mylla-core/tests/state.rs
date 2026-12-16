@@ -222,6 +222,41 @@ fn writes_at_the_same_time_are_both_heads() {
     assert_eq!(a.state.heads(&path("a.md")).len(), 1);
 }
 
+/// Git export lays the ops out in this order: each after those that it names, the same on every
+/// device, whatever order they came in.
+#[test]
+fn every_op_comes_after_the_ones_it_names() {
+    let members = writers(2);
+    let (mut a, mut b) = (Device::new(0, &members), Device::new(1, &members));
+    let first = a.write(put("a.md", "base"));
+    b.take([&first]);
+    let by_b = [b.write(put("b.md", "1")), b.write(put("a.md", "by b"))];
+    let by_a = a.write(put("a.md", "by a"));
+    b.take([&by_a]);
+    a.take(by_b.iter().rev());
+    a.write(put("a.md", "both"));
+
+    let order = |device: &Device| -> Vec<OpId> {
+        let entries = device.state.in_order();
+        entries.iter().map(|entry| entry.id).collect()
+    };
+    let in_order = order(&a);
+    assert_eq!(in_order.len(), 5);
+    for (at, id) in in_order.iter().enumerate() {
+        let op = a.state.op(id).unwrap();
+        for named in op.names() {
+            let before = in_order.iter().position(|id| *id == named).unwrap();
+            assert!(before < at, "{named} comes after {id}");
+        }
+    }
+    let all: Vec<_> = in_order
+        .iter()
+        .filter_map(|id| a.state.signed(id))
+        .collect();
+    b.take(all.iter().rev());
+    assert_eq!(order(&b), in_order);
+}
+
 /// More heads than one op can name.
 #[test]
 fn a_conflict_with_many_heads_is_settled_in_steps() {

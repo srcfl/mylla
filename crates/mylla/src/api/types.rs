@@ -660,3 +660,44 @@ pub struct PairAcceptReply {
     #[serde(default)]
     pub via: String,
 }
+
+/// `mylla git export`: the history of a folder as commits on a branch of a Git repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitExportRequest {
+    /// The folder's name or id. Without it, the only folder.
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// An absolute path: a Git repository, or a directory that is empty or not there yet, which
+    /// becomes a bare repository.
+    pub repo: String,
+    /// `mylla/<folder name>` without it.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Only the changes from this time on, as `2026-12-01` or `2026-12-01T09:30:00Z`. What came
+    /// before is one commit.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// One commit for each window of time, such as `5m`, instead of one for each change.
+    #[serde(default)]
+    pub batch: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitExportReply {
+    pub repo: String,
+    pub branch: String,
+    /// The commit at the top of the branch. None if the folder has no change to export.
+    pub head: Option<String>,
+    /// How many commits the branch has.
+    pub commits: usize,
+    /// How many this run wrote. None if nothing changed since the last run.
+    pub written: usize,
+    /// How many commits of an earlier run were replaced, as after a change that came in late, a
+    /// purge or new ignore rules.
+    pub replaced: usize,
+    /// How many files were left out, since their content is not on this device.
+    pub missing: usize,
+    /// Whether Git deleted the replaced commits from the repository, since they had content that
+    /// was purged or that the folder ignores now.
+    pub pruned: bool,
+}

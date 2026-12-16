@@ -5,6 +5,7 @@
 //! bound to.
 
 mod channel;
+mod export;
 mod keys;
 mod leases;
 mod members;
@@ -153,6 +154,8 @@ struct Inner {
     adding: tokio::sync::Mutex<()>,
     /// Held while a folder's stored content is scrubbed: one at a time.
     scrubbing: tokio::sync::Mutex<()>,
+    /// Held while a folder is exported to Git: one at a time.
+    exporting: tokio::sync::Mutex<()>,
     /// The folders that this device is pairing into, one pairing each.
     pairing_into: Mutex<BTreeSet<FolderId>>,
     reads: Mutex<Reads>,
@@ -296,6 +299,7 @@ impl Daemon {
             folders: Mutex::default(),
             adding: tokio::sync::Mutex::default(),
             scrubbing: tokio::sync::Mutex::default(),
+            exporting: tokio::sync::Mutex::default(),
             pairing_into: Mutex::default(),
             reads: Mutex::new(Reads::new(MAX_READS)),
             cancel: CancellationToken::new(),

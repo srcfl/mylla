@@ -221,6 +221,40 @@ fn two_daemons_and_the_commands_of_the_readme() {
         let posts = fs::read_to_string(channels.join("demo.jsonl")).unwrap();
         posts.contains("mylla: alice-files: bob-claude changed notes.md")
     });
+
+    // Alice's agent takes a lease before a long rewrite. Bob's sees it, and cannot take it.
+    let notes = on_alice.to_str().unwrap();
+    let leased = alice.ok(&["lease", notes, "--note", "rewriting", "--ttl", "5m"]);
+    assert!(leased.starts_with("Leased notes.md until "), "{leased}");
+    assert!(leased.ends_with(": \"rewriting\".\n"), "{leased}");
+    let held = bob.run(&["lease", "notes.md", "--folder", "alice-files"]);
+    let why = String::from_utf8_lossy(&held.stderr);
+    assert!(
+        !held.status.success() && why.contains("alice-claude (alice) holds a lease on notes.md"),
+        "{why}"
+    );
+    let status = bob.ok(&["status"]);
+    assert!(
+        status.contains("leased by alice-claude (alice): notes.md until"),
+        "{status}"
+    );
+    let released = alice.ok(&["lease", notes, "--release"]);
+    assert_eq!(released, "Released the lease on notes.md.\n");
+
+    // The history becomes Git commits, on a branch of their own; a second run writes nothing.
+    let repo = dir.path().join("export.git");
+    let repo = repo.to_str().unwrap();
+    let exported = alice.ok(&["git", "export", "alice-files", repo]);
+    assert!(exported.starts_with("Wrote "), "{exported}");
+    assert!(
+        exported.contains(" commits of mylla/alice-files in "),
+        "{exported}"
+    );
+    let again = alice.ok(&["git", "export", files, repo]);
+    assert!(
+        again.contains("mylla/alice-files in ") && again.contains(" commits already"),
+        "{again}"
+    );
 }
 
 /// `mylla mcp` speaks MCP on stdio and passes each call to the daemon.

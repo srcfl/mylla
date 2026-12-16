@@ -1149,6 +1149,15 @@ impl FolderState {
         })
     }
 
+    /// Every op that is here, each after the ops that it names: by lamport time, then writer and id,
+    /// as [`history`](Self::history) orders a file's, oldest first. The same on every peer that has
+    /// the same ops, whatever order they came in.
+    pub fn in_order(&self) -> Vec<LogEntry<'_>> {
+        let mut entries: Vec<_> = self.ops.keys().filter_map(|id| self.entry(id)).collect();
+        entries.sort_by_key(|entry| (entry.op.lamport, entry.op.writer, entry.id));
+        entries
+    }
+
     /// Everything that happened to a file, latest first. Follows the file back through moves.
     pub fn history(&self, path: &RelPath) -> Vec<LogEntry<'_>> {
         let versions = self.paths.get(path).map(|state| &state.versions);

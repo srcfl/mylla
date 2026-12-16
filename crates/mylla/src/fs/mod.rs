@@ -122,13 +122,36 @@ pub async fn is_ignored(folder: &Folder, path: &RelPath) -> Result<bool, SyncErr
     if Ignore::always().is_ignored(path.as_str(), false) {
         return Ok(true);
     }
-    let (_, contents, _) = folder.view(|engine| rule_versions(engine, true)).await?;
-    let mut rules = Vec::new();
-    for content in contents {
-        let start = folder.read_start(&content, MAX_RULES).await?;
-        rules.push(rules_in(&start, content.size));
+    Ok(Rules::of(folder).await?.is_ignored(path))
+}
+
+/// What a folder keeps out now, as [`is_ignored`] tells it.
+pub struct Rules {
+    ignore: Ignore,
+    texts: Vec<String>,
+}
+
+impl Rules {
+    /// Fails if the rules cannot be read.
+    pub async fn of(folder: &Folder) -> Result<Self, SyncError> {
+        let (_, contents, _) = folder.view(|engine| rule_versions(engine, true)).await?;
+        let mut texts = Vec::new();
+        for content in contents {
+            let start = folder.read_start(&content, MAX_RULES).await?;
+            texts.push(rules_in(&start, content.size));
+        }
+        let ignore = Ignore::all(&texts);
+        Ok(Self { ignore, texts })
     }
-    Ok(Ignore::all(&rules).is_ignored(path.as_str(), false))
+
+    pub fn is_ignored(&self, path: &RelPath) -> bool {
+        self.ignore.is_ignored(path.as_str(), false)
+    }
+
+    /// The same for the same rules, and different for others.
+    pub fn key(&self) -> String {
+        ignore::key(&self.texts)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -83,6 +83,7 @@ pub fn router(daemon: Daemon, stop: CancellationToken) -> Router {
         .route("/v0/blame", post(blame))
         .route("/v0/lease", post(lease))
         .route("/v0/lease/release", post(release))
+        .route("/v0/git/export", post(git_export))
         .route("/v0/watch", get(watch))
         .route("/v0/passkey/register", post(register_passkey))
         .route("/v0/passkey/login", post(login_passkey))
@@ -225,6 +226,13 @@ async fn release(
     Json(r): Json<ReleaseRequest>,
 ) -> Reply<types::ReleaseReply> {
     Ok(Json(daemon.release(r).await?))
+}
+
+async fn git_export(
+    State(daemon): State<Daemon>,
+    Json(r): Json<types::GitExportRequest>,
+) -> Reply<types::GitExportReply> {
+    Ok(Json(daemon.git_export(r).await?))
 }
 
 /// How long a call waits for a ceremony to end. The client asks again.

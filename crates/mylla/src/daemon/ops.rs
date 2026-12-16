@@ -248,7 +248,7 @@ fn hex_versions(versions: &[VersionId]) -> Vec<String> {
     versions.iter().map(ToString::to_string).collect()
 }
 
-fn kind(op: &Op) -> &'static str {
+pub(super) fn kind(op: &Op) -> &'static str {
     match op.kind {
         OpKind::Put { .. } => "put",
         OpKind::Delete { .. } => "delete",

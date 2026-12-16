@@ -8,12 +8,12 @@ use tokio::time::{Instant, timeout_at};
 
 use super::types::{
     BlameReply, BlameRequest, CeremonyOutcome, CeremonyReply, CeremonyRequest, DiffReply,
-    DiffRequest, ErrorReply, JoinReply, JoinRequest, LeaseReply, LeaseRequest, ListReply, LogEntry,
-    LogReply, MemberRemoveReply, MemberRemoveRequest, PairAcceptReply, PairAcceptRequest,
-    PairAnswerRequest, PairNextRequest, PairOfferReply, PairOfferRequest, PairState, PasskeyInfo,
-    PasskeyList, PurgeReply, PurgeRequest, ReadReply, ReadRequest, RegisterRequest, ReleaseReply,
-    ReleaseRequest, RemoveRequest, RestoreRequest, ShareReply, ShareRequest, Status, Target,
-    WriteReply, WriteRequest,
+    DiffRequest, ErrorReply, GitExportReply, GitExportRequest, JoinReply, JoinRequest, LeaseReply,
+    LeaseRequest, ListReply, LogEntry, LogReply, MemberRemoveReply, MemberRemoveRequest,
+    PairAcceptReply, PairAcceptRequest, PairAnswerRequest, PairNextRequest, PairOfferReply,
+    PairOfferRequest, PairState, PasskeyInfo, PasskeyList, PurgeReply, PurgeRequest, ReadReply,
+    ReadRequest, RegisterRequest, ReleaseReply, ReleaseRequest, RemoveRequest, RestoreRequest,
+    ShareReply, ShareRequest, Status, Target, WriteReply, WriteRequest,
 };
 
 /// The host name in the URLs. The socket decides where they go.
@@ -126,6 +126,13 @@ impl Client {
 
     pub async fn purge(&self, request: &PurgeRequest) -> Result<PurgeReply, ClientError> {
         self.post("purge", request).await
+    }
+
+    pub async fn git_export(
+        &self,
+        request: &GitExportRequest,
+    ) -> Result<GitExportReply, ClientError> {
+        self.post("git/export", request).await
     }
 
     pub async fn remove_member(

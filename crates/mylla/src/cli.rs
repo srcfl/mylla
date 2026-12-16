@@ -21,10 +21,10 @@ use crate::{
         self, Client,
         mcp::Mcp,
         types::{
-            BlameRequest, Caller, CeremonyReply, DiffRequest, FolderStatus, JoinRequest, LeaseInfo,
-            LeaseRequest, LogEntry, MemberRemoveRequest, Outcome, PairAcceptRequest,
-            PairOfferRequest, PurgeRequest, ReleaseRequest, RemoveRequest, Removed, RestoreRequest,
-            ShareRequest, Target,
+            BlameRequest, Caller, CeremonyReply, DiffRequest, FolderStatus, GitExportReply,
+            GitExportRequest, JoinRequest, LeaseInfo, LeaseRequest, LogEntry, MemberRemoveRequest,
+            Outcome, PairAcceptRequest, PairOfferRequest, PurgeRequest, ReleaseRequest,
+            RemoveRequest, Removed, RestoreRequest, ShareRequest, Target,
         },
     },
     config,
@@ -153,6 +153,11 @@ enum Command {
         #[arg(long)]
         folder: Option<String>,
     },
+    /// Git, for when something in a folder should become reviewed code.
+    Git {
+        #[command(subcommand)]
+        command: GitCommand,
+    },
     /// Who changed a file last, and why.
     Why {
         path: String,
@@ -200,6 +205,35 @@ enum Command {
         /// The agent's session, for calls that name none.
         #[arg(long, env = "MYLLRA_SESSION")]
         session: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GitCommand {
+    /// Writes the folder's history to a Git repository: a commit for each change, by the agent
+    /// that made it, with its reason, session and reference. The same changes give the same
+    /// commits, and a run again writes only what is new. What the folder ignores and what was
+    /// purged is never written, nor are conflict copies.
+    ///
+    /// The repository is one that is there, or a new bare one if the directory is empty or not
+    /// there. The commits go on the branch `mylla/<folder name>`, never on one that is checked
+    /// out. If a change comes in late, or the owner purges a version, the next run writes the
+    /// branch again from there, so push it with `--force-with-lease`.
+    Export {
+        /// The folder's name or id, or its directory.
+        folder: String,
+        /// Where the repository is, or goes.
+        repo: PathBuf,
+        /// Only the changes from this time on, such as 2026-12-01 or 2026-12-01T09:30:00Z; what
+        /// came before is one commit.
+        #[arg(long)]
+        since: Option<String>,
+        /// One commit for each window of time, such as 5m or 1h, instead of one for each change.
+        #[arg(long)]
+        batch: Option<String>,
+        /// The branch to write, instead of `mylla/<folder name>`.
+        #[arg(long)]
+        branch: Option<String>,
     },
 }
 
@@ -336,6 +370,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 text
             })
+        }
+        Command::Git {
+            command:
+                GitCommand::Export {
+                    folder,
+                    repo,
+                    since,
+                    batch,
+                    branch,
+                },
+        } => {
+            let client = client()?;
+            let request = GitExportRequest {
+                folder: Some(folder_named(&client, folder).await?),
+                repo: absolute(&repo)?.display().to_string(),
+                branch,
+                since,
+                batch,
+            };
+            let reply = client.git_export(&request).await?;
+            print.out(&reply, || exported(&reply))
         }
         Command::Login => {
             let client = client()?;
@@ -882,6 +937,60 @@ fn target(folder: Option<String>, path: &str) -> anyhow::Result<Target> {
         None => absolute(Path::new(path))?.display().to_string(),
     };
     Ok(Target { folder, path })
+}
+
+/// A folder's name or id, as it is, or the id of the folder whose directory it names.
+async fn folder_named(client: &Client, folder: String) -> anyhow::Result<String> {
+    if !folder.contains(std::path::MAIN_SEPARATOR) && folder != "." {
+        return Ok(folder);
+    }
+    let dir = absolute(Path::new(&folder))?;
+    let status = client.status().await?;
+    let found = status.folders.into_iter().find(|found| {
+        let path = found.path.as_deref().map(Path::new);
+        path.is_some_and(|path| path == dir)
+    });
+    match found {
+        Some(found) => Ok(found.id),
+        None => bail!("{} is not the directory of a folder", dir.display()),
+    }
+}
+
+/// What `mylla git export` says.
+fn exported(reply: &GitExportReply) -> String {
+    let branch = shown(&reply.branch);
+    let repo = shown(&reply.repo);
+    let mut text = match (&reply.head, reply.written) {
+        (None, _) => format!("The folder has no change to export, so {repo} has no {branch}.\n"),
+        (Some(_), 0) => format!(
+            "{branch} in {repo} has all {} commits already.\n",
+            reply.commits
+        ),
+        (Some(head), written) => format!(
+            "Wrote {written} of the {} commits of {branch} in {repo}, up to {}.\n",
+            reply.commits,
+            &head[..head.len().min(12)]
+        ),
+    };
+    if reply.replaced > 0 {
+        text.push_str(&format!(
+            "They replace the last {} commits of the branch, since changes came in late, were \
+             purged, or the folder ignores other files now. Where the branch was pushed, push it \
+             again with --force-with-lease.\n",
+            reply.replaced
+        ));
+    }
+    if reply.pruned {
+        text.push_str("Git deleted the commits that were replaced from the repository.\n");
+    }
+    if reply.missing > 0 {
+        text.push_str(&format!(
+            "{} files are left out, since their content is not on this device; a device that \
+             keeps all of it, such as a seed, can export them.\n",
+            reply.missing
+        ));
+    }
+    text
 }
 
 /// What `mylla member remove` says of one device.

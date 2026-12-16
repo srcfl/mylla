@@ -108,7 +108,7 @@ Edition 2024, `rust-version = "1.91"` (required by iroh).
 | *dev:* redb | 4.6.0 | store tests edit the database of iroh-blobs to act out a power cut | the version that iroh-blobs uses |
 | *dev:* webauthn-authenticator-rs | 0.6.3 | software passkey in tests | feature `softpasskey` |
 
-Not used: `iroh-gossip` (a folder has 2 to 10 peers, so direct push is enough), `iroh-docs`, `iroh-tickets`, `diffy`, `git2`/`gix` (Git export writes a `git fast-import` stream).
+Not used: `iroh-gossip` (a folder has 2 to 10 peers, so direct push is enough), `iroh-docs`, `iroh-tickets`, `diffy`, `git2`/`gix`. Git export runs the `git` program and writes a `git fast-import` stream: no new crate (only tokio's `process` feature), no C library and no OpenSSL, and Git itself makes the commit ids, so they are the same as any Git's. `git2` would link libgit2, and `gix` would be by far the largest dependency of all, for a feature that needs a Git repository, and so Git, anyway.
 
 ## 4. Layout
 
@@ -149,15 +149,16 @@ crates/mylla/              library + the `mylla` binary
                            record.rs (bindings), summary.rs
   src/api/                 unix socket HTTP with SSE (mod.rs), types.rs, client.rs, mcp.rs
   src/daemon/              the folders of a daemon (mod.rs), what the API asks for (ops.rs),
-                           a folder's channel (channel.rs), leases (leases.rs), passkeys and
-                           presence (keys.rs),
+                           a folder's channel (channel.rs), leases (leases.rs), Git export
+                           (export.rs), passkeys and presence (keys.rs),
                            pairing (pairing.rs), invitations and removals of a folder
                            (records.rs), removing a device (members.rs)
   src/cli.rs, src/main.rs  clap commands and their output
   src/secret.rs            secret-shaped text, as Myllra finds it
   src/text.rs              escaping for terminals and channel posts (D13)
   src/ticket.rs            `mylla:` tickets (D16)
-  src/git.rs               `mylla git export` (not built yet)
+  src/git.rs               `mylla git export`: ops laid out as commits, fed to `git fast-import`
+  src/time.rs              times as people read and write them, in UTC
   src/config.rs            the defaults that can be set; OPEN-QUESTIONS.md says where the others are
   tests/                   two-daemon, API, CLI and pairing tests; crash.rs, kill -9 (T4)
 ~~~

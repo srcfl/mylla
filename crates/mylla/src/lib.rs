@@ -7,6 +7,7 @@ pub mod cli;
 pub mod config;
 pub mod daemon;
 pub mod fs;
+pub mod git;
 pub mod identity;
 pub mod index;
 pub mod invite;

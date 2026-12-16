@@ -11,8 +11,9 @@ use mylla::{
     api::{
         self, Client,
         types::{
-            BlameRequest, Caller, DiffRequest, JoinRequest, LeaseRequest, Outcome, PurgeRequest,
-            ReadRequest, ReleaseRequest, RestoreRequest, ShareRequest, Target, WriteRequest,
+            BlameRequest, Caller, DiffRequest, GitExportReply, GitExportRequest, JoinRequest,
+            LeaseRequest, Outcome, PurgeRequest, ReadRequest, ReleaseRequest, RestoreRequest,
+            ShareRequest, Target, WriteRequest,
         },
     },
     daemon::{Daemon, Options, SOCKET},
@@ -1566,6 +1567,289 @@ async fn without_myllra_there_are_no_leases() {
     );
     let status = a.status_of_folder().await;
     assert!(status.leases.is_empty() && status.lease_error.is_none());
+    a.stop().await;
+}
+
+/// Runs git in `repo`, with nothing from the environment or the user's config.
+fn git(repo: &Path, args: &[&str]) -> String {
+    let mut command = std::process::Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "git {args:?}: {stderr}");
+    // Trees in a dump of objects are not text.
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Every object in a repository, also those that no branch has.
+fn objects(repo: &Path) -> String {
+    git(repo, &["cat-file", "--batch-all-objects", "--batch"])
+}
+
+impl Device {
+    async fn export(&self, repo: &Path, more: GitExportRequest) -> GitExportReply {
+        let request = GitExportRequest {
+            repo: repo.display().to_string(),
+            ..more
+        };
+        self.client.git_export(&request).await.unwrap()
+    }
+
+    async fn purge(&self, path: &str, version: &str) {
+        let purge = PurgeRequest {
+            target: target(path),
+            caller: caller("s"),
+            version: version.into(),
+            why: Some("written by mistake".into()),
+            force: false,
+        };
+        self.client.purge(&purge).await.unwrap();
+    }
+}
+
+/// Spec §6: `mylla git export` makes a commit of each change, by the agent that made it and with
+/// its reason, and the same changes make the same commits. What is ignored or purged is in none.
+#[tokio::test(flavor = "multi_thread")]
+async fn history_becomes_git_commits() {
+    let named = "agent = \"alice-claude\"\nperson = \"alice\"\n";
+    let a = Device::start_with_config(Options::default(), named).await;
+    a.share(None).await;
+    let mut first = write("plan.md", "one\n", "s1");
+    first.why = Some("first draft".into());
+    first.reference = Some("412".into());
+    a.client.write(&first).await.unwrap();
+    let writes = [
+        ("drafts/x.md", "kept out later\n"),
+        (".myllaignore", "drafts/\n"),
+        ("notes/a.md", "note 4b7e\n"),
+        ("secret.md", "private 9f3e1a\n"),
+        ("secret.md", "clean\n"),
+        // Git refuses this name, which Windows takes for `.git`.
+        ("git~1/hook.md", "x\n"),
+        ("\"quoted\" name.md", "q\n"),
+    ];
+    for (path, text) in writes {
+        a.client.write(&write(path, text, "s1")).await.unwrap();
+    }
+    a.purge("secret.md", "v1").await;
+
+    let dir = tempdir();
+    let repo = dir.path().join("files.git");
+    let reply = a.export(&repo, GitExportRequest::default()).await;
+    // Eight writes and the purge; the ignored file and the name that Git refuses are left out.
+    assert_eq!((reply.branch.as_str(), reply.commits), ("mylla/files", 7));
+    assert_eq!((reply.written, reply.replaced, reply.missing), (7, 0, 0));
+    let head = reply.head.unwrap();
+    let files = git(&repo, &["ls-tree", "-r", "--name-only", "mylla/files"]);
+    let files: Vec<_> = files.lines().collect();
+    assert_eq!(
+        files,
+        [
+            "\"\\\"quoted\\\" name.md\"",
+            ".myllaignore",
+            "notes/a.md",
+            "plan.md",
+            "secret.md"
+        ]
+    );
+    let names = git(&repo, &["log", "--format=", "--name-only", "mylla/files"]);
+    assert!(
+        !names.contains("drafts") && !names.contains("git~1"),
+        "{names}"
+    );
+    let all = objects(&repo);
+    assert!(!all.contains("private 9f3e1a") && !all.contains("kept out later"));
+    let format = "--format=%an <%ae>|%cn|%s|%(trailers:key=Why,valueonly)%(trailers:key=Myllra-Ref,valueonly)";
+    let log = git(&repo, &["log", "--reverse", format, "mylla/files"]);
+    let first = log.lines().next().unwrap();
+    assert!(
+        first.starts_with("alice-claude <alice-claude@mylla>|"),
+        "{log}"
+    );
+    assert!(
+        first.ends_with("|put plan.md: first draft|first draft"),
+        "{log}"
+    );
+    assert!(log.contains("\n412\n"), "{log}");
+    assert!(
+        log.contains("|purge secret.md: written by mistake|"),
+        "{log}"
+    );
+    let device = a.client.status().await.unwrap().device;
+    let committer = git(&repo, &["log", "-1", "--format=%cn <%ce>", "mylla/files"]);
+    assert_eq!(
+        committer.trim(),
+        format!("{} <{device}@mylla>", &device[..12])
+    );
+    // A clone checks the export out.
+    assert_eq!(
+        git(&repo, &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/mylla/files"
+    );
+
+    // Again, nothing is new. Elsewhere, the same commits.
+    let again = a.export(&repo, GitExportRequest::default()).await;
+    assert_eq!(
+        (again.written, again.head.as_deref()),
+        (0, Some(head.as_str()))
+    );
+    let other = dir.path().join("other");
+    let since_before = GitExportRequest {
+        since: Some("2001-01-01".into()),
+        ..GitExportRequest::default()
+    };
+    assert_eq!(
+        a.export(&other, since_before).await.head,
+        Some(head.clone())
+    );
+
+    // A new change is one new commit on top.
+    a.client
+        .write(&write("plan.md", "two\n", "s2"))
+        .await
+        .unwrap();
+    let more = a.export(&repo, GitExportRequest::default()).await;
+    assert_eq!((more.commits, more.written, more.replaced), (8, 1, 0));
+    let parent = git(&repo, &["rev-parse", "mylla/files^"]);
+    assert_eq!(parent.trim(), head);
+
+    // A purge after the export writes the branch again from there, and Git forgets the old commits.
+    a.client
+        .write(&write("key.md", "token-ish 7c1d\n", "s2"))
+        .await
+        .unwrap();
+    a.client
+        .write(&write("key.md", "fine\n", "s2"))
+        .await
+        .unwrap();
+    a.export(&repo, GitExportRequest::default()).await;
+    assert!(objects(&repo).contains("token-ish 7c1d"));
+    a.purge("key.md", "v1").await;
+    let purged = a.export(&repo, GitExportRequest::default()).await;
+    assert_eq!(
+        (purged.commits, purged.written, purged.replaced),
+        (11, 3, 2)
+    );
+    assert!(purged.pruned);
+    assert!(!objects(&repo).contains("token-ish 7c1d"));
+    let fresh = a
+        .export(&dir.path().join("fresh"), GitExportRequest::default())
+        .await;
+    assert_eq!(fresh.head, purged.head);
+
+    // So do new rules that leave out what was exported.
+    let rules = write(".myllaignore", "drafts/\nnotes/\n", "s2");
+    a.client.write(&rules).await.unwrap();
+    assert!(objects(&repo).contains("note 4b7e"));
+    let ruled = a.export(&repo, GitExportRequest::default()).await;
+    assert_eq!(
+        (ruled.commits, ruled.replaced, ruled.pruned),
+        (11, 11, true)
+    );
+    assert!(!objects(&repo).contains("note 4b7e"));
+    let files = git(&repo, &["ls-tree", "-r", "--name-only", "mylla/files"]);
+    assert!(!files.contains("notes/"), "{files}");
+
+    // One commit for each window of time, or one for all before `since`.
+    let batched = GitExportRequest {
+        batch: Some("10000d".into()),
+        branch: Some("batched".into()),
+        ..GitExportRequest::default()
+    };
+    let windows = dir.path().join("windows");
+    let reply = a.export(&windows, batched).await;
+    assert_eq!((reply.branch.as_str(), reply.commits), ("batched", 1));
+    let subject = git(&windows, &["log", "-1", "--format=%s", "batched"]);
+    assert_eq!(subject.trim(), "11 changes by alice-claude");
+    let later = GitExportRequest {
+        since: Some("9999-12-31".into()),
+        branch: Some("later".into()),
+        ..GitExportRequest::default()
+    };
+    assert_eq!(a.export(&windows, later).await.commits, 1);
+    let author = git(&windows, &["log", "-1", "--format=%an|%s", "later"]);
+    assert_eq!(
+        author.trim(),
+        "mylla|mylla: files as of 9999-12-31 00:00:00Z"
+    );
+    a.stop().await;
+}
+
+/// The export writes only to its own branch of a repository, and never in a folder.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_keeps_to_its_own_branch() {
+    let a = Device::start("alice", None).await;
+    a.share(None).await;
+    a.client
+        .write(&write("plan.md", "one\n", "s"))
+        .await
+        .unwrap();
+    let dir = tempdir();
+    let export = |repo: PathBuf, branch: Option<&str>| GitExportRequest {
+        repo: repo.display().to_string(),
+        branch: branch.map(Into::into),
+        ..GitExportRequest::default()
+    };
+    let client = &a.client;
+    let refused = |request: GitExportRequest| async move {
+        let error = client.git_export(&request).await.unwrap_err();
+        (error.code().to_owned(), error.to_string())
+    };
+
+    // A directory with files that is not a repository, one in the folder, a branch name that Git
+    // does not take, and a time or a window that is none.
+    fs::write(dir.path().join("note.txt"), "mine").unwrap();
+    let (code, why) = refused(export(dir.path().into(), None)).await;
+    assert_eq!(code, "invalid", "{why}");
+    assert!(why.contains("not a Git repository"), "{why}");
+    let (code, _) = refused(export(a.files.join("repo"), None)).await;
+    assert_eq!(code, "conflict");
+    let (code, _) = refused(export(dir.path().join("r"), Some("a..b"))).await;
+    assert_eq!(code, "invalid");
+    let mut no_time = export(dir.path().join("r"), None);
+    no_time.since = Some("yesterday".into());
+    assert_eq!(refused(no_time).await.0, "invalid");
+    let mut no_window = export(dir.path().join("r"), None);
+    no_window.batch = Some("0s".into());
+    assert_eq!(refused(no_window).await.0, "invalid");
+
+    // A branch with commits of its own, and a checked out branch.
+    let work = dir.path().join("work");
+    fs::create_dir(&work).unwrap();
+    git(&work, &["init", "--quiet", "--initial-branch", "main"]);
+    let tree = git(&work, &["write-tree"]);
+    let ident = ["-c", "user.name=x", "-c", "user.email=x@x"];
+    let commit = git(
+        &work,
+        &[&ident[..], &["commit-tree", tree.trim(), "-m", "mine"]].concat(),
+    );
+    git(&work, &["update-ref", "refs/heads/theirs", commit.trim()]);
+    let (code, why) = refused(export(work.clone(), Some("theirs"))).await;
+    assert_eq!(code, "invalid", "{why}");
+    assert!(why.contains("not this folder's export"), "{why}");
+    let (code, why) = refused(export(work.clone(), Some("main"))).await;
+    assert_eq!(code, "invalid", "{why}");
+    assert!(why.contains("checked out"), "{why}");
+
+    // Next to them, in a branch of its own.
+    let reply = a
+        .client
+        .git_export(&export(work.clone(), None))
+        .await
+        .unwrap();
+    assert_eq!((reply.branch.as_str(), reply.commits), ("mylla/files", 1));
+    assert_eq!(git(&work, &["rev-parse", "theirs"]), commit);
     a.stop().await;
 }
 
