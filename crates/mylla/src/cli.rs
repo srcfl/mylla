@@ -217,8 +217,9 @@ enum GitCommand {
     ///
     /// The repository is one that is there, or a new bare one if the directory is empty or not
     /// there. The commits go on the branch `mylla/<folder name>`, never on one that is checked
-    /// out. If a change comes in late, or the owner purges a version, the next run writes the
-    /// branch again from there, so push it with `--force-with-lease`.
+    /// out. If a change comes in late, the owner purges a version, the folder ignores other files,
+    /// or a change no longer counts, as after a removal, the next run writes the branch again from
+    /// there, so push it with `--force-with-lease`.
     Export {
         /// The folder's name or id, or its directory.
         folder: String,
@@ -975,15 +976,16 @@ fn exported(reply: &GitExportReply) -> String {
     if reply.replaced > 0 {
         text.push_str(&format!(
             "They replace the last {} commits of the branch, since changes came in late, were \
-             purged, or the folder ignores other files now. Where the branch was pushed, push it \
-             again with --force-with-lease.\n",
+             purged or no longer count, or the folder ignores other files now. Where the branch \
+             was pushed, push it again with --force-with-lease.\n",
             reply.replaced
         ));
     }
     if reply.pruned {
         text.push_str(
-            "Git deleted the commits that were replaced, with content that was purged or that the \
-             folder ignores now, from the repository.\n",
+            "Git deleted from the repository what it may no longer have: commits that were \
+             replaced, with content that was purged, that the folder ignores now or of changes \
+             that no longer count, or what an export that stopped before it ended wrote.\n",
         );
     }
     if let Some(kept) = &reply.kept {

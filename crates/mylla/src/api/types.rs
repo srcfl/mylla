@@ -693,14 +693,15 @@ pub struct GitExportReply {
     /// How many this run wrote. None if nothing changed since the last run.
     pub written: usize,
     /// How many commits of an earlier run were replaced, as after a change that came in late, a
-    /// purge or new ignore rules.
+    /// purge, new ignore rules or a change that no longer counts.
     pub replaced: usize,
     /// How many files were left out, since their content is not on this device.
     pub missing: usize,
     /// Whether Git deleted the replaced commits from the repository, since they had content that
-    /// was purged or that the folder ignores now. Only in a repository that the export made.
+    /// was purged, that the folder ignores now or of a change that no longer counts; or what an
+    /// export that stopped before it ended had sent Git. Only in a repository that the export made.
     pub pruned: bool,
-    /// Why the repository still has such commits, and how they go. None if it has none.
+    /// Why the repository still has such commits or objects, and how they go. None if it has none.
     #[serde(default)]
     pub kept: Option<String>,
 }

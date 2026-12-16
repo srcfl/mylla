@@ -14,7 +14,11 @@
 //!
 //! After a purge, new rules or a change that stopped counting, the commits that were replaced have
 //! content that no commit may have. Git deletes them, but only in a repository that the export
-//! made, and the export says so until they are gone.
+//! made, and the export says so until they are gone. So it does what a run that stopped before it
+//! ended, as when the daemon died, had sent Git.
+//!
+//! The export trusts the commits on its branch: their `Mylla-` keys, and the content that it takes
+//! from them for what is no longer on this device, are not checked against the ops.
 //!
 //! Git does the writing, through `git fast-import`: the program is there wherever a Git repository
 //! is wanted, and a library for it would be by far the largest dependency of all (PLAN section 3).
@@ -55,6 +59,9 @@ const SUBJECT: usize = 72;
 const NAMED: usize = 3;
 /// The setting that marks a repository that the export made. Only there does it delete objects.
 const MADE: &str = "mylla.export";
+/// The setting that is there while a run writes: if it is there when a run starts, an earlier one
+/// stopped before it ended, and the repository may have what it sent Git, which no ref has.
+const WRITING: &str = "mylla.writing";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
@@ -119,9 +126,10 @@ pub struct Exported {
     /// How many files the commits of this run left out, since their content is not on this device.
     pub missing: usize,
     /// Whether Git deleted the commits that were replaced, since they had content that was purged
-    /// since, that the folder ignores now, or of a change that no longer counts.
+    /// since, that the folder ignores now, or of a change that no longer counts; or what a run that
+    /// stopped before it ended had sent Git.
     pub pruned: bool,
-    /// Why the repository still has such commits, and how they go. None if it has none.
+    /// Why the repository still has such commits or objects, and how they go. None if it has none.
     pub kept: Option<String>,
 }
 
@@ -333,18 +341,25 @@ impl Git {
         Ok(())
     }
 
+    /// Whether a run wrote and did not end: then the repository may have what it sent Git.
+    async fn is_unfinished(&self) -> Result<bool, ExportError> {
+        Ok(!self.values(WRITING).await?.is_empty())
+    }
+
     /// Deletes the commits that runs replaced after a purge, new rules or a change that no longer
-    /// counts, and that `must_prune` noted, with what only they had. Only in a repository that the
-    /// export made: elsewhere, Git would delete every object that no ref has, the owner's too.
+    /// counts, and that `must_prune` noted, with what only they had, and if `unfinished`, what a
+    /// run that did not end sent Git. Only in a repository that the export made: elsewhere, Git
+    /// would delete every object that no ref has, the owner's too, and it says so once.
     /// Returns whether they are gone now, and if some are not, why and how they go.
     async fn prune(
         &self,
         branch: &str,
         reference: &str,
+        unfinished: bool,
     ) -> Result<(bool, Option<String>), ExportError> {
         let key = pending(branch);
         let noted = self.values(&key).await?;
-        if noted.is_empty() {
+        if noted.is_empty() && !unfinished {
             return Ok((false, None));
         }
         let made = self.is_made().await?;
@@ -361,6 +376,12 @@ impl Git {
             true => self.run(&["gc", "--prune=now", "--quiet"]).await.err(),
             false => None,
         };
+        // What a run that did not end sent Git, and the temporary pack of one that was killed, are
+        // gone once `gc` ran. In a repository that the export did not make, that is said once.
+        let stopped = unfinished && (gc.is_some() || !made);
+        if unfinished && gc.is_none() {
+            self.run(&["config", "--unset-all", WRITING]).await?;
+        }
         let (mut left, mut refs) = (false, BTreeSet::new());
         for note in noted {
             let mut shas = note.split_whitespace();
@@ -378,7 +399,7 @@ impl Git {
                 refs.extend(keeping);
             }
         }
-        if !left {
+        if !left && !stopped {
             return Ok((true, None));
         }
         let refs: Vec<_> = refs.into_iter().collect();
@@ -386,8 +407,19 @@ impl Git {
             true => String::new(),
             false => format!(" {} still has them.", refs.join(", ")),
         };
-        let what = "The repository still has commits that the export replaced, with content that \
-                    was purged, that the folder ignores now, or of changes that no longer count.";
+        let replaced = left.then_some(
+            "The repository still has commits that the export replaced, with content that was \
+             purged, that the folder ignores now, or of changes that no longer count.",
+        );
+        let sent = stopped.then_some(
+            "An export that stopped before it ended may have left objects in the repository that \
+             no ref has.",
+        );
+        let what = replaced
+            .into_iter()
+            .chain(sent)
+            .collect::<Vec<_>>()
+            .join(" ");
         let why = match (gc, made) {
             (Some(error), _) => format!("{what} {error}; the next export tries again."),
             (None, true) => format!(
@@ -783,6 +815,7 @@ pub async fn export(
 ) -> Result<Exported, ExportError> {
     let reference = format!("refs/heads/{branch}");
     let existing = existing(git, &reference, branch, folder).await?;
+    let unfinished = git.is_unfinished().await?;
     let rules_changed = existing
         .first()
         .is_some_and(|(_, keys)| keys.rules.as_ref() != Some(&folder.rules));
@@ -811,7 +844,8 @@ pub async fn export(
                 continue;
             }
             let parent = at.checked_sub(1).map(|before| existing[before].0.as_str());
-            writer = Some(Writer::start(git, &reference, parent, at < existing.len())?);
+            let started = Writer::start(git, &reference, parent, at < existing.len());
+            writer = Some(started.await?);
         }
         let writer = writer.as_mut().expect("started");
         let (mut deleted, mut modified) = (Vec::new(), Vec::new());
@@ -854,7 +888,13 @@ pub async fn export(
         git.must_prune(branch, first, head).await?;
     }
     match writer {
-        Some(writer) => writer.finish().await?,
+        Some(writer) => {
+            writer.finish().await?;
+            // What an earlier run that did not end sent Git may still be here: `prune` sees to it.
+            if !unfinished {
+                git.run(&["config", "--unset-all", WRITING]).await?;
+            }
+        }
         // The ops of the last commits no longer count, or are no longer exported.
         None if replaced > 0 => match groups.len().checked_sub(1) {
             Some(last) => drop(
@@ -865,7 +905,7 @@ pub async fn export(
         },
         None => {}
     }
-    let (pruned, kept) = git.prune(branch, &reference).await?;
+    let (pruned, kept) = git.prune(branch, &reference, unfinished).await?;
     let head = match groups.is_empty() {
         true => None,
         false => Some(git.run(&["rev-parse", &reference]).await?.trim().to_owned()),
@@ -1101,7 +1141,7 @@ fn message(
     let mut text = String::new();
     if group.is_base {
         let since = crate::time::shown(options.since_ms.unwrap_or_default());
-        let name = shown(folder.name);
+        let name = clean(folder.name);
         let count = ops.len();
         text.push_str(&format!("mylla: {name} as of {since}\n\n"));
         text.push_str(&format!(
@@ -1225,12 +1265,15 @@ struct Writer {
 }
 
 impl Writer {
-    fn start(
+    /// Starts fast-import, once the repository notes that a run writes: Git keeps what it was sent
+    /// if the stream stops early, as when the daemon dies, though no ref has it.
+    async fn start(
         git: &Git,
         reference: &str,
         parent: Option<&str>,
         force: bool,
     ) -> Result<Self, ExportError> {
+        git.run(&["config", WRITING, "true"]).await?;
         let mut command = git.command();
         command.args(["fast-import", "--quiet", "--done"]);
         if force {
@@ -1616,6 +1659,24 @@ mod tests {
             "{text}"
         );
         assert!(author.starts_with("[secret removed] <"), "{author}");
+
+        // Nor does the name of the folder, in the commit before `--since`.
+        let folder = Folder {
+            name: &token,
+            ..folder
+        };
+        let base = Group {
+            ops: 0..1,
+            is_base: true,
+        };
+        let since = Options {
+            since_ms: Some(1_000),
+            batch_ms: None,
+        };
+        let keys = super::keys(&folder, &base, &ops, &since, true);
+        let text = message(&folder, &base, &ops, &since, &keys);
+        assert!(!text.contains(&token), "{text}");
+        assert!(text.starts_with("mylla: [secret removed] as of "), "{text}");
     }
 
     #[test]
@@ -1783,6 +1844,145 @@ mod tests {
         assert!(!objects(&repo).await.contains("secret 7a1c"));
         let after = export_to(&repo, &ops, &store).await;
         assert_eq!((after.pruned, after.kept), (false, None));
+    }
+
+    /// What a run that stopped before it ended sent Git stays in the repository, though no ref has
+    /// it, as when the daemon dies: Git reads the end of the stream before `done` and keeps what it
+    /// had. The next run deletes it from a repository that the export made, so that what was purged
+    /// meanwhile goes, with the temporary pack of a fast-import that was killed. In any other
+    /// repository, it says how to delete it, once.
+    #[tokio::test]
+    async fn what_a_run_that_stopped_sent_git_goes() {
+        for made in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("r");
+            if !made {
+                std::fs::create_dir(&repo).unwrap();
+                git(&repo, &["init", "--quiet", "--initial-branch", "main"]).await;
+            }
+            let (mut ops, store) = secret_then_clean().await;
+            let opened = Git::open(&repo, "mylla/notes").await.unwrap();
+            let writer = Writer::start(&opened, "refs/heads/mylla/notes", None, false);
+            let mut writer = writer.await.unwrap();
+            let secret = ops[0].results[0].1.unwrap();
+            let blob = writer.blob(&secret, &store).await.unwrap().unwrap();
+            let who = (
+                "a <a@mylla> 0 +0000".to_owned(),
+                "a <a@mylla> 0 +0000".to_owned(),
+            );
+            let modified = [(path("s.md"), false, blob)];
+            writer.commit(&who, "x\n", &[], &modified).await.unwrap();
+            writer.input.flush().await.unwrap();
+            let Writer {
+                mut child, input, ..
+            } = writer;
+            drop(input);
+            assert!(!child.wait().await.unwrap().success());
+            assert!(objects(&repo).await.contains("secret 7a1c"));
+            let packs = PathBuf::from(
+                git(&repo, &["rev-parse", "--git-path", "objects/pack"])
+                    .await
+                    .trim(),
+            );
+            let packs = repo.join(packs);
+            std::fs::write(packs.join("tmp_pack_x"), "secret 7a1c\n").unwrap();
+
+            ops[0].purged = true;
+            let purged = export_to(&repo, &ops, &store).await;
+            assert_eq!((purged.written, purged.replaced), (2, 0));
+            let writing = Git { repo: repo.clone() }.values(WRITING).await.unwrap();
+            assert_eq!(writing, Vec::<String>::new());
+            match made {
+                true => {
+                    assert_eq!((purged.pruned, purged.kept), (true, None));
+                    assert!(!objects(&repo).await.contains("secret 7a1c"));
+                    assert!(!packs.join("tmp_pack_x").exists());
+                }
+                false => {
+                    assert!(!purged.pruned);
+                    let kept = purged.kept.unwrap();
+                    assert!(kept.contains("stopped before it ended"), "{kept}");
+                    assert!(kept.contains("git gc --prune=now"), "{kept}");
+                    assert!(objects(&repo).await.contains("secret 7a1c"));
+                }
+            }
+            let again = export_to(&repo, &ops, &store).await;
+            assert_eq!((again.written, again.pruned, again.kept), (0, false, None));
+        }
+    }
+
+    /// A run that fails while it writes, as when content cannot be read, leaves the note that it
+    /// wrote, so that the next run deletes what it sent Git; a run that ends drops it.
+    #[tokio::test]
+    async fn a_run_that_fails_while_it_writes_is_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r");
+        let (ops, store) = secret_then_clean().await;
+        let failing = Failing(store);
+        let git = Git::open(&repo, "mylla/notes").await.unwrap();
+        let folder = notes("r");
+        let (none, options) = (BTreeSet::new(), Options::default());
+        let run = export(
+            &git,
+            "mylla/notes",
+            &folder,
+            &ops,
+            &none,
+            &options,
+            &failing,
+        );
+        assert!(matches!(run.await, Err(ExportError::Store(_))));
+        assert_eq!(git.values(WRITING).await.unwrap(), ["true"]);
+        let after = export_to(&repo, &ops, &failing.0).await;
+        assert_eq!((after.written, after.pruned, after.kept), (2, true, None));
+        assert_eq!(git.values(WRITING).await.unwrap(), Vec::<String>::new());
+        let again = export_to(&repo, &ops, &failing.0).await;
+        assert_eq!((again.written, again.pruned), (0, false));
+        export_to(&dir.path().join("fresh"), &ops, &failing.0).await;
+        let fresh = Git {
+            repo: dir.path().join("fresh"),
+        };
+        assert_eq!(fresh.values(WRITING).await.unwrap(), Vec::<String>::new());
+    }
+
+    /// A store that cannot read the content `clean`, as after a disk error.
+    struct Failing(crate::store::MemStore);
+
+    #[async_trait::async_trait]
+    impl ContentStore for Failing {
+        async fn put(&self, blob: bytes::Bytes) -> store::Result<mylla_core::id::Hash> {
+            self.0.put(blob).await
+        }
+
+        async fn get(&self, id: Hash, max: u64) -> store::Result<Option<bytes::Bytes>> {
+            let blob = self.0.get(id, max).await?;
+            match blob {
+                Some(blob) if blob.as_ref() == b"clean\n" => {
+                    Err(io::Error::other("cannot read").into())
+                }
+                blob => Ok(blob),
+            }
+        }
+
+        async fn has(&self, id: Hash) -> store::Result<bool> {
+            self.0.has(id).await
+        }
+
+        async fn flush(&self) -> store::Result<()> {
+            Ok(())
+        }
+
+        async fn size(&self) -> store::Result<u64> {
+            self.0.size().await
+        }
+
+        async fn serve(
+            &self,
+            to: ::iroh::endpoint::SendStream,
+            from: ::iroh::endpoint::RecvStream,
+        ) -> store::Result<()> {
+            self.0.serve(to, from).await
+        }
     }
 
     /// What an op wrote goes from a repository that the export made once the op no longer counts,
@@ -2155,7 +2355,8 @@ mod tests {
         let big = std::io::Cursor::new(vec![7u8; 4 << 20]);
         let big = store.import(Box::new(big), false).await.unwrap();
         let none = "1".repeat(40);
-        let mut writer = Writer::start(&git, "refs/heads/b", Some(&none), false).unwrap();
+        let writer = Writer::start(&git, "refs/heads/b", Some(&none), false);
+        let mut writer = writer.await.unwrap();
         let who = ("a <a@a> 0 +0000".to_owned(), "a <a@a> 0 +0000".to_owned());
         writer.commit(&who, "m", &[], &[]).await.unwrap();
         let error = writer.blob(&big, &store).await.unwrap_err();

@@ -14,6 +14,7 @@ use crate::{
     api::types::{GitExportReply, GitExportRequest},
     fs::Rules,
     git::{self, Change, ExportError, Exported, Git},
+    store::StoreError,
     text::shown,
     time,
 };
@@ -72,8 +73,9 @@ impl Daemon {
             )));
         }
 
-        // One at a time, so that two do not write the same branch. Nor does a collection delete
-        // content meanwhile, as after a purge, so that the export can read all that it saw here.
+        // One at a time, so that two do not write the same branch. Nor does a collection run
+        // meanwhile, as after a purge, so that the export can read all that it saw here
+        // (`until_no_purge` has the rare deletion that outlives its collection).
         let _one = self.0.exporting.lock().await;
         let git = Git::open(&repo, &branch).await?;
         let rules = Rules::of(&open.folder).await?;
@@ -210,6 +212,11 @@ fn changes(ops: Vec<Counted>, rules: &Rules) -> Vec<Change> {
 /// took may be in the commits of a run that it came too late for, and the next run writes them
 /// again without it. `run` returns what the export did, and whether a purge came meanwhile. If one
 /// came while the last run ran, the reply says so.
+///
+/// A run that could not read content is tried again too, if a purge came or the content went
+/// while the run read it: the next run leaves it out. A collection and an export take turns
+/// (upkeep.rs), but a deletion can go on after its collection gave up or was dropped
+/// (store/iroh.rs).
 async fn until_no_purge<F>(mut run: impl FnMut() -> F) -> Result<Exported, ApiError>
 where
     F: Future<Output = Result<(Result<Exported, ExportError>, bool), ApiError>>,
@@ -220,8 +227,8 @@ where
         let (exported, purged) = run().await?;
         let last = tries == AGAIN;
         match exported {
-            // A collection waits for an export, but one that began before it may still delete.
-            Err(ExportError::Store(_)) if purged && !last => {}
+            Err(ExportError::Store(error))
+                if !last && (purged || matches!(error, StoreError::Missing(_))) => {}
             Err(error) => return Err(error.into()),
             Ok(exported) if !purged => return Ok(exported),
             Ok(mut exported) if last => {
@@ -241,7 +248,6 @@ mod tests {
     use mylla_core::{chunk::ContentError, id::Hash};
 
     use super::*;
-    use crate::store::StoreError;
 
     fn exported(kept: Option<&str>) -> Exported {
         Exported {
@@ -311,5 +317,16 @@ mod tests {
         let mut purges = purging(AGAIN);
         purges[AGAIN - 1] = (Err(damaged()), true);
         assert!(with(purges).await.0.is_err());
+    }
+
+    /// Content that went while the export read it, as when a deletion goes on after its collection
+    /// gave up, is tried again without a purge too, but not for ever.
+    #[tokio::test]
+    async fn content_that_went_meanwhile_is_tried_again() {
+        let went = || ExportError::Store(StoreError::Missing(Hash([2; 32])));
+        let (settled, runs) = with(vec![(Err(went()), false), (Ok(exported(None)), false)]).await;
+        assert_eq!((settled.unwrap().kept, runs), (None, 2));
+        let (failed, runs) = with((0..AGAIN).map(|_| (Err(went()), false)).collect()).await;
+        assert_eq!((failed.unwrap_err().code, runs), ("internal", AGAIN));
     }
 }
