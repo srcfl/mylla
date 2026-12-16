@@ -188,7 +188,8 @@ impl Dir {
 
     /// Gives a file another name, and replaces the file that has it, as `mv` does after `mkdir -p`
     /// of the directories that it goes to. Fails if a directory has the name, or if a file is
-    /// where one of the directories should be. That can be the file itself.
+    /// where one of the directories should be. That can be the file itself. Where letter case does
+    /// not count, the file keeps the spelling of the one that it replaces, as on APFS.
     pub fn rename(&mut self, from: &str, to: &str) -> bool {
         let Some(from) = self.spelling(from) else {
             return false;
@@ -197,9 +198,13 @@ impl Dir {
             return false;
         };
         let file = self.files.remove(&from).unwrap();
-        if let Some(before) = self.spelling(to) {
-            self.files.remove(&before);
-        }
+        let place = match self.spelling(to) {
+            Some(before) => {
+                self.files.remove(&before);
+                before
+            }
+            None => place,
+        };
         self.put(place, file);
         true
     }
