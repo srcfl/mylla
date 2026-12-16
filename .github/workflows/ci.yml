@@ -1,5 +1,6 @@
-# Checks every pull request and every push to main: format, lints and tests. Actions are pinned by
-# commit, with the version in a comment.
+# Checks every pull request and every push to main: format, lints and tests on Linux, the tests on
+# macOS, on musl and on the oldest Rust that we support, and the built binary on each. Actions are
+# pinned by commit, with the version in a comment.
 name: CI
 
 on:
@@ -36,6 +37,8 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Scripts
+        run: shellcheck scripts/*.sh
       - name: Test
         run: cargo test --locked
       # The local network half of T8 over real mDNS: here it has to run, not skip.
@@ -49,3 +52,84 @@ jobs:
         env:
           MYLLA_SIM_SEEDS: "1000"
           MYLLA_SIM_FROM: "100"
+
+  # APFS: names that differ only in letter case or Unicode form are one file, FSEvents, the
+  # executable bit, a socket path of at most 103 bytes, and the daemon under launchd.
+  macos:
+    name: macOS (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Apple silicon, and the last Intel runner that GitHub offers.
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Test
+        run: cargo test --locked
+      - name: Pairing over mDNS
+        run: cargo test --locked -p mylla --lib -- --exact pair::lan::tests::two_endpoints_find_each_other_over_mdns
+        env:
+          MYLLA_REQUIRE_MDNS: "1"
+      - name: Two daemons
+        run: scripts/smoke.sh target/debug/mylla
+      - name: Under launchd
+        run: scripts/launchd.sh target/debug/mylla
+
+  # Static binaries, as they are released: the tests with musl's libc, then the binary alone.
+  musl:
+    name: musl (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install musl and Rust
+        run: scripts/musl-setup.sh "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Test
+        run: cargo test --locked --target "$TARGET"
+      - name: Static
+        run: |
+          file "target/$TARGET/debug/mylla"
+          file "target/$TARGET/debug/mylla" | grep -Eq 'static(-pie)? linked'
+      - name: Two daemons
+        run: scripts/smoke.sh "target/$TARGET/debug/mylla"
+
+  # The oldest Rust that `rust-version` in Cargo.toml promises.
+  msrv:
+    name: Rust 1.91
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.91.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check
+        run: cargo check --locked --all-targets
+      - name: Test
+        run: cargo test --locked

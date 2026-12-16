@@ -1,0 +1,18 @@
+# Runs `mylla daemon` as a systemd user service on Linux. With mylla in ~/.local/bin:
+#
+#   cp mylla.service ~/.config/systemd/user/
+#   systemctl --user enable --now mylla
+#
+# Its log: `journalctl --user -u mylla`. To keep it running while you are logged out:
+# `loginctl enable-linger`.
+[Unit]
+Description=Mylla, a live, attributed shared folder
+Documentation=https://github.com/srcfl/mylla
+
+[Service]
+ExecStart=%h/.local/bin/mylla daemon
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
