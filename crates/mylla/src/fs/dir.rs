@@ -834,7 +834,6 @@ mod tests {
     };
 
     use mylla_core::files::DiskEntry;
-    use rustix::fs::mknodat;
     use tempfile::TempDir;
 
     use super::*;
@@ -1115,10 +1114,11 @@ mod tests {
         fs::write(at(".git/HEAD"), "").unwrap();
         fs::write(at(".mylla~1"), "").unwrap();
         symlink("/", at("link")).unwrap();
-        let fifo = Mode::from_raw_mode(0o600);
-        mknodat(&dir.fd, "pipe", FileType::Fifo, fifo, 0).unwrap();
+        // Neither a file, a directory nor a link.
+        let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
+        // APFS refuses a name that is not UTF-8.
         let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
-        fs::write(at("b").join(bad), "").unwrap();
+        let has_bad = fs::write(at("b").join(bad), "").is_ok();
         fs::write(at("tab\there"), "").unwrap();
 
         let ignore = Ignore::new("");
@@ -1133,7 +1133,7 @@ mod tests {
             ("b/c.md", true),
             ("b/d/e.md", true),
             ("link", false),
-            ("pipe", false),
+            ("socket", false),
         ];
         assert_eq!(names, expected);
         assert_eq!(found.temps, [".mylla~1"]);
@@ -1142,12 +1142,13 @@ mod tests {
             .iter()
             .map(|(name, problem)| (name.as_str(), problem.clone()))
             .collect();
-        let expected = [
-            ("b/bad\u{fffd}", Problem::Name),
+        let bad = has_bad.then_some(("b/bad\u{fffd}", Problem::Name));
+        let others = [
             ("link", Problem::Link),
-            ("pipe", Problem::Special),
+            ("socket", Problem::Special),
             ("tab\there", Problem::Name),
         ];
+        let expected: Vec<_> = bad.into_iter().chain(others).collect();
         let mut skipped = skipped;
         skipped.sort_by(|a, b| a.0.cmp(b.0));
         assert_eq!(skipped, expected);
@@ -1163,7 +1164,7 @@ mod tests {
         assert!(dir.is_gone("empty"));
         assert!(dir.is_gone("a.md/b"));
         assert!(!dir.is_gone("a.md"));
-        assert!(!dir.is_gone("pipe"));
+        assert!(!dir.is_gone("socket"));
     }
 
     #[test]
