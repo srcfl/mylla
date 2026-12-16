@@ -72,14 +72,18 @@ jobs:
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
+      # These run even if a test failed, so that one run says all that fails on a Mac.
       - name: Pairing over mDNS
+        if: success() || failure()
         run: cargo test --locked -p mylla --lib -- --exact pair::lan::tests::two_endpoints_find_each_other_over_mdns
         env:
           MYLLA_REQUIRE_MDNS: "1"
       - name: Two daemons
+        if: success() || failure()
         run: scripts/smoke.sh target/debug/mylla
       - name: Under launchd
+        if: success() || failure()
         run: scripts/launchd.sh target/debug/mylla
 
   # Static binaries, as they are released: the tests with musl's libc, then the binary alone.
@@ -107,7 +111,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Test
-        run: cargo test --locked --target "$TARGET"
+        run: cargo test --locked --no-fail-fast --target "$TARGET"
       - name: Static
         run: |
           file "target/$TARGET/debug/mylla"
@@ -132,4 +136,4 @@ jobs:
       - name: Check
         run: cargo check --locked --all-targets
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
