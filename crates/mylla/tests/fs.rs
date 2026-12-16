@@ -713,9 +713,10 @@ async fn a_link_leads_nowhere() {
         b.status().blocked.contains_key("linked/new.md")
     })
     .await;
-    let status = b.status();
-    assert_eq!(status.skipped.get("linked"), Some(&Problem::Link));
-    assert_eq!(status.skipped.get("secret"), Some(&Problem::Link));
+    // A write is blocked without a look at the folder, and on a Mac the look at the new links can
+    // come later.
+    let is_link = |name: &str| b.status().skipped.get(name) == Some(&Problem::Link);
+    until("skipped", async || is_link("linked") && is_link("secret")).await;
     let outside: Vec<_> = fs::read_dir(outside.path()).unwrap().collect();
     assert_eq!(outside.len(), 1);
     let names: BTreeSet<_> = a.ops().await.iter().flat_map(paths).collect();
