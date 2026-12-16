@@ -1,0 +1,198 @@
+# Builds a release from a pushed tag `v*`: `mylla` for Linux x86_64 and aarch64 (static, musl) and
+# macOS arm64 and x86_64, each tried on its own kind of runner and packed with LICENSE and README,
+# then SHA256SUMS, a build provenance attestation, and a GitHub release with the notes in
+# docs/releases/<tag>.md.
+#
+# Without a tag, as on a pull request that changes how a release is built, it is a dry run: it
+# builds, tries and packs all four, and writes SHA256SUMS, but attests and publishes nothing.
+#
+# Only the built-in GITHUB_TOKEN, read-only but in the two jobs that attest and publish. No cache:
+# a release is built from the tag alone. Actions are pinned by commit, with the version in a comment.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/*/Cargo.toml
+      - crates/mylla/build.rs
+      - dist/**
+      - docs/releases/**
+      - scripts/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.100.0"
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag is the version
+        id: version
+        env:
+          IS_TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(awk -F '"' '/^\[workspace.package\]/ { found = 1; next }
+            /^\[/ { found = 0 }
+            found && /^version *=/ { print $2; exit }' Cargo.toml)
+          if [ -z "$version" ]; then
+            echo "::error::no version in Cargo.toml"
+            exit 1
+          fi
+          tag="v$version"
+          if [ "$IS_TAG" = true ] && [ "$REF_NAME" != "$tag" ]; then
+            echo "::error::the tag $REF_NAME is not the version in Cargo.toml, $version"
+            exit 1
+          fi
+          if [ ! -s "docs/releases/$tag.md" ]; then
+            echo "::error::no release notes in docs/releases/$tag.md"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+
+  build:
+    name: ${{ matrix.target }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          # The last Intel runner that GitHub offers.
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install musl and Rust
+        if: runner.os == 'Linux'
+        run: scripts/musl-setup.sh "$TARGET"
+      - name: Install Rust
+        if: runner.os == 'macOS'
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+      - name: Build
+        run: cargo build --locked --release --target "$TARGET" -p mylla
+      - name: Static
+        if: runner.os == 'Linux'
+        run: |
+          file "target/$TARGET/release/mylla"
+          file "target/$TARGET/release/mylla" | grep -Eq 'static(-pie)? linked'
+      # There is no Apple certificate yet, so the signature is ad hoc: enough to run, not notarized
+      # (docs/OPEN-QUESTIONS.md).
+      - name: Sign ad hoc
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - "target/$TARGET/release/mylla"
+          codesign --verify --verbose "target/$TARGET/release/mylla"
+          lipo -info "target/$TARGET/release/mylla"
+      - name: Two daemons
+        run: scripts/smoke.sh "target/$TARGET/release/mylla" "$VERSION"
+      - name: Pack
+        run: scripts/package.sh "$VERSION" "$TARGET" "target/$TARGET/release/mylla" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mylla-${{ matrix.target }}
+          path: out/mylla-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mylla-*
+          merge-multiple: true
+          path: out
+      - name: SHA256SUMS
+        working-directory: out
+        run: |
+          sha256sum mylla-*.tar.gz >SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l <SHA256SUMS)" -eq 4
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: checksums
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # A short-lived token for Sigstore, and the attestation is stored with the repository.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/mylla-*.tar.gz
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [version, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: out
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$TAG" out/mylla-*.tar.gz out/SHA256SUMS \
+            --verify-tag --title "Mylla $VERSION" --notes-file "docs/releases/$TAG.md"

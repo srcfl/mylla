@@ -17,12 +17,41 @@ A live, attributed shared folder for agents and people. Working name; an extensi
 
 v0 is being built by Claude Code. See [docs/SPEC.md](docs/SPEC.md) for the full spec and [docs/OPEN-QUESTIONS.md](docs/OPEN-QUESTIONS.md) for defaults taken on questions that are still open. Since 2026-12-14 the license is decided: AGPL-3.0, and the repo is public. Native passkeys (WebAuthn) in Mylla itself are part of v0, with Myllra/Google sign-in as an alternative; see [docs/PASSKEYS.md](docs/PASSKEYS.md).
 
-## Build and test
+## Install
 
-You need a stable Rust toolchain, 1.91 or later.
+Each [release](https://github.com/srcfl/mylla/releases) has `mylla` for macOS on Apple silicon (`aarch64-apple-darwin`) and Intel (`x86_64-apple-darwin`), and for Linux on x86_64 (`x86_64-unknown-linux-musl`) and arm64 (`aarch64-unknown-linux-musl`). The Linux binaries are static, so they run on any distribution. Download the archive for your machine and `SHA256SUMS`, check it, unpack it and put `mylla` on your `PATH`:
 
 ```sh
-cargo build                    # the `mylla` command is target/debug/mylla
+version=0.1.0
+target=aarch64-apple-darwin
+base=https://github.com/srcfl/mylla/releases/download/v$version
+curl -fL -O "$base/mylla-$version-$target.tar.gz" -O "$base/SHA256SUMS"
+grep " mylla-$version-$target.tar.gz\$" SHA256SUMS | shasum -a 256 -c   # or sha256sum -c
+tar -xzf "mylla-$version-$target.tar.gz"
+mkdir -p ~/.local/bin && cp "mylla-$version-$target/mylla" ~/.local/bin/
+mylla --version                # the version, and the commit it was built from
+```
+
+GitHub Actions builds each release from its tag and attests where each archive came from: `gh attestation verify mylla-$version-$target.tar.gz --repo srcfl/mylla` checks that. The macOS binaries are not notarized, since there is no Apple certificate yet; they have an ad-hoc signature. Downloaded with `curl`, they run. A browser marks a download as quarantined, and macOS then refuses to open it; after you checked the checksum, `xattr -d com.apple.quarantine ~/.local/bin/mylla` takes the mark off.
+
+**In the background.** Each archive also has a launchd agent for macOS and a systemd user unit for Linux, both in [dist/](dist) too. They run `~/.local/bin/mylla daemon` as you, with the home `~/.local/share/mylla`, and start it again if it fails:
+
+```sh
+# macOS:
+sed "s|USER_HOME|$HOME|g" io.github.srcfl.mylla.plist > ~/Library/LaunchAgents/io.github.srcfl.mylla.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.srcfl.mylla.plist   # log: ~/Library/Logs/mylla.log
+
+# Linux:
+mkdir -p ~/.config/systemd/user && cp mylla.service ~/.config/systemd/user/
+systemctl --user enable --now mylla                                                   # log: journalctl --user -u mylla
+```
+
+## Build from source and test
+
+You need a stable Rust toolchain, 1.91 or later, and a C compiler. CI builds and tests with 1.91 and a current one, on Linux, on macOS and with musl.
+
+```sh
+cargo build --release          # the `mylla` command is target/release/mylla
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
