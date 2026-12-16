@@ -28,6 +28,7 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures_util::future::join_all;
 use mylla_core::{
     id::{DeviceId, FolderId},
     member::{Member, MemberSet, Role},
@@ -180,8 +181,9 @@ struct Open {
     records: Mutex<records::Records>,
     /// Held while invitations are taken, so that two takes do not miss each other's.
     taking: tokio::sync::Mutex<()>,
-    /// What Myllra last said about the leases on its files.
-    leases: Mutex<leases::Known>,
+    /// What Myllra last said about the leases on its files. Held while it is asked, so that one
+    /// asks and the others wait for its answer.
+    leases: tokio::sync::Mutex<leases::Known>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -492,7 +494,7 @@ impl Daemon {
             channel_error: Mutex::default(),
             records: Mutex::default(),
             taking: tokio::sync::Mutex::default(),
-            leases: Mutex::default(),
+            leases: tokio::sync::Mutex::default(),
         });
         if let Some(path) = meta.path.as_ref().filter(|_| !self.0.seed) {
             match Mount::open(&open.folder, path, MountOptions::default()).await {
@@ -863,10 +865,10 @@ impl Daemon {
     }
 
     pub async fn status(&self) -> Result<Status, ApiError> {
-        let mut folders = Vec::new();
-        for open in self.folders() {
-            folders.push(self.folder_status(&open).await?);
-        }
+        // All at once, so that a Myllra that does not answer holds each folder up at the same time.
+        let folders = self.folders();
+        let folders = join_all(folders.iter().map(|open| self.folder_status(open)));
+        let folders = folders.await.into_iter().collect::<Result<_, _>>()?;
         let me = self.me();
         Ok(Status {
             device: self.device().to_string(),

@@ -698,6 +698,9 @@ pub struct GitExportReply {
     /// How many files were left out, since their content is not on this device.
     pub missing: usize,
     /// Whether Git deleted the replaced commits from the repository, since they had content that
-    /// was purged or that the folder ignores now.
+    /// was purged or that the folder ignores now. Only in a repository that the export made.
     pub pruned: bool,
+    /// Why the repository still has such commits, and how they go. None if it has none.
+    #[serde(default)]
+    pub kept: Option<String>,
 }

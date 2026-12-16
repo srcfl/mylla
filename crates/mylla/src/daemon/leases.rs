@@ -11,7 +11,7 @@ use mylla_core::{op::Genesis, path::RelPath};
 use tokio::time::timeout;
 
 use super::{
-    Daemon, Open, lock,
+    Daemon, Open,
     ops::{ApiError, refuse_secrets},
 };
 use crate::{
@@ -30,6 +30,9 @@ const MAX_NOTE: usize = 256;
 const LOOK: Duration = Duration::from_secs(1);
 /// How long what Myllra said is used before it is asked again.
 const FRESH: Duration = Duration::from_secs(2);
+/// How long a Myllra that failed, or did not answer in time, is left alone, so that reads on an
+/// offline device are not held up again and again.
+const QUIET: Duration = Duration::from_secs(30);
 
 /// What Myllra last said about the leases on a folder's files, and when.
 #[derive(Default)]
@@ -103,7 +106,7 @@ impl Daemon {
         refuse_secrets(None, vec![note.clone()]).await?;
         let resource = resource(&open.genesis, &path);
         let leased = myllra.lease(&resource, &note, ttl).await;
-        lock(&open.leases).0 = None;
+        open.leases.lock().await.0 = None;
         let me = self.me();
         let (taken, lease) = match leased.map_err(refused)? {
             Leased::Taken(lease) => (true, Some(lease)),
@@ -123,7 +126,7 @@ impl Daemon {
         let myllra = self.myllra_for_leases()?;
         let resource = resource(&open.genesis, &path);
         let released = myllra.release(&resource).await;
-        lock(&open.leases).0 = None;
+        open.leases.lock().await.0 = None;
         Ok(ReleaseReply {
             path: path.as_str().to_owned(),
             resource,
@@ -132,25 +135,29 @@ impl Daemon {
     }
 
     /// The leases that are held now on a folder's files, as Myllra said within the last
-    /// [`FRESH`]. None without a Myllra. Waits for it for [`LOOK`] at most, so that a Myllra that
-    /// does not answer holds up no read for long.
+    /// [`FRESH`]. None without a Myllra. Waits for it for [`LOOK`] at most, and once it failed, asks
+    /// again only after [`QUIET`], so that a Myllra that does not answer holds up no read for long.
     pub(super) async fn leases_of(&self, open: &Open) -> Result<Vec<LeaseInfo>, String> {
         let Some(myllra) = self.0.myllra.clone() else {
             return Ok(Vec::new());
         };
         let prefix = prefix(&open.genesis);
-        let known = lock(&open.leases).0.clone();
-        let leases = match known.filter(|(at, _)| at.elapsed() < FRESH) {
+        let mut known = open.leases.lock().await;
+        let is_fresh = |(at, said): &(Instant, Result<_, _>)| {
+            at.elapsed() < if said.is_ok() { FRESH } else { QUIET }
+        };
+        let leases = match known.0.clone().filter(is_fresh) {
             Some((_, leases)) => leases,
             None => {
                 let asked = match timeout(LOOK, myllra.leases(&prefix)).await {
                     Ok(asked) => asked.map_err(|error| error.to_string()),
                     Err(_) => Err("Myllra did not say in time which leases are held".into()),
                 };
-                lock(&open.leases).0 = Some((Instant::now(), asked.clone()));
+                known.0 = Some((Instant::now(), asked.clone()));
                 asked
             }
         };
+        drop(known);
         let (me, now) = (self.me(), now_ms());
         let held = leases?.into_iter().filter_map(|lease| {
             let path = RelPath::parse(lease.resource.strip_prefix(&prefix)?).ok()?;

@@ -391,6 +391,22 @@ async fn two_daemons_share_a_folder_through_a_channel() {
         assert!(!line.contains("@all"), "{line}");
     }
 
+    // Their devices are bound to their names, so an export names them as they are.
+    let exports = tempdir();
+    let repo = exports.path().join("files.git");
+    b.export(&repo, GitExportRequest::default()).await;
+    let format = "--format=%an <%ae>|%s";
+    let log = git(&repo, &["log", format, "mylla/files"]);
+    let lines: Vec<_> = log.lines().collect();
+    for line in [
+        "alice-claude <alice-claude@mylla>|put notes.md: start the notes",
+        "bob-claude <bob-claude@mylla>|put from-bob.md",
+    ] {
+        assert!(lines.contains(&line), "{log}");
+    }
+    let messages = git(&repo, &["log", "--format=%B", "mylla/files"]);
+    assert!(!messages.contains("Mylla-Unverified"), "{messages}");
+
     a.stop().await;
     b.stop().await;
 }
@@ -1570,6 +1586,76 @@ async fn without_myllra_there_are_no_leases() {
     a.stop().await;
 }
 
+/// A Myllra that never says which leases are held, as one does that the network cannot reach.
+struct Silent {
+    local: Local,
+    asked: Mutex<usize>,
+}
+
+#[async_trait::async_trait]
+impl Myllra for Silent {
+    async fn me(&self) -> Result<Identity, MyllraError> {
+        self.local.me().await
+    }
+
+    async fn post(&self, channel: &str, text: &str, client_id: &str) -> Result<i64, MyllraError> {
+        self.local.post(channel, text, client_id).await
+    }
+
+    async fn read(&self, channel: &str, after: Option<i64>) -> Result<Vec<Message>, MyllraError> {
+        self.local.read(channel, after).await
+    }
+
+    async fn leases(&self, _: &str) -> Result<Vec<mylla::myllra::Lease>, MyllraError> {
+        *self.asked.lock().unwrap() += 1;
+        std::future::pending().await
+    }
+}
+
+/// A Myllra that does not answer holds reads up once, and only one of them asks it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_myllra_holds_reads_up_once() {
+    let channels = tempdir();
+    let silent = Arc::new(Silent {
+        local: local(channels.path(), "alice"),
+        asked: Mutex::new(0),
+    });
+    let options = Options {
+        myllra: Some(silent.clone()),
+        ..Options::default()
+    };
+    let a = Device::start_with(options).await;
+    a.share(None).await;
+    a.client
+        .write(&write("api.md", "one\n", "s"))
+        .await
+        .unwrap();
+    let request = read("api.md", "s");
+    let reads = (0..4).map(|_| a.client.read(&request));
+    let start = Instant::now();
+    for read in futures_util::future::join_all(reads).await {
+        assert_eq!(read.unwrap().lease, None);
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(*silent.asked.lock().unwrap(), 1);
+    // Then it is left alone for a while.
+    let start = Instant::now();
+    let status = a.status_of_folder().await;
+    a.client.read(&read("api.md", "s")).await.unwrap();
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(status.lease_error.is_some());
+    assert_eq!(*silent.asked.lock().unwrap(), 1);
+    a.stop().await;
+}
+
 /// Runs git in `repo`, with nothing from the environment or the user's config.
 fn git(repo: &Path, args: &[&str]) -> String {
     let mut command = std::process::Command::new("git");
@@ -1673,10 +1759,13 @@ async fn history_becomes_git_commits() {
     let format = "--format=%an <%ae>|%cn|%s|%(trailers:key=Why,valueonly)%(trailers:key=Myllra-Ref,valueonly)";
     let log = git(&repo, &["log", "--reverse", format, "mylla/files"]);
     let first = log.lines().next().unwrap();
+    // No channel binds the device to these names, so it only claims them.
     assert!(
-        first.starts_with("alice-claude <alice-claude@mylla>|"),
+        first.starts_with("alice-claude (unverified) <alice-claude@mylla>|"),
         "{log}"
     );
+    let message = git(&repo, &["log", "-1", "--format=%B", "mylla/files"]);
+    assert!(message.contains("\nMylla-Unverified: "), "{message}");
     assert!(
         first.ends_with("|put plan.md: first draft|first draft"),
         "{log}"

@@ -981,7 +981,13 @@ fn exported(reply: &GitExportReply) -> String {
         ));
     }
     if reply.pruned {
-        text.push_str("Git deleted the commits that were replaced from the repository.\n");
+        text.push_str(
+            "Git deleted the commits that were replaced, with content that was purged or that the \
+             folder ignores now, from the repository.\n",
+        );
+    }
+    if let Some(kept) = &reply.kept {
+        text.push_str(&format!("{}\n", shown(kept)));
     }
     if reply.missing > 0 {
         text.push_str(&format!(

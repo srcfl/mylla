@@ -78,7 +78,8 @@ struct RawAuthor {
 //   `{"lease": Lease}` or without it.
 // - `GET /api/v1/leases?prefix=<p>` answers `{"leases": [Lease]}`, the leases held now. Those that
 //   do not start with the prefix are left out here as well, in case Myllra ignores it.
-// - `DELETE /api/v1/leases?resource=<r>` lets this agent's lease go: `404` if it held none.
+// - `DELETE /api/v1/leases?resource=<r>` lets this agent's lease go: `404` if it held none. A
+//   Myllra without these routes answers `404` too, so the list has to agree.
 //
 // A `Lease` is `{"resource", "holder": {"kind", "handle", "owner"}, "note", "expires_at"}`, with the
 // holder as the author of a message, and `expires_at` in RFC 3339.
@@ -299,7 +300,15 @@ impl Myllra for Http {
         let request = self.client.delete(url).query(&[("resource", resource)]);
         match checked(self.request(request).send().await).await {
             Ok(_) => Ok(true),
-            Err(MyllraError::NotFound) => Ok(false),
+            // None held, if the list says so too. If it has none either, or still has this lease,
+            // the routes are not where Mylla looks for them.
+            Err(MyllraError::NotFound) => {
+                let leases = self.leases(resource).await?;
+                match leases.iter().any(|lease| lease.resource == resource) {
+                    true => Err(MyllraError::NotFound),
+                    false => Ok(false),
+                }
+            }
             Err(error) => Err(error),
         }
     }
@@ -584,6 +593,24 @@ mod tests {
         assert!(!myllra.release("mylla:n/none").await.unwrap());
         let error = myllra.release("mylla:n/held").await.unwrap_err();
         assert!(matches!(error, MyllraError::Forbidden), "{error:?}");
+        // A 404 for a lease that the list still has is not "none held".
+        let error = myllra.release("mylla:n/quiet").await.unwrap_err();
+        assert!(matches!(error, MyllraError::NotFound), "{error:?}");
+    }
+
+    /// A Myllra without the routes of leases answers 404 to all, and no lease seems let go.
+    #[tokio::test]
+    async fn a_myllra_without_leases_says_so() {
+        let app = Router::new().route("/api/v1/me", get(|| async { "{}" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let myllra = http(addr, TOKEN);
+        let error = myllra.release("mylla:n/notes").await.unwrap_err();
+        assert!(matches!(error, MyllraError::NotFound), "{error:?}");
+        let ttl = Duration::from_secs(600);
+        let error = myllra.lease("mylla:n/notes", "", ttl).await.unwrap_err();
+        assert!(matches!(error, MyllraError::NotFound), "{error:?}");
     }
 
     #[test]

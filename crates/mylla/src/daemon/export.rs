@@ -1,6 +1,6 @@
 //! `mylla git export`, as the daemon does it: the folder's ops and rules, laid out by `git.rs`.
 
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use mylla_core::{
     id::OpId,
@@ -17,6 +17,9 @@ use crate::{
     text::shown,
     time,
 };
+
+/// How many times an export runs at most, if purges keep coming while it runs.
+const AGAIN: usize = 3;
 
 impl From<ExportError> for ApiError {
     fn from(error: ExportError) -> Self {
@@ -70,18 +73,31 @@ impl Daemon {
         let _one = self.0.exporting.lock().await;
         let git = Git::open(&repo, &branch).await?;
         let rules = Rules::of(&open.folder).await?;
-        let key = rules.key();
-        // Only what needs the engine is done there: it waits meanwhile.
-        let ops = open.folder.view(|engine| in_order(engine.state())).await?;
-        let changes = changes(ops, &rules);
         let folder = git::Folder {
             id: open.id(),
             name: &open.genesis.name,
-            rules: key,
+            rules: rules.key(),
         };
         let options = git::Options { since_ms, batch_ms };
         let store = open.folder.store().as_ref();
-        let exported = git::export(&git, &branch, &folder, &changes, &options, store).await?;
+        let mut tries = 0;
+        let exported = loop {
+            // Only what needs the engine is done there: it waits meanwhile.
+            let view = open.folder.view(|engine| {
+                let state = engine.state();
+                (in_order(state), purged(state))
+            });
+            let (ops, before) = view.await?;
+            let changes = changes(ops, &rules);
+            let exported = git::export(&git, &branch, &folder, &changes, &options, store).await?;
+            // A purge that came while the export read content may have come too late for it: then
+            // once more, which writes the commits again without it.
+            let now = open.folder.view(|engine| purged(engine.state()));
+            tries += 1;
+            if now.await? == before || tries == AGAIN {
+                break exported;
+            }
+        };
         Ok(GitExportReply {
             repo: repo.display().to_string(),
             branch,
@@ -91,27 +107,57 @@ impl Daemon {
             replaced: exported.replaced,
             missing: exported.missing,
             pruned: exported.pruned,
+            kept: exported.kept,
         })
     }
 }
 
-/// The ops that count, in order, each with whether the owner purged the content that it wrote.
-fn in_order(state: &FolderState) -> Vec<(OpId, Op, bool)> {
+/// An op that counts, as `in_order` gives it.
+struct Counted {
+    id: OpId,
+    op: Op,
+    /// Whether the owner purged the content that it wrote.
+    purged: bool,
+    /// Whether its device was bound to the agent and person that it names.
+    verified: bool,
+}
+
+/// The ops that count, in order.
+fn in_order(state: &FolderState) -> Vec<Counted> {
     let entries = state.in_order().into_iter().filter(|entry| entry.counts);
-    let purged = |op: &Op| {
-        op.kind
-            .content()
-            .is_some_and(|content| state.is_purged(content))
-    };
-    let ops = entries.map(|entry| (entry.id, entry.op.clone(), purged(entry.op)));
+    let ops = entries.map(|entry| Counted {
+        id: entry.id,
+        op: entry.op.clone(),
+        purged: is_purged(state, entry.op),
+        verified: entry.verified,
+    });
     ops.collect()
+}
+
+fn is_purged(state: &FolderState, op: &Op) -> bool {
+    op.kind
+        .content()
+        .is_some_and(|content| state.is_purged(content))
+}
+
+/// The ops whose content the owner purged.
+fn purged(state: &FolderState) -> BTreeSet<OpId> {
+    let entries = state.in_order().into_iter();
+    let purged = entries.filter(|entry| is_purged(state, entry.op));
+    purged.map(|entry| entry.id).collect()
 }
 
 /// The ops without what the folder ignores and names that Git refuses. An op that is left with
 /// nothing to export is left out.
-fn changes(ops: Vec<(OpId, Op, bool)>, rules: &Rules) -> Vec<Change> {
+fn changes(ops: Vec<Counted>, rules: &Rules) -> Vec<Change> {
     let kept = |path: &RelPath| git::takes(path) && !rules.is_ignored(path);
-    let changes = ops.into_iter().filter_map(|(id, op, purged)| {
+    let changes = ops.into_iter().filter_map(|counted| {
+        let Counted {
+            id,
+            op,
+            purged,
+            verified,
+        } = counted;
         let results = op.kind.results().filter(|(path, _)| kept(path));
         let results: Vec<_> = results
             .map(|(path, content)| (path.clone(), content.copied()))
@@ -144,6 +190,7 @@ fn changes(ops: Vec<(OpId, Op, bool)>, rules: &Rules) -> Vec<Change> {
             purged,
             results,
             author: op.author,
+            verified,
             why: op.why,
             reference: op.reference,
         })
