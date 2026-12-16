@@ -254,13 +254,19 @@ impl FolderState {
     /// Adds what `members` knows to what this folder knows. So a set that is not up to date does no
     /// harm, and cannot bring a removed device back.
     pub fn add_members(&mut self, members: MemberSet) -> Changes {
+        // A device that was known only from an invitation that does not count may be bound now,
+        // and then all its ops count.
+        let writers: Vec<_> = self.logs.keys().copied().collect();
+        let before: Vec<_> = writers.iter().map(|w| self.members.last_op(*w)).collect();
         self.members.merge(members);
         let mut changes = Changes::default();
-        for writer in self.logs.keys().copied().collect::<Vec<_>>() {
-            changes.paths.append(&mut self.recount(writer));
+        for (writer, before) in writers.into_iter().zip(before) {
+            if before.is_some() || self.members.last_op(writer).is_some() {
+                changes.paths.append(&mut self.recount(writer));
+            }
         }
         let bound = |reason: &HeldReason| match reason {
-            HeldReason::Unbound(device) => self.members.get(*device).is_some(),
+            HeldReason::Unbound(device) => self.members.takes_ops_of(*device),
             HeldReason::Missing(_) | HeldReason::Late(_) => false,
         };
         let reasons: Vec<_> = self.waiting.keys().copied().filter(bound).collect();
@@ -509,7 +515,7 @@ impl FolderState {
         }
         // Without this, anyone could fill our disk. The ops of a reader or a removed device do not
         // count, but they are taken, since a writer may have built on them before it heard.
-        if self.members.get(op.writer).is_none() {
+        if !self.members.takes_ops_of(op.writer) {
             return Err(Refused::Held(HeldReason::Unbound(op.writer)));
         }
         if let Some(missing) = op.names().find(|id| !self.ops.contains_key(id)) {
@@ -883,15 +889,17 @@ impl FolderState {
         self.paths.entry(path.clone()).or_default().heads = heads;
     }
 
-    /// Works out which ops count, for a device that can no longer write. Returns the paths that
-    /// changed.
+    /// Works out which ops of a device count: all of a writer's, and of a device that can no
+    /// longer write, those up to its last op that counts. Returns the paths that changed.
     fn recount(&mut self, writer: DeviceId) -> BTreeSet<RelPath> {
-        let (Some(log), Some(last)) = (self.logs.get(&writer), self.members.last_op(writer)) else {
+        let Some(log) = self.logs.get(&writer) else {
             return BTreeSet::new();
         };
+        let last = self.members.last_op(writer);
         // The branch of the log that ends with the last op that counts, if we have that op.
         let mut branch = BTreeSet::new();
-        let mut next = last.filter(|last| log.ops.contains(last)).map(|tip| tip.op);
+        let last_here = last.flatten().filter(|last| log.ops.contains(last));
+        let mut next = last_here.map(|tip| tip.op);
         while let Some(op) = next {
             branch.insert(op);
             next = self.ops[&op].op.prev;
@@ -899,8 +907,9 @@ impl FolderState {
         let mut changed = Vec::new();
         for tip in &log.ops {
             let counts = match last {
-                Some(last) if branch.is_empty() => tip.seq < last.seq,
-                _ => branch.contains(&tip.op),
+                None => true,
+                Some(Some(last)) if branch.is_empty() => tip.seq < last.seq,
+                Some(_) => branch.contains(&tip.op),
             };
             let differs = match counts {
                 true => self.void.remove(&tip.op),

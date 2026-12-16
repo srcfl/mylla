@@ -221,6 +221,8 @@ pub fn apply(
                 agent,
             };
             members.bind(device, member);
+            // A member in its own right, whatever its invitations say (OPEN-QUESTIONS Q47).
+            members.root(device);
         }
         Record::Unbind { last, .. } => {
             if device == genesis.owner {
@@ -342,11 +344,13 @@ mod tests {
             apply(&mut members, &genesis, None, &signed),
             Err(Refused::NoAuthor)
         );
-        assert!(!members.is_member(key(2).id()));
+        assert!(!members.is_member(key(2).id()) && !members.is_rooted(key(2).id()));
         let bob = who("bob-claude", "bob");
         apply(&mut members, &genesis, Some(&bob), &signed).unwrap();
         assert!(members.is_writer(key(2).id()));
         assert_eq!(members.get(key(2).id()).unwrap().agent, "bob-claude");
+        // A member in its own right, whatever its invitations say.
+        assert!(members.is_rooted(key(2).id()));
     }
 
     #[test]

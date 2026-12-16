@@ -81,7 +81,8 @@ pub enum Refused {
 /// What a device signs to ask the member `by` to let it join a folder under these names, in this
 /// role. The member puts this in the invitation. Since it names the member, nobody else can use it
 /// for an invitation of their own: a removed device cannot sign one for a device that never asked it
-/// (OPEN-QUESTIONS Q47).
+/// (OPEN-QUESTIONS Q47). The member keeps it also when the pairing fails, so once that member is
+/// removed, it can still sign one with it, but that one counts for nothing.
 pub fn claim(
     key: &DeviceKey,
     folder: FolderId,
@@ -202,6 +203,27 @@ impl Invitation {
     /// invitation from a device whose removal says which of its invitations count.
     pub fn fits(&self, genesis: &Genesis, members: &MemberSet) -> Result<Member, Refused> {
         self.check(genesis, members, false)
+    }
+
+    /// Whether an invitation that does not count, from a device that was cut off, is kept all the
+    /// same (OPEN-QUESTIONS Q47). It makes no device a member, so only this is asked: that it is
+    /// for this folder, from a device that is known, for another device than that one and the
+    /// owner.
+    pub fn fits_void(&self, genesis: &Genesis, members: &MemberSet) -> Result<(), Refused> {
+        if self.folder != genesis.id() {
+            return Err(Refused::OtherFolder);
+        }
+        if self.by == self.device {
+            return Err(Refused::Itself);
+        }
+        // The owner is a member in its own right.
+        if self.device == genesis.owner {
+            return Err(Refused::NotAWriter);
+        }
+        match members.knows(self.by) {
+            true => Ok(()),
+            false => Err(Refused::NotYet),
+        }
     }
 
     fn check(&self, genesis: &Genesis, members: &MemberSet, now: bool) -> Result<Member, Refused> {
@@ -550,6 +572,26 @@ mod tests {
         unnamed.bind(key(5).id(), member(Role::Writer, "", ""));
         let early = named(5, 4, "bob", "bob-codex", Role::Writer);
         assert_eq!(early.admit(&genesis, &unnamed), Err(Refused::NotYet));
+    }
+
+    /// An invitation that does not count makes no device a member, so neither the role nor the
+    /// inviter's person matters, only that the inviter is known.
+    #[test]
+    fn an_invitation_that_does_not_count_needs_only_a_known_inviter() {
+        let (genesis, mut members) = team();
+        members.void(key(6).id());
+        let reader = named(6, 4, "carol", "carol-claude", Role::Reader(None));
+        assert_eq!(reader.fits_void(&genesis, &members), Ok(()));
+        assert_eq!(reader.fits(&genesis, &members), Err(Refused::Role));
+        let unknown = named(7, 4, "carol", "carol-claude", Role::Writer);
+        assert_eq!(unknown.fits_void(&genesis, &members), Err(Refused::NotYet));
+        let itself = named(6, 6, "carol", "carol-claude", Role::Writer);
+        assert_eq!(itself.fits_void(&genesis, &members), Err(Refused::Itself));
+        let owner = named(6, 1, "alice", "alice-claude", Role::Writer);
+        assert_eq!(
+            owner.fits_void(&genesis, &members),
+            Err(Refused::NotAWriter)
+        );
     }
 
     /// Taken again, as after a restart, an invitation changes nothing and counts.

@@ -15,8 +15,10 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, Row, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
 
 /// The version of the tables and of what they hold, in SQLite's `user_version`. Since 3, the record
-/// of a file names a chunk tree. Nothing from before the first release is moved over.
-const FORMAT: i64 = 3;
+/// of a file names a chunk tree; since 4, the members know which devices were bound in the channel,
+/// and which are known only from invitations that do not count. Nothing from before the first
+/// release is moved over.
+const FORMAT: i64 = 4;
 
 const TABLES: &str = "
     CREATE TABLE folder (

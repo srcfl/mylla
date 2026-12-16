@@ -399,6 +399,33 @@ mod members {
         }
     }
 
+    /// A device known only from an invitation that does not count: its ops are taken, so that an
+    /// op that builds on them comes too, and none of them count until the device is bound
+    /// (OPEN-QUESTIONS Q47).
+    #[test]
+    fn a_void_devices_ops_are_taken_and_count_once_it_is_bound() {
+        let (mut a, mut b) = (Device::new(0, &writers(2)), Device::new(1, &writers(2)));
+        let by_b = [b.write(put("a.md", "1")), b.write(put("c.md", "3"))];
+        a.take(&by_b);
+        let built = a.write(put("a.md", "2"));
+        let mut void = writers(1);
+        void.void(b.key.id());
+        let mut c = Device::new(2, &void);
+        for op in by_b.iter().chain([&built]) {
+            applied(c.state.admit(op.clone()));
+        }
+        let counts = |c: &Device| {
+            let history = c.state.history(&path("a.md"));
+            history.iter().map(|entry| entry.counts).collect::<Vec<_>>()
+        };
+        assert_eq!(counts(&c), [true, false]);
+        assert_eq!(c.files(&["1", "2", "3"]), [("a.md".into(), "2".into())]);
+        let changes = c.state.add_members(writers(2));
+        assert_eq!(changes.paths, [path("a.md"), path("c.md")].into());
+        assert_eq!(counts(&c), [true, true]);
+        assert_eq!(c.files(&["1", "2", "3"]), a.files(&["1", "2", "3"]));
+    }
+
     #[test]
     fn a_device_can_lose_all_its_ops() {
         let mut b = Device::new(1, &writers(2));

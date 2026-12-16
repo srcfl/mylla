@@ -8,8 +8,9 @@
 //!
 //! It names the devices that the removed device invited, as the owner knows them, in the same way:
 //! their invitations still count, and any other invitation from it never does, also one that a
-//! member took before it heard of the removal (OPEN-QUESTIONS Q47). The device of such an
-//! invitation is bound as removed, so that its ops can be taken, and none of them count.
+//! member took before it heard of the removal (OPEN-QUESTIONS Q47). A device whose invitations all
+//! do not count is out, with none of its ops counting; one that is a member otherwise loses
+//! nothing by such an invitation (`daemon/records.rs`).
 //!
 //! Only the folder's owner signs a removal that counts, so every member that has the same removals
 //! has the same members, in whatever order they came, and a removed device cannot change what its

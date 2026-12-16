@@ -283,18 +283,23 @@ fn an_index_is_made_once_and_not_by_mistake() {
     assert!(Index::create(&empty, &genesis()).is_ok());
 }
 
-/// Before the first release, the record of a file named a flat list of chunks. Nothing of that is
-/// moved over, and the error says what to do.
+/// Before the first release, the record of a file named a flat list of chunks (2), and the members
+/// were encoded otherwise (3). Nothing of that is moved over, and the error says what to do.
 #[test]
-fn an_index_from_before_the_chunk_tree_is_refused() {
-    let (_dir, path, index) = create();
-    drop(index);
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", 2).unwrap();
-    drop(db);
-    let refused = Index::open(&path).err().unwrap();
-    assert!(matches!(refused, IndexError::OtherFormat(2)), "{refused:?}");
-    assert!(refused.to_string().contains("join the folder again"));
+fn an_index_from_before_the_first_release_is_refused() {
+    for format in [2, 3] {
+        let (_dir, path, index) = create();
+        drop(index);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", format).unwrap();
+        drop(db);
+        let refused = Index::open(&path).err().unwrap();
+        assert!(
+            matches!(refused, IndexError::OtherFormat(f) if f == format),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("join the folder again"));
+    }
 }
 
 fn entry(at: &str) -> DiskEntry {

@@ -1,6 +1,6 @@
 //! Who may write to a folder.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +36,13 @@ pub struct MemberSet {
     bound: BTreeMap<DeviceId, Member>,
     /// The last op that counts, for devices that were removed.
     removed: BTreeMap<DeviceId, Option<Tip>>,
+    /// The devices that were bound in the folder's channel: members in their own right, and not
+    /// only through an invitation (OPEN-QUESTIONS Q47).
+    rooted: BTreeSet<DeviceId>,
+    /// The devices that are known only from invitations that do not count (OPEN-QUESTIONS Q47).
+    /// Their ops are taken, so that ops that build on them still come, and none of them count.
+    /// Unlike a removal, this gives way: a device that is bound counts as it is bound.
+    void: BTreeSet<DeviceId>,
 }
 
 impl MemberSet {
@@ -50,6 +57,8 @@ impl MemberSet {
             owner: genesis.owner,
             bound: BTreeMap::from([(genesis.owner, owner)]),
             removed: BTreeMap::new(),
+            rooted: BTreeSet::new(),
+            void: BTreeSet::new(),
         }
     }
 
@@ -75,6 +84,30 @@ impl MemberSet {
         *removed = last.min(*removed);
     }
 
+    /// Notes that the device was bound in the folder's channel, and so is a member in its own
+    /// right, whatever its invitations say.
+    pub fn root(&mut self, device: DeviceId) {
+        self.rooted.insert(device);
+    }
+
+    /// Whether the device is the owner, or was bound in the folder's channel.
+    pub fn is_rooted(&self, device: DeviceId) -> bool {
+        device == self.owner || self.rooted.contains(&device)
+    }
+
+    /// Notes a device that is known only from an invitation that does not count: its ops are taken,
+    /// and none of them count, unless it is bound.
+    pub fn void(&mut self, device: DeviceId) {
+        if device != self.owner {
+            self.void.insert(device);
+        }
+    }
+
+    /// Whether the device is known only from invitations that do not count.
+    pub fn is_void(&self, device: DeviceId) -> bool {
+        self.void.contains(&device) && !self.bound.contains_key(&device)
+    }
+
     /// Adds all that `other` knows. A set of another folder, with another owner, adds nothing.
     pub fn merge(&mut self, other: Self) {
         if other.owner != self.owner {
@@ -86,6 +119,8 @@ impl MemberSet {
         for (device, last) in other.removed {
             self.remove(device, last);
         }
+        self.rooted.extend(other.rooted);
+        self.void.extend(other.void);
     }
 
     /// The device as it was bound, also after it was removed.
@@ -93,9 +128,23 @@ impl MemberSet {
         self.bound.get(&device)
     }
 
-    /// Whether the device was ever bound or removed.
+    /// Whether the device was ever bound or removed, or is known from an invitation.
     pub fn knows(&self, device: DeviceId) -> bool {
-        self.bound.contains_key(&device) || self.removed.contains_key(&device)
+        self.bound.contains_key(&device)
+            || self.removed.contains_key(&device)
+            || self.void.contains(&device)
+    }
+
+    /// Whether the device's ops are taken: it was bound, or is known from an invitation. Those of
+    /// a reader or a removed device do not count, but they are taken, since a writer may have
+    /// built on them before it heard.
+    pub fn takes_ops_of(&self, device: DeviceId) -> bool {
+        self.bound.contains_key(&device) || self.void.contains(&device)
+    }
+
+    /// The devices that were ever bound, also those that were removed since.
+    pub fn ever_bound(&self) -> impl Iterator<Item = DeviceId> {
+        self.bound.keys().copied()
     }
 
     /// Whether binding a device that is bound already as `member` would change what it is bound
@@ -135,9 +184,13 @@ impl MemberSet {
         self.is_member(device) && role == Some(Role::Writer)
     }
 
-    /// The last op that counts, if the device may no longer write.
-    pub(crate) fn last_op(&self, device: DeviceId) -> Option<Option<Tip>> {
-        let reader = match self.get(device)?.role {
+    /// The last op that counts, if the device may no longer write. With `Some(None)`, none of them
+    /// do.
+    pub fn last_op(&self, device: DeviceId) -> Option<Option<Tip>> {
+        let Some(member) = self.get(device) else {
+            return self.void.contains(&device).then_some(None);
+        };
+        let reader = match member.role {
             Role::Writer => None,
             Role::Reader(last) => Some(last),
         };
@@ -320,6 +373,54 @@ mod tests {
         let gone = DeviceId([3; 32]);
         set.remove(gone, Some(tip(2)));
         assert!(set.knows(gone) && !set.would_change(gone, &bob));
+    }
+
+    /// A device known only from an invitation that does not count: its ops are taken and none of
+    /// them count, until it is bound, in either order (OPEN-QUESTIONS Q47). A removal does not
+    /// give way so.
+    #[test]
+    fn a_void_device_counts_once_it_is_bound() {
+        let (owner, device, gone) = (DeviceId([1; 32]), DeviceId([2; 32]), DeviceId([3; 32]));
+        let mut alone = set();
+        alone.void(device);
+        assert!(alone.knows(device) && alone.takes_ops_of(device) && alone.is_void(device));
+        assert!(!alone.is_member(device) && !alone.is_removed(device));
+        assert_eq!(alone.last_op(device), Some(None));
+        let steps: [fn(&mut MemberSet, DeviceId); 2] = [
+            |set, d| set.void(d),
+            |set, d| set.bind(d, member(Role::Writer, "bob")),
+        ];
+        let mut ends = Vec::new();
+        for order in [[0, 1], [1, 0]] {
+            let mut set = set();
+            order.iter().for_each(|&i| steps[i](&mut set, device));
+            assert!(set.is_writer(device) && !set.is_void(device));
+            assert_eq!(set.last_op(device), None);
+            ends.push(set);
+        }
+        assert_eq!(ends[0], ends[1]);
+        let mut both = alone.clone();
+        both.merge(ends[0].clone());
+        assert_eq!(both, ends[0]);
+        // The owner is never void, and a removed device stays removed.
+        alone.void(owner);
+        assert!(alone.is_writer(owner) && !alone.knows(gone));
+        alone.bind(gone, member(Role::Writer, "bob"));
+        alone.remove(gone, None);
+        alone.void(gone);
+        assert!(!alone.is_member(gone) && alone.is_removed(gone));
+    }
+
+    #[test]
+    fn a_device_bound_in_the_channel_is_rooted_in_any_order() {
+        let (owner, device) = (DeviceId([1; 32]), DeviceId([2; 32]));
+        let mut rooted = set();
+        assert!(rooted.is_rooted(owner) && !rooted.is_rooted(device));
+        rooted.root(device);
+        assert!(rooted.is_rooted(device));
+        let mut other = set();
+        other.merge(rooted.clone());
+        assert_eq!(other, rooted);
     }
 
     #[test]

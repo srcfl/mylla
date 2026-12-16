@@ -3,25 +3,38 @@
 //! to every peer of the folder, so that a device that was paired with one member can talk to all of
 //! them, and one that was removed is removed everywhere.
 //!
-//! An invitation counts once its inviter is a writer. One that comes before its inviter's own
+//! An invitation is taken once its inviter is a writer. One that comes before its inviter's own
 //! invitation or binding waits, and is tried again when the members change, for an hour at most:
-//! peers send it again. One whose inviter is a reader, or was removed in the channel, never counts.
+//! peers send it again. One whose inviter is a reader, or was removed in the channel, is not taken.
 //!
 //! A folder keeps at most [`MAX_KEPT`] invitations, and at most [`MAX_PER_PERSON`] for devices of
 //! one person. A writer invites only devices of its own person, so one that mints invitations for
 //! keys of its own fills only its own person's part.
 //!
 //! A removal counts if the owner signed it ([`Removal::counts`]), once the device is known; until
-//! then it waits, as an invitation does. It cuts the device off: of its invitations, only those of
-//! the devices that the removal names count, whenever they come (OPEN-QUESTIONS Q47). The device of
-//! any other is bound as removed, with none of its ops counting, and is cut off in turn, with none
-//! of its own invitations counting. So every member with the same records has the same members, in
-//! whatever order they came: also one that took such an invitation before it heard of the removal.
-//! The device is bound all the same, so that ops that a member built on its ops still come. At most
-//! [`MAX_VOID`] invitations that do not count are kept, as a removed device can sign any number.
+//! then it waits, as an invitation does. Of the removed device's invitations, only those of the
+//! devices that the removal names count, whenever they come (OPEN-QUESTIONS Q47). It can sign
+//! others: they are kept, at most [`MAX_VOID`] of them, and count for nothing.
+//!
+//! Which invitations count follows from all the records at once ([`Records::settle`]). The owner
+//! is a member in its own right, and so is a device bound in the folder's channel, or bound here
+//! without an invitation, as by the member that this device paired with. So is a device invited by
+//! one of those, as far as the owner's removals of that one allow, and so on. A device whose
+//! invitations all do not count is out: none of its ops count, nor any of its own invitations.
+//! That a removed device signed an invitation for a member therefore takes nothing from it, nor
+//! from the device itself. A device that was a member here before it was out is removed for good;
+//! one that was not is only known (`MemberSet::void`), so that its ops are taken and ops that a
+//! member built on them still come, and an invitation that counts still lets it in.
+//!
+//! So every member with the same records ends with the same members, in whatever order they came,
+//! but in two cases. A device that this member let in, and that a removal then leaves out, is
+//! removed for good, also if another invitation for it that counts comes after that: where that
+//! one came first, the device stays. And where a member has as many invitations as it keeps, of
+//! one person or that do not count, it takes no more, where another member that got them earlier
+//! has them (OPEN-QUESTIONS Q41, Q47).
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs, io,
     path::PathBuf,
     sync::Arc,
@@ -73,13 +86,14 @@ pub(super) struct Records {
     removal_ids: BTreeSet<Hash>,
     /// Those whose device is not known yet.
     waiting_removals: BTreeMap<Hash, (Bytes, Removal, Instant)>,
-    /// The devices that were cut off, each with the devices whose invitations from it still count.
+    /// The devices whose invitations count only for some devices: each that the owner removed, for
+    /// those that its removals name, and each that is out, for none. As last settled.
     cut: BTreeMap<DeviceId, BTreeSet<DeviceId>>,
     /// What tells each device that was removed that it was: its removals, or else the records that
     /// show that its invitation does not count.
     told: BTreeMap<DeviceId, Vec<Bytes>>,
-    /// All records that count, as they go to peers: invitations and removals, in the order they
-    /// came.
+    /// All records that were kept, as they go to peers: invitations and removals, in the order
+    /// they came.
     all: Vec<Bytes>,
     /// The devices whose invitations carry a passkey's certificate that holds, with each
     /// inviter and person. Whether one vouches for them depends on the inviter's person
@@ -88,12 +102,20 @@ pub(super) struct Records {
     pub(super) certified: BTreeMap<DeviceId, BTreeSet<(DeviceId, String)>>,
 }
 
-/// Who an invitation that was taken invites, and as whose.
+/// Who an invitation that was taken invites, and as what.
 #[derive(Clone)]
 struct Taken {
     by: DeviceId,
     device: DeviceId,
-    person: String,
+    member: Member,
+}
+
+/// What all the records say together.
+struct Settled {
+    /// The devices that are members in their own right, or through an invitation that counts.
+    standing: BTreeSet<DeviceId>,
+    /// The devices with invitations here, none of which count.
+    out: BTreeSet<DeviceId>,
 }
 
 impl Records {
@@ -120,7 +142,7 @@ impl Records {
         let (mut persons, mut void) = (BTreeMap::<String, usize>::new(), 0);
         for (_, taken) in &self.kept {
             match Self::counts(&self.cut, taken.by, taken.device) {
-                true => *persons.entry(taken.person.clone()).or_default() += 1,
+                true => *persons.entry(taken.member.person.clone()).or_default() += 1,
                 false => void += 1,
             }
         }
@@ -136,55 +158,268 @@ impl Records {
         invited.into_iter().take(MAX_INVITED).collect()
     }
 
-    /// Cuts a device off: of its invitations, only those of the devices in `invited` count, or of
-    /// fewer if it was cut off before. The device of every other is removed, with none of its ops
-    /// counting, and cut off in turn, with none. `told` is what tells the device that it was
-    /// removed, if it is not too long. Returns the devices that were removed so.
-    fn cut_off(
-        &mut self,
-        genesis: &Genesis,
-        device: DeviceId,
-        invited: BTreeSet<DeviceId>,
-        told: Option<Vec<Bytes>>,
-        members: &mut [&mut MemberSet],
-    ) -> Vec<DeviceId> {
-        let mut removed = Vec::new();
-        let mut next = vec![(device, invited, told)];
-        while let Some((device, invited, told)) = next.pop() {
-            let told = told.filter(|told| told.len() <= MAX_TOLD);
-            if let Some(told) = &told {
-                self.told.entry(device).or_insert_with(|| told.clone());
-            }
-            let before = self.cut.get(&device);
-            let now: BTreeSet<_> = match before {
+    /// Works out from all the records which invitations count, so that it does not matter in which
+    /// order they came: those from a device that stands, as far as the owner's removals of it allow.
+    /// The owner stands, and so does a device that was bound in the channel or, without an
+    /// invitation here, otherwise, and a device that such an invitation invites. Notes which
+    /// devices are cut off, and what tells each removed device that it was.
+    fn settle(&mut self, members: &MemberSet) -> Settled {
+        let mut allowed: BTreeMap<DeviceId, BTreeSet<DeviceId>> = BTreeMap::new();
+        for (_, removal) in &self.removals {
+            let invited: BTreeSet<_> = removal.invited.iter().copied().collect();
+            let now = match allowed.remove(&removal.device) {
                 Some(before) => before.intersection(&invited).copied().collect(),
                 None => invited,
             };
-            if before == Some(&now) {
-                continue;
-            }
-            let newly = self.kept.iter().filter(|(_, taken)| {
-                taken.by == device
-                    && taken.device != genesis.owner
-                    && !now.contains(&taken.device)
-                    && before.is_none_or(|before| before.contains(&taken.device))
-            });
-            let newly: Vec<_> = newly
-                .map(|(bytes, taken)| (taken.device, bytes.clone()))
-                .collect();
-            self.cut.insert(device, now);
-            for (invited, bytes) in newly {
-                for members in members.iter_mut() {
-                    members.remove(invited, None);
+            allowed.insert(removal.device, now);
+        }
+        let mut of: BTreeMap<DeviceId, Vec<usize>> = BTreeMap::new();
+        for (at, (_, taken)) in self.kept.iter().enumerate() {
+            of.entry(taken.by).or_default().push(at);
+        }
+        let invited: BTreeSet<_> = self.kept.iter().map(|(_, taken)| taken.device).collect();
+        let mut standing: BTreeSet<_> = members
+            .ever_bound()
+            .filter(|device| members.is_rooted(*device) || !invited.contains(device))
+            .collect();
+        let mut next: Vec<_> = standing.iter().copied().collect();
+        while let Some(by) = next.pop() {
+            for &at in of.get(&by).into_iter().flatten() {
+                let device = self.kept[at].1.device;
+                if Self::counts(&allowed, by, device) && standing.insert(device) {
+                    next.push(device);
                 }
-                removed.push(invited);
-                let told = told
-                    .as_ref()
-                    .map(|told| [told.as_slice(), &[bytes]].concat());
-                next.push((invited, BTreeSet::new(), told));
             }
         }
-        removed
+        let out: BTreeSet<_> = invited.difference(&standing).copied().collect();
+        // A removed device is told by its removals, and one that is out by the way to it from one
+        // of those, the first that is found, if neither is too long.
+        let mut told: BTreeMap<DeviceId, Vec<Bytes>> = BTreeMap::new();
+        for (bytes, removal) in &self.removals {
+            let of_it = told.entry(removal.device).or_default();
+            if of_it.len() < MAX_TOLD {
+                of_it.push(bytes.clone());
+            }
+        }
+        let mut next: VecDeque<_> = told.keys().copied().collect();
+        while let Some(by) = next.pop_front() {
+            for &at in of.get(&by).into_iter().flatten() {
+                let (bytes, taken) = &self.kept[at];
+                if !out.contains(&taken.device) || told.contains_key(&taken.device) {
+                    continue;
+                }
+                let chain = [told[&by].as_slice(), std::slice::from_ref(bytes)].concat();
+                if chain.len() <= MAX_TOLD {
+                    told.insert(taken.device, chain);
+                    next.push_back(taken.device);
+                }
+            }
+        }
+        self.cut = allowed;
+        self.cut
+            .extend(out.iter().map(|device| (*device, BTreeSet::new())));
+        self.told = told;
+        Settled { standing, out }
+    }
+
+    /// Whether an invitation that was taken counts, as the records were last settled.
+    fn is_counted(&self, settled: &Settled, taken: &Taken) -> bool {
+        settled.standing.contains(&taken.by) && Self::counts(&self.cut, taken.by, taken.device)
+    }
+
+    /// Takes invitations from wherever they came: those that hold are kept, and applied to
+    /// `members` as far as they count now, in rounds, since one may invite the inviter of another.
+    /// Returns who those that were kept invite.
+    fn take_invitations(
+        &mut self,
+        genesis: &Genesis,
+        members: &mut MemberSet,
+        found: Vec<Bytes>,
+        source: Source,
+        now: Instant,
+    ) -> Vec<Taken> {
+        let folder = genesis.id();
+        self.waiting
+            .retain(|_, waiting| now.duration_since(waiting.since) < WAIT);
+        let mut candidates: BTreeMap<Hash, Candidate> = BTreeMap::new();
+        for bytes in found {
+            let id = Invitation::id(&bytes);
+            let known = self.ids.contains(&id) || self.waiting.contains_key(&id);
+            if known || candidates.contains_key(&id) {
+                continue;
+            }
+            match Invitation::open(&bytes) {
+                Some((invitation, checked)) if invitation.folder == folder => {
+                    let candidate = Candidate {
+                        bytes,
+                        invitation,
+                        certified: checked.is_some(),
+                        source,
+                        since: now,
+                    };
+                    candidates.insert(id, candidate);
+                }
+                _ => debug!(%folder, "an invitation does not hold"),
+            }
+        }
+        let waiting = self.waiting.iter();
+        candidates.extend(waiting.map(|(id, waiting)| (*id, waiting.clone())));
+        let room = MAX_KEPT.saturating_sub(self.kept.len());
+        let (mut persons, mut void) = self.tally();
+        // Writers first: an invitation makes no reader of a writer, so of two for one device, the
+        // writer's counts here as where it came first (OPEN-QUESTIONS Q39).
+        let mut order: Vec<_> = candidates.iter().collect();
+        order.sort_by_key(|(_, candidate)| candidate.invitation.role != Role::Writer);
+        let mut admitted: Vec<Hash> = Vec::new();
+        let mut taken = Vec::new();
+        'rounds: loop {
+            let mut progress = false;
+            for &(id, candidate) in &order {
+                if admitted.contains(id) {
+                    continue;
+                }
+                let invitation = &candidate.invitation;
+                let (member, counts) = match candidate.judge(genesis, members, &self.cut) {
+                    Ok(judged) => judged,
+                    Err(Refused::NotYet) => continue,
+                    Err(why) => {
+                        debug!(%folder, %why, "an invitation does not count");
+                        continue;
+                    }
+                };
+                if admitted.len() >= room {
+                    warn!(%folder, "too many invitations; more do not count here");
+                    break 'rounds;
+                }
+                // Those from the directory were within bounds when they came.
+                let bounded = candidate.source != Source::Kept;
+                if counts {
+                    let count = persons.entry(invitation.person.clone()).or_default();
+                    if bounded && *count >= MAX_PER_PERSON {
+                        debug!(%folder, "too many invitations for one person");
+                        continue;
+                    }
+                    *count += 1;
+                } else {
+                    if bounded && void >= MAX_VOID {
+                        debug!(%folder, "too many invitations that do not count");
+                        continue;
+                    }
+                    void += 1;
+                }
+                let device = invitation.device;
+                match counts {
+                    true => members.bind(device, member),
+                    // Known, so that its own invitations are looked at, and cut off until the
+                    // records are settled again.
+                    false if members.get(device).is_none() => {
+                        members.void(device);
+                        self.cut.insert(device, BTreeSet::new());
+                    }
+                    false => {}
+                }
+                taken.push(self.keep(*id, candidate));
+                admitted.push(*id);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+            self.settle(members);
+        }
+        for (id, candidate) in &candidates {
+            let refused = candidate.judge(genesis, members, &self.cut).err();
+            let waits = candidate.source == Source::Peers
+                && !admitted.contains(id)
+                && refused == Some(Refused::NotYet);
+            if waits && (self.waiting.contains_key(id) || self.waiting.len() < MAX_WAITING) {
+                self.waiting.insert(*id, candidate.clone());
+            } else {
+                self.waiting.remove(id);
+            }
+        }
+        taken
+    }
+
+    /// Keeps an invitation, to pass it on.
+    fn keep(&mut self, id: Hash, candidate: &Candidate) -> Taken {
+        let invitation = &candidate.invitation;
+        let taken = Taken {
+            by: invitation.by,
+            device: invitation.device,
+            member: invitation.member(),
+        };
+        self.ids.insert(id);
+        self.all.push(candidate.bytes.clone());
+        self.kept.push((candidate.bytes.clone(), taken.clone()));
+        if candidate.certified {
+            let by = (invitation.by, invitation.person.clone());
+            self.certified
+                .entry(invitation.device)
+                .or_default()
+                .insert(by);
+        }
+        taken
+    }
+
+    /// Takes removals: keeps those that count, and applies them to `members`. Returns them.
+    fn take_removals(
+        &mut self,
+        genesis: &Genesis,
+        members: &mut MemberSet,
+        found: Vec<Bytes>,
+        source: Source,
+        now: Instant,
+    ) -> Vec<Removal> {
+        let folder = genesis.id();
+        self.waiting_removals
+            .retain(|_, (_, _, since)| now.duration_since(*since) < WAIT);
+        // Whether each may wait: those from peers, and those that waited already, whatever brought
+        // them here now.
+        let mut candidates: BTreeMap<Hash, (Bytes, Removal, Instant, bool)> = BTreeMap::new();
+        for bytes in found {
+            let id = Removal::id(&bytes);
+            if self.removal_ids.contains(&id) || self.waiting_removals.contains_key(&id) {
+                continue;
+            }
+            match Removal::open(&bytes) {
+                Some(removal) if removal.folder == folder => {
+                    // Those from the directory counted before: their device is known by now, or
+                    // will be once its invitation is taken again.
+                    let waits = source != Source::Paired;
+                    candidates.insert(id, (bytes, removal, now, waits));
+                }
+                _ => debug!(%folder, "a removal does not hold"),
+            }
+        }
+        let waiting = std::mem::take(&mut self.waiting_removals).into_iter();
+        candidates.extend(waiting.map(|(id, (b, removal, since))| (id, (b, removal, since, true))));
+        let mut taken = Vec::new();
+        for (id, (bytes, removal, since, waits)) in candidates {
+            match removal.counts(genesis, members) {
+                Ok(()) => {}
+                Err(removal::Refused::NotYet) if waits => {
+                    if self.waiting_removals.len() < MAX_WAITING {
+                        self.waiting_removals.insert(id, (bytes, removal, since));
+                    }
+                    continue;
+                }
+                Err(why) => {
+                    debug!(%folder, %why, "a removal does not count");
+                    continue;
+                }
+            }
+            self.removal_ids.insert(id);
+            if self.removals.len() >= MAX_KEPT {
+                warn!(%folder, "too many removals; more do not count here");
+                continue;
+            }
+            self.all.push(bytes.clone());
+            self.removals.push((bytes, removal.clone()));
+            members.remove(removal.device, removal.last);
+            taken.push(removal);
+        }
+        taken
     }
 
     /// Passes what counts on, and returns what to keep in the folder's directory.
@@ -226,8 +461,8 @@ impl Saving {
 /// Where invitations come from.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Source {
-    /// This folder's own, from its directory: each counts again as it did when it came, also if
-    /// its inviter has been removed since. The removals that come after then say what counts.
+    /// This folder's own, from its directory: each is kept again as it was when it came, also if
+    /// its inviter has been removed since. All the records then say what counts.
     Kept,
     /// From peers. One whose inviter is not known yet waits.
     Peers,
@@ -246,9 +481,9 @@ struct Candidate {
 }
 
 impl Candidate {
-    /// What the invitation binds its device as, and whether that counts: an invitation from a
-    /// device that was cut off counts only for a device that its removal names. Else the device is
-    /// bound as removed.
+    /// What the invitation binds its device as, and whether that counts now: one from a device
+    /// that was cut off counts only for a device that its removal names. Another is kept all the
+    /// same, and counts for nothing.
     fn judge(
         &self,
         genesis: &Genesis,
@@ -261,13 +496,10 @@ impl Candidate {
             (Source::Kept, _) => Ok((invitation.member(), counts)),
             (_, false) => Ok((invitation.admit(genesis, members)?, true)),
             (Source::Paired, true) => Err(Refused::NotAWriter),
+            (Source::Peers, true) if counts => Ok((invitation.fits(genesis, members)?, true)),
             (Source::Peers, true) => {
-                let member = invitation.fits(genesis, members)?;
-                // The owner is never removed so.
-                match counts || invitation.device != genesis.owner {
-                    true => Ok((member, counts)),
-                    false => Err(Refused::NotAWriter),
-                }
+                invitation.fits_void(genesis, members)?;
+                Ok((invitation.member(), false))
             }
         }
     }
@@ -328,13 +560,10 @@ impl Daemon {
         let (removals, invitations) = found
             .into_iter()
             .partition(|bytes| Removal::open(bytes).is_some());
-        let bound = self.take_invitations(open, invitations, source).await?;
-        let removed = self.take_removals(open, removals, source).await?;
-        Ok((bound, removed))
+        self.take(open, invitations, removals, source).await
     }
 
-    /// Takes removals: checks them, removes the devices, cuts them off, keeps the removals, and
-    /// passes them on. Returns the devices that were removed, or whose last op that counts is
+    /// Takes removals. Returns the devices that were removed, or whose last op that counts is
     /// earlier now.
     pub(super) async fn take_removals(
         &self,
@@ -342,255 +571,93 @@ impl Daemon {
         found: Vec<Bytes>,
         source: Source,
     ) -> Result<Vec<DeviceId>, ApiError> {
-        let _taking = open.taking.lock().await;
-        let mut members = open.folder.view(|e| e.state().members().clone()).await?;
-        let now = Instant::now();
-        let mut added = MemberSet::new(&open.genesis);
-        let mut devices = Vec::new();
-        let saving = {
-            let mut records = lock(&open.records);
-            records
-                .waiting_removals
-                .retain(|_, (_, _, since)| now.duration_since(*since) < WAIT);
-            // Whether each may wait: those from peers, and those that waited already, whatever
-            // brought them here now.
-            let mut candidates: BTreeMap<Hash, (Bytes, Removal, Instant, bool)> = BTreeMap::new();
-            for bytes in found {
-                let id = Removal::id(&bytes);
-                if records.removal_ids.contains(&id) || records.waiting_removals.contains_key(&id) {
-                    continue;
-                }
-                match Removal::open(&bytes) {
-                    Some(removal) if removal.folder == open.id() => {
-                        // Those from the directory counted before: their device is known by now,
-                        // or will be once its invitation is taken again.
-                        let waits = source != Source::Paired;
-                        candidates.insert(id, (bytes, removal, now, waits));
-                    }
-                    _ => debug!(folder = %open.id(), "a removal does not hold"),
-                }
-            }
-            let waiting = std::mem::take(&mut records.waiting_removals);
-            let waiting = waiting.into_iter();
-            candidates
-                .extend(waiting.map(|(id, (b, removal, since))| (id, (b, removal, since, true))));
-            for (id, (bytes, removal, since, waits)) in candidates {
-                match removal.counts(&open.genesis, &members) {
-                    Ok(()) => {}
-                    Err(removal::Refused::NotYet) if waits => {
-                        if records.waiting_removals.len() < MAX_WAITING {
-                            records.waiting_removals.insert(id, (bytes, removal, since));
-                        }
-                        continue;
-                    }
-                    Err(why) => {
-                        debug!(folder = %open.id(), %why, "a removal does not count");
-                        continue;
-                    }
-                }
-                records.removal_ids.insert(id);
-                if records.removals.len() >= MAX_KEPT {
-                    warn!(folder = %open.id(), "too many removals; more do not count here");
-                    continue;
-                }
-                let device = removal.device;
-                records.all.push(bytes.clone());
-                records.removals.push((bytes, removal.clone()));
-                members.remove(device, removal.last);
-                added.remove(device, removal.last);
-                devices.push(device);
-                let of_it = records.removals.iter().filter(|(_, r)| r.device == device);
-                // Any one of them tells it.
-                let told: Vec<_> = of_it
-                    .take(MAX_TOLD)
-                    .map(|(bytes, _)| bytes.clone())
-                    .collect();
-                records.told.insert(device, told.clone());
-                let invited = removal.invited.iter().copied().collect();
-                let both = &mut [&mut members, &mut added];
-                let cut = records.cut_off(&open.genesis, device, invited, Some(told), both);
-                devices.extend(cut);
-            }
-            if devices.is_empty() {
-                return Ok(devices);
-            }
-            records.publish(open)
-        };
-        saving.save(open).await;
-        open.folder.add_members(added).await?;
-        if source != Source::Kept {
-            for device in &devices {
-                info!(folder = %open.id(), %device, "a device was removed");
-            }
-        }
-        Ok(devices)
+        Ok(self.take(open, Vec::new(), found, source).await?.1)
     }
 
-    /// Takes invitations from wherever they came: checks them, binds the devices they invite, keeps
-    /// them, and passes them on. Returns the devices that were bound, and count.
+    /// Takes invitations. Returns the devices that were bound, and count.
     pub(super) async fn take_invitations(
         &self,
         open: &Open,
         found: Vec<Bytes>,
         source: Source,
     ) -> Result<Vec<DeviceId>, ApiError> {
+        Ok(self.take(open, found, Vec::new(), source).await?.0)
+    }
+
+    /// Takes invitations and removals: checks them, keeps those that hold, works out from all the
+    /// records which devices are members ([`Records::settle`]), tells the folder what changed, and
+    /// passes the records on. Returns the devices of the invitations taken now that count, and
+    /// the devices that were removed now, or whose last op that counts is earlier now.
+    async fn take(
+        &self,
+        open: &Open,
+        invitations: Vec<Bytes>,
+        removals: Vec<Bytes>,
+        source: Source,
+    ) -> Result<(Vec<DeviceId>, Vec<DeviceId>), ApiError> {
         let _taking = open.taking.lock().await;
-        let mut members = open.folder.view(|e| e.state().members().clone()).await?;
+        let before = open.folder.view(|e| e.state().members().clone()).await?;
         let now = Instant::now();
-        let mut candidates: BTreeMap<Hash, Candidate> = BTreeMap::new();
-        let (room, mut persons, mut void, mut cut) = {
+        let (genesis, folder) = (&open.genesis, open.id());
+        let (bound, removed, added, saving) = {
             let mut records = lock(&open.records);
-            records
-                .waiting
-                .retain(|_, waiting| now.duration_since(waiting.since) < WAIT);
-            for bytes in found {
-                let id = Invitation::id(&bytes);
-                let known = records.ids.contains(&id) || records.waiting.contains_key(&id);
-                if known || candidates.contains_key(&id) {
-                    continue;
-                }
-                match Invitation::open(&bytes) {
-                    Some((invitation, checked)) if invitation.folder == open.id() => {
-                        let certified = checked.is_some();
-                        let candidate = Candidate {
-                            bytes,
-                            invitation,
-                            certified,
-                            source,
-                            since: now,
-                        };
-                        candidates.insert(id, candidate);
-                    }
-                    _ => debug!(folder = %open.id(), "an invitation does not hold"),
+            let told = records.told.clone();
+            let mut members = before.clone();
+            let invited = records.take_invitations(genesis, &mut members, invitations, source, now);
+            let removals = records.take_removals(genesis, &mut members, removals, source, now);
+            let settled = records.settle(&members);
+            // What changes in the folder: a device that a removal leaves out is removed if it
+            // was a member here, and else only known.
+            let mut added = MemberSet::new(genesis);
+            let mut changed = !invited.is_empty() || !removals.is_empty() || records.told != told;
+            for (_, taken) in &records.kept {
+                let device = taken.device;
+                let new =
+                    before.get(device).is_none() || before.would_change(device, &taken.member);
+                if new && records.is_counted(&settled, taken) {
+                    added.bind(device, taken.member.clone());
+                    changed = true;
                 }
             }
-            let waiting = records.waiting.iter();
-            candidates.extend(waiting.map(|(id, waiting)| (*id, waiting.clone())));
-            let room = MAX_KEPT.saturating_sub(records.kept.len());
-            let (persons, void) = records.tally();
-            (room, persons, void, records.cut.clone())
-        };
-        // In rounds, since one may invite the inviter of another. Writers first: an invitation
-        // makes no reader of a writer, so of two for one device, the writer's counts here as
-        // where it came first (OPEN-QUESTIONS Q39).
-        let mut order: Vec<_> = candidates.iter().collect();
-        order.sort_by_key(|(_, candidate)| candidate.invitation.role != Role::Writer);
-        let mut admitted: Vec<Hash> = Vec::new();
-        // The devices that were bound as removed, with the invitation that did it.
-        let mut voided: Vec<(DeviceId, DeviceId, Bytes)> = Vec::new();
-        let mut added = MemberSet::new(&open.genesis);
-        'rounds: loop {
-            let mut progress = false;
-            for &(id, candidate) in &order {
-                if admitted.contains(id) {
-                    continue;
-                }
-                let invitation = &candidate.invitation;
-                let (member, counts) = match candidate.judge(&open.genesis, &members, &cut) {
-                    Ok(judged) => judged,
-                    Err(Refused::NotYet) => continue,
-                    Err(why) => {
-                        debug!(folder = %open.id(), %why, "an invitation does not count");
-                        continue;
+            let mut removed = Vec::new();
+            for removal in &removals {
+                added.remove(removal.device, removal.last);
+                removed.push(removal.device);
+            }
+            for &device in &settled.out {
+                if before.get(device).is_none() {
+                    if !before.is_void(device) {
+                        added.void(device);
+                        changed = true;
                     }
-                };
-                if admitted.len() >= room {
-                    warn!(folder = %open.id(), "too many invitations; more do not count here");
-                    break 'rounds;
-                }
-                // Those from the directory were within bounds when they came.
-                let bounded = candidate.source != Source::Kept;
-                if counts {
-                    let count = persons.entry(invitation.person.clone()).or_default();
-                    if bounded && *count >= MAX_PER_PERSON {
-                        debug!(folder = %open.id(), "too many invitations for one person");
-                        continue;
-                    }
-                    *count += 1;
-                } else {
-                    if bounded && void >= MAX_VOID {
-                        debug!(folder = %open.id(), "too many invitations that do not count");
-                        continue;
-                    }
-                    void += 1;
-                }
-                let device = invitation.device;
-                members.bind(device, member.clone());
-                added.bind(device, member);
-                if !counts {
-                    members.remove(device, None);
+                } else if before.is_member(device) || before.last_op(device) != Some(None) {
                     added.remove(device, None);
-                    cut.insert(device, BTreeSet::new());
-                    voided.push((device, invitation.by, candidate.bytes.clone()));
-                }
-                admitted.push(*id);
-                progress = true;
-            }
-            if !progress {
-                break;
-            }
-        }
-        let mut devices = Vec::new();
-        let saving = {
-            let mut records = lock(&open.records);
-            for (id, candidate) in &candidates {
-                let refused = candidate.judge(&open.genesis, &members, &cut).err();
-                let waits = candidate.source == Source::Peers
-                    && !admitted.contains(id)
-                    && refused == Some(Refused::NotYet);
-                if waits
-                    && (records.waiting.contains_key(id) || records.waiting.len() < MAX_WAITING)
-                {
-                    records.waiting.insert(*id, candidate.clone());
-                } else {
-                    records.waiting.remove(id);
+                    changed = true;
+                    if !removed.contains(&device) {
+                        removed.push(device);
+                    }
                 }
             }
-            if admitted.is_empty() {
-                return Ok(Vec::new());
+            if !changed {
+                return Ok((Vec::new(), Vec::new()));
             }
-            for id in &admitted {
-                let Some(candidate) = candidates.remove(id) else {
-                    continue;
-                };
-                let invitation = candidate.invitation;
-                if Records::counts(&cut, invitation.by, invitation.device) {
-                    devices.push(invitation.device);
-                }
-                records.ids.insert(*id);
-                records.all.push(candidate.bytes.clone());
-                let taken = Taken {
-                    by: invitation.by,
-                    device: invitation.device,
-                    person: invitation.person.clone(),
-                };
-                records.kept.push((candidate.bytes, taken));
-                if candidate.certified {
-                    let by = (invitation.by, invitation.person);
-                    records
-                        .certified
-                        .entry(invitation.device)
-                        .or_default()
-                        .insert(by);
-                }
-            }
-            // What a device that was bound as removed had invited before is cut off too.
-            for (device, by, bytes) in voided {
-                let told = records.told.get(&by);
-                let told = told.map(|told| [told.as_slice(), &[bytes]].concat());
-                let both = &mut [&mut members, &mut added];
-                records.cut_off(&open.genesis, device, BTreeSet::new(), told, both);
-            }
-            records.publish(open)
+            let counted = invited
+                .iter()
+                .filter(|taken| records.is_counted(&settled, taken));
+            let bound: Vec<_> = counted.map(|taken| taken.device).collect();
+            (bound, removed, added, records.publish(open))
         };
         saving.save(open).await;
         open.folder.add_members(added).await?;
         if source != Source::Kept {
-            for device in &devices {
-                info!(folder = %open.id(), %device, "a device was invited");
+            for device in &bound {
+                info!(%folder, %device, "a device was invited");
+            }
+            for device in &removed {
+                info!(%folder, %device, "a device was removed");
             }
         }
-        Ok(devices)
+        Ok((bound, removed))
     }
 
     /// Whether an invitation from this device would count now, as it would be taken: before it is
@@ -760,6 +827,32 @@ mod tests {
             .unwrap()
     }
 
+    /// What counts of a device: whether it is a member, and a writer, and its last op that counts,
+    /// if it may no longer write.
+    type Status = (bool, bool, Option<Option<u64>>);
+    const WRITER: Status = (true, true, None);
+
+    fn status(members: &MemberSet, key: &DeviceKey) -> Status {
+        let device = key.id();
+        let last = members.last_op(device);
+        let last = last.map(|last| last.map(|tip| tip.seq));
+        (members.is_member(device), members.is_writer(device), last)
+    }
+
+    /// Takes each batch in turn, as from peers. Returns what each took.
+    async fn take_all(
+        daemon: &Daemon,
+        open: &Open,
+        batches: Vec<Vec<Bytes>>,
+    ) -> Vec<(Vec<DeviceId>, Vec<DeviceId>)> {
+        let mut taken = Vec::new();
+        for batch in batches {
+            let took = daemon.take_records(open, batch, Source::Peers).await;
+            taken.push(took.unwrap());
+        }
+        taken
+    }
+
     /// A removal of a device that is not known yet waits for it, also while this device removes
     /// another one. Only the owner's removal counts: not one by the device itself, nor by
     /// another. All are kept across a restart.
@@ -815,9 +908,10 @@ mod tests {
     /// The owner removes alice's laptop, which had invited her phone and her tablet, and the
     /// tablet had invited a watch. The owner knew only of the phone, so the removal names that
     /// one. Whatever came first, the removal or the invitations, every member ends with the same
-    /// members: the phone stays a writer, and the tablet and the watch are bound as removed, none
-    /// of their ops counting. So is a device that the laptop invites after its removal. Each is
-    /// told how (OPEN-QUESTIONS Q47).
+    /// members: the phone stays a writer, and the tablet and the watch are out, none of their ops
+    /// counting. So is a device that the laptop invites after its removal. Each is told how
+    /// (OPEN-QUESTIONS Q47). Where a device was a member before, it is removed; where it was not,
+    /// it is only known: none of its ops count either way.
     #[tokio::test(flavor = "multi_thread")]
     async fn invitations_of_a_removed_device_count_as_its_removal_says() {
         let (laptop, phone, tablet, watch, later) = (key(1), key(2), key(3), key(4), key(5));
@@ -855,14 +949,7 @@ mod tests {
                     .unwrap();
             }
             let members = members_of(&open).await;
-            let status: Vec<_> = all
-                .iter()
-                .map(|key| {
-                    let device = key.id();
-                    let role = members.get(device).map(|member| member.role);
-                    (role, members.is_writer(device), members.is_removed(device))
-                })
-                .collect();
+            let status: Vec<_> = all.iter().map(|key| status(&members, key)).collect();
             let (told, kept) = {
                 let records = lock(&open.records);
                 let told = all
@@ -875,16 +962,10 @@ mod tests {
         }
         let (status, told, kept) = &ends[0];
         assert!(ends.iter().all(|end| end == &ends[0]), "{ends:?}");
-        let writer = Some(Role::Writer);
+        let out = (false, false, Some(None));
         assert_eq!(
             status,
-            &[
-                (writer, false, true),
-                (writer, true, false),
-                (writer, false, true),
-                (writer, false, true),
-                (writer, false, true),
-            ]
+            &[(false, false, Some(Some(2))), WRITER, out, out, out]
         );
         // The laptop by its removal; the tablet by that and its invitation; the watch by both
         // of those and its own; the device invited later by the removal and its invitation.
@@ -892,8 +973,157 @@ mod tests {
         assert_eq!(*kept, 6);
     }
 
-    /// A removed device can sign any number of invitations of keys of its own: they are bound as
-    /// removed, at most so many, and do not fill its person's part.
+    /// Someone with the removed laptop's key mints a key, and has each invite the other, the
+    /// laptop with a claim of its own. Neither invitation counts, so the laptop's ops up to the one
+    /// that the owner's removal names still count, as on the owner, whether they came before the
+    /// removal or after (OPEN-QUESTIONS Q21, Q47).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_device_cannot_take_back_what_its_removal_kept() {
+        let (laptop, fresh) = (key(1), key(2));
+        for removal_first in [false, true] {
+            let (_dir, daemon) = alone().await;
+            let open = daemon.folders().pop().unwrap();
+            let (folder, owner) = (open.id(), &daemon.0.key);
+            let first = vec![invitation(owner, folder, &laptop, "alice")];
+            let minted = vec![
+                invitation(&laptop, folder, &fresh, "alice"),
+                invitation(&fresh, folder, &laptop, "alice"),
+            ];
+            let removed = vec![removal(owner, folder, &laptop, 2, &[])];
+            let batches = match removal_first {
+                true => vec![first, removed, minted],
+                false => vec![first, minted, removed],
+            };
+            take_all(&daemon, &open, batches).await;
+            let members = members_of(&open).await;
+            let ends = [status(&members, &laptop), status(&members, &fresh)];
+            let out = (false, false, Some(None));
+            assert_eq!(
+                ends,
+                [(false, false, Some(Some(2))), out],
+                "{removal_first}"
+            );
+            daemon.close().await;
+        }
+    }
+
+    /// Someone with the removed laptop's key signs an invitation for alice's phone, with a claim
+    /// that the phone made for the laptop in a pairing that did not end in a join. The phone is a
+    /// member through the owner's invitation, or in the channel, and it invited a watch. Whether
+    /// the forged invitation comes before the removal or after, it takes nothing from either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_device_cannot_take_a_member_out() {
+        let (laptop, phone, watch) = (key(1), key(2), key(3));
+        for (in_channel, before_removal) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let (_dir, daemon) = alone().await;
+            let open = daemon.folders().pop().unwrap();
+            let (folder, owner) = (open.id(), &daemon.0.key);
+            if in_channel {
+                let mut bound = MemberSet::new(&open.genesis);
+                let member = Member {
+                    role: Role::Writer,
+                    person: "alice".into(),
+                    agent: "alice-claude".into(),
+                };
+                bound.bind(phone.id(), member);
+                bound.root(phone.id());
+                open.folder.add_members(bound).await.unwrap();
+            }
+            let mut first = vec![
+                invitation(owner, folder, &laptop, "alice"),
+                invitation(&phone, folder, &watch, "alice"),
+            ];
+            if !in_channel {
+                first.push(invitation(owner, folder, &phone, "alice"));
+            }
+            let removed = vec![removal(owner, folder, &laptop, 0, &[])];
+            let forged = vec![invitation(&laptop, folder, &phone, "alice")];
+            let batches = match before_removal {
+                true => vec![first, forged, removed],
+                false => vec![first, removed, forged],
+            };
+            let taken = take_all(&daemon, &open, batches).await;
+            let members = members_of(&open).await;
+            let ends = [&laptop, &phone, &watch].map(|key| status(&members, key));
+            let case = (in_channel, before_removal);
+            assert_eq!(
+                ends,
+                [(false, false, Some(None)), WRITER, WRITER],
+                "{case:?}"
+            );
+            let removed: Vec<_> = taken.into_iter().flat_map(|(_, removed)| removed).collect();
+            assert_eq!(removed, [laptop.id()], "{case:?}");
+            daemon.close().await;
+        }
+    }
+
+    /// Keys that a removed device let in, and that invited each other, do not keep each other in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn devices_that_invited_each_other_do_not_keep_each_other_in() {
+        let (laptop, x, y) = (key(1), key(2), key(3));
+        let (_dir, daemon) = alone().await;
+        let open = daemon.folders().pop().unwrap();
+        let (folder, owner) = (open.id(), &daemon.0.key);
+        let batches = vec![
+            vec![invitation(owner, folder, &laptop, "alice")],
+            vec![
+                invitation(&laptop, folder, &x, "alice"),
+                invitation(&x, folder, &y, "alice"),
+                invitation(&y, folder, &x, "alice"),
+            ],
+            vec![removal(owner, folder, &laptop, 0, &[])],
+        ];
+        let taken = take_all(&daemon, &open, batches).await;
+        let members = members_of(&open).await;
+        let out = (false, false, Some(None));
+        assert_eq!([&x, &y].map(|key| status(&members, key)), [out, out]);
+        let mut removed = taken[2].1.clone();
+        removed.sort();
+        let mut all = vec![laptop.id(), x.id(), y.id()];
+        all.sort();
+        assert_eq!(removed, all);
+        daemon.close().await;
+    }
+
+    /// A device that is out, as the removed laptop invited it, is let in by an invitation that
+    /// counts, with the devices that it invited, whichever came first: as on a member that had
+    /// that invitation before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_invitation_that_counts_lets_in_a_device_that_was_out() {
+        let (laptop, tablet, watch) = (key(1), key(2), key(3));
+        let mut ends = Vec::new();
+        for order in 0..4 {
+            let (_dir, daemon) = alone().await;
+            let open = daemon.folders().pop().unwrap();
+            let (folder, owner) = (open.id(), &daemon.0.key);
+            let first = vec![invitation(owner, folder, &laptop, "alice")];
+            let removed = vec![removal(owner, folder, &laptop, 0, &[])];
+            let by_laptop = vec![invitation(&laptop, folder, &tablet, "alice")];
+            let by_owner = vec![invitation(owner, folder, &tablet, "alice")];
+            let by_tablet = vec![invitation(&tablet, folder, &watch, "alice")];
+            let batches = match order {
+                0 => vec![[first, removed, by_laptop, by_owner, by_tablet].concat()],
+                1 => vec![first, removed, by_laptop, by_tablet, by_owner],
+                2 => vec![[first, by_owner, by_laptop, by_tablet].concat(), removed],
+                // The watch's invitation waits for the tablet.
+                _ => vec![first, removed, by_tablet, by_laptop, by_owner],
+            };
+            take_all(&daemon, &open, batches).await;
+            let members = members_of(&open).await;
+            let told = lock(&open.records).told.len();
+            ends.push(([&tablet, &watch].map(|key| status(&members, key)), told));
+            daemon.close().await;
+        }
+        assert!(
+            ends.iter().all(|end| *end == ([WRITER, WRITER], 1)),
+            "{ends:?}"
+        );
+    }
+
+    /// A removed device can sign any number of invitations of keys of its own: they are kept, at
+    /// most so many, count for nothing, and do not fill its person's part.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_removed_device_cannot_fill_the_folder() {
         let (_dir, daemon) = alone().await;
