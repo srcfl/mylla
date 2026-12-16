@@ -73,12 +73,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Test
         run: cargo test --locked --no-fail-fast
-      # These run even if a test failed, so that one run says all that fails on a Mac.
-      - name: Pairing over mDNS
-        if: success() || failure()
-        run: cargo test --locked -p mylla --lib -- --exact pair::lan::tests::two_endpoints_find_each_other_over_mdns
-        env:
-          MYLLA_REQUIRE_MDNS: "1"
+      # Multicast does not come back on these runners, so the test of pairing over mDNS skips here
+      # and says why. These run even if a test failed, so that one run says all that fails on a Mac.
       - name: Two daemons
         if: success() || failure()
         run: scripts/smoke.sh target/debug/mylla

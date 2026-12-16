@@ -598,36 +598,42 @@ mod tests {
     /// fails instead where `MYLLA_REQUIRE_MDNS` is set, as in CI.
     #[tokio::test(flavor = "multi_thread")]
     async fn two_endpoints_find_each_other_over_mdns() {
-        if !multicast_comes_back() {
+        if let Err(why) = multicast_comes_back() {
             let required = std::env::var_os("MYLLA_REQUIRE_MDNS").is_some();
             assert!(
                 !required,
-                "multicast does not come back here, so mDNS cannot be tried"
+                "multicast does not come back here ({why}), so mDNS cannot be tried"
             );
             // Past the capture of the test harness, so that the run shows it.
             use std::io::Write;
-            let said = "SKIPPED two_endpoints_find_each_other_over_mdns: no multicast here\n";
+            let said =
+                format!("SKIPPED two_endpoints_find_each_other_over_mdns: no multicast ({why})\n");
             let _ = std::io::stderr().lock().write_all(said.as_bytes());
             return;
         }
         pair_through(Lan::new(Duration::from_secs(4))).await;
     }
 
-    fn multicast_comes_back() -> bool {
+    /// Whether multicast that this machine sends comes back to it, and if not, where it stopped.
+    fn multicast_comes_back() -> Result<(), String> {
         use std::net::UdpSocket;
+        let at = |step: &'static str| move |error: std::io::Error| format!("{step}: {error}");
         let group = Ipv4Addr::new(239, 255, 77, 77);
-        let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
-            return false;
-        };
-        let port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
-        let joined = socket.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED);
-        let ready = socket.set_multicast_loop_v4(true).is_ok()
-            && socket
-                .set_read_timeout(Some(Duration::from_secs(1)))
-                .is_ok();
-        let sent = socket.send_to(b"mylla", (group, port));
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).map_err(at("bind"))?;
+        let port = socket.local_addr().map_err(at("address"))?.port();
+        socket
+            .join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED)
+            .map_err(at("join"))?;
+        socket.set_multicast_loop_v4(true).map_err(at("loop"))?;
+        socket
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .map_err(at("timeout"))?;
+        socket
+            .send_to(b"mylla", (group, port))
+            .map_err(at("send"))?;
         let mut buf = [0; 8];
-        joined.is_ok() && ready && sent.is_ok() && socket.recv_from(&mut buf).is_ok()
+        socket.recv_from(&mut buf).map_err(at("receive"))?;
+        Ok(())
     }
 
     /// A wrong code fails on both sides and uses the code up: the member stops announcing, so a
