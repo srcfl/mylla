@@ -928,7 +928,7 @@ mod tests {
         daemon.close().await;
         drop((open, daemon));
         let home = dir.path().join("home");
-        let daemon = Daemon::start(&home, Options::default()).await.unwrap();
+        let daemon = crate::daemon::start_again(&home, Options::default()).await;
         let open = daemon.folders().pop().unwrap();
         let mut again = lock(&open.records).all.clone();
         again.sort();
@@ -1213,7 +1213,7 @@ mod tests {
             daemon.close().await;
             drop((open, daemon));
             let home = dir.path().join("home");
-            let daemon = Daemon::start(&home, Options::default()).await.unwrap();
+            let daemon = crate::daemon::start_again(&home, Options::default()).await;
             let again = of(&members_of(&daemon.folders().pop().unwrap()).await);
             ends.push((order, now, again));
             daemon.close().await;

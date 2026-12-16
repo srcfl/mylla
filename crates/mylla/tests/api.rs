@@ -16,7 +16,7 @@ use mylla::{
             ShareRequest, Target, WriteRequest,
         },
     },
-    daemon::{Daemon, Options, SOCKET},
+    daemon::{Daemon, Options, SOCKET, StartError},
     identity,
     myllra::{Identity, Local, Message, Myllra, MyllraError, record::Record},
 };
@@ -94,7 +94,17 @@ impl Device {
     /// In a home that is there already.
     async fn start_in(dir: TempDir, options: Options) -> Self {
         let home = dir.path().join("home");
-        let daemon = Daemon::start(&home, options).await.unwrap();
+        // After a restart, a program that another test starts meanwhile has a copy of the home's
+        // lock until it runs.
+        let mut tries = 0..100;
+        let daemon = loop {
+            match Daemon::start(&home, options.clone()).await {
+                Err(StartError::Running(_)) if tries.next().is_some() => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                started => break started.unwrap(),
+            }
+        };
         let stop = CancellationToken::new();
         let socket = home.join(SOCKET);
         let served = tokio::spawn({

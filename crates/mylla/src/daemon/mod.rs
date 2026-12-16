@@ -86,7 +86,7 @@ pub enum StartError {
 }
 
 /// How to start a daemon, besides its config file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     /// A seed keeps folders without directories, for devices that are not always on.
     pub seed: bool,
@@ -1188,6 +1188,20 @@ fn connect(
     }
 }
 
+/// Starts a daemon in a home that a daemon of this process let go of just now. A program that
+/// another test starts meanwhile has a copy of the home's lock until it runs, so this waits a
+/// little for the lock.
+#[cfg(test)]
+pub(crate) async fn start_again(home: &Path, options: Options) -> Daemon {
+    for _ in 0..100 {
+        match Daemon::start(home, options.clone()).await {
+            Err(StartError::Running(_)) => sleep(Duration::from_millis(50)).await,
+            started => return started.unwrap(),
+        }
+    }
+    panic!("{} is still in use", home.display());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1253,7 +1267,7 @@ mod tests {
             drop(daemon);
             let store = IrohStore::open(&dir.join("blobs")).await;
             store.unwrap().close().await.unwrap();
-            daemon = Daemon::start(&home, Options::default()).await.unwrap();
+            daemon = start_again(&home, Options::default()).await;
             assert_eq!(daemon.folders().len(), 1);
         }
         daemon.close().await;
