@@ -116,6 +116,7 @@ In the 50 rounds, a daemon answered again 0.1 to 0.7 s after its start, more as 
 | 2026-12-16 | Release | T3: 2,000 seeds, 0 to 1,999, and the listed ones, so also those of the CI step | passed, 262 s in a release build |
 | 2026-12-16 | Release | kill -9, 50 rounds, while the whole test suite ran beside it | failed in round 27: Bob was not in sync within the test's 90 s. Not looked into further, since the same 50 rounds passed alone, below |
 | 2026-12-16 | Release | kill -9, 50 rounds, 25 kills of each daemon, alone | passed in 24 min, a debug build: 1,845 saves and 86 API writes, none lost, no conflict copy, no temporary file left. A daemon answered 0.4 to 1.9 s after its start, Bob was in sync after 3 to 18 s, Alice after 32 to 41 s |
+| 2026-12-17 | Release, fix round | kill -9, 50 rounds, while the integration tests ran beside it: the whole suite once, then its binaries again and again, 104 runs, all passed | passed in 44 min, a debug build: 4,418 saves and 390 API writes, none lost, no conflict copy, no temporary file left. A daemon answered 0.1 to 0.8 s after its start, Bob was in sync after 0.4 to 11.5 s, Alice after 30.2 to 31.6 s. The failure of 2026-12-16 did not come again, so its cause is still not known. Since this round, a round that does not settle prints each daemon's status and the end of its log before it fails |
 
 ## What the simulation cannot see
 
