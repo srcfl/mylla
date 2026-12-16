@@ -553,9 +553,11 @@ async fn rules_that_are_gone_for_a_moment_still_count() {
 
 /// On Linux, two files can have names that differ only in their Unicode form, which are one name in
 /// a folder. Only the one in the usual form (NFC) counts. Otherwise each look would take the other
-/// one for a change.
+/// one for a change. On a Mac, both forms lead to one file, which keeps the form it was made in.
 #[tokio::test(flavor = "multi_thread")]
 async fn names_in_two_unicode_forms() {
+    use std::os::unix::fs::MetadataExt;
+
     let (nfc, nfd) = ("caf\u{e9}.md", "cafe\u{301}.md");
     let (a, b) = Device::pair().await;
     a.write(nfd, "decomposed");
@@ -564,12 +566,20 @@ async fn names_in_two_unicode_forms() {
     until("written", async || b.read(nfc).unwrap() == "composed").await;
     // Saved again.
     a.write(nfd, "decomposed, again");
-    until("skipped", async || a.status().skipped.contains_key(nfd)).await;
+    let inode = |name| fs::metadata(a.at(name)).unwrap().ino();
+    let is_one_file = inode(nfc) == inode(nfd);
+    if !is_one_file {
+        until("skipped", async || a.status().skipped.contains_key(nfd)).await;
+    }
     a.write("other.md", "other");
     until("there", async || b.read("other.md").is_some()).await;
     sleep(Duration::from_millis(500)).await;
-    assert_eq!(b.read(nfc).unwrap(), "composed");
-    assert_eq!(a.ops().await.len(), 3);
+    let (last, saves) = match is_one_file {
+        true => ("decomposed, again", 3),
+        false => ("composed", 2),
+    };
+    assert_eq!(b.read(nfc).unwrap(), last);
+    assert_eq!(a.ops().await.len(), saves + 1);
     a.close().await;
     b.close().await;
 }

@@ -1181,8 +1181,12 @@ mod tests {
     #[test]
     fn the_file_system_is_probed() {
         let (root, dir) = open();
-        // On Linux, as here.
-        assert!(!dir.file_system().ignores_case);
+        // Usually not on Linux, usually so on a Mac.
+        let upper = root.path().join("CASE");
+        fs::write(&upper, "").unwrap();
+        let ignores_case = root.path().join("case").exists();
+        fs::remove_file(upper).unwrap();
+        assert_eq!(dir.file_system().ignores_case, ignores_case);
         assert!(dir.file_system().keeps_exec);
         assert!(dir.can_swap());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
