@@ -14,8 +14,9 @@ use crate::sync::SyncError;
 
 const DAY: Duration = Duration::from_secs(24 * 3600);
 /// The first collection comes a while after a folder opens, so that a start is quick, then one
-/// every few hours, and one at once when the owner purges content. One for a failed import waits
-/// for a while after the last: each reads the tree of every file that the folder keeps.
+/// every few hours, and one at once when the owner purges content. One for a failed import, or for
+/// a blob that the store refuses and that came again, waits for a while after the last: each reads
+/// the tree of every file that the folder keeps.
 const FIRST_COLLECTION: Duration = Duration::from_secs(60);
 const COLLECTION_EVERY: Duration = Duration::from_secs(6 * 3600);
 const AFTER_WASTE: Duration = Duration::from_secs(60);

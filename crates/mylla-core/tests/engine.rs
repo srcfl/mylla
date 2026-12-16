@@ -1087,6 +1087,38 @@ mod content {
         assert_eq!(net.nodes[&0].engine.wake_at(), None);
     }
 
+    /// Files share chunks. While nobody is there to ask, those that a file lacked can come with
+    /// another one, as with a write here, and then all of it is here. Only a look in the store
+    /// shows that (seed 99 of the simulation).
+    #[test]
+    fn what_waits_for_a_peer_is_looked_for_again_when_other_content_comes() {
+        let (mut net, ..) = wrote("1");
+        fetches(&mut net);
+        for link in [1, 2] {
+            net.step(0, 0, Event::Down(Link(link)));
+        }
+        net.step(0, 0, Event::Fetched(content("1"), Fetched::Some));
+        assert_eq!(net.nodes[&0].engine.wake_at(), None);
+        net.write(0, put("b.md", "2"));
+        assert_eq!(fetches(&mut net), [(content("1"), vec![key(2).id()])]);
+        net.step(0, 0, Event::Fetched(content("1"), Fetched::All));
+        assert!(net.nodes[&0].engine.has(&content("1")));
+
+        // As well as when a fetch brings them.
+        let (mut net, mut writer, _) = wrote("3");
+        fetches(&mut net);
+        let op = writer.write(put("b.md", "4"));
+        net.step(0, 0, Event::Msg(Link(2), Msg::Ops(vec![op])));
+        assert_eq!(fetches(&mut net).len(), 1);
+        for link in [1, 2] {
+            net.step(0, 0, Event::Down(Link(link)));
+        }
+        net.step(0, 0, Event::Fetched(content("3"), Fetched::Nothing));
+        assert_eq!(fetches(&mut net), []);
+        net.step(0, 0, Event::Fetched(content("4"), Fetched::All));
+        assert_eq!(fetches(&mut net), [(content("3"), vec![key(2).id()])]);
+    }
+
     /// The new one may be about to get it.
     #[test]
     fn with_a_new_peer_the_wait_is_short_again() {

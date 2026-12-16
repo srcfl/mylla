@@ -76,14 +76,15 @@ impl<S: OpStore> Engine<S> {
     }
 
     /// Says how that went: the content, which has to be in the content store, or `None` for a
-    /// conflict. Then both files will be shown.
+    /// conflict. Then both files will be shown. So they are if the owner purged the content that
+    /// the merge came out as, since nobody may write that again.
     pub fn merged(
         &mut self,
         wall_ms: i64,
         fork: Fork,
         result: Option<Content>,
     ) -> Result<Vec<Effect>, WriteError<S::Error>> {
-        let Some(content) = result else {
+        let Some(content) = result.filter(|content| !self.state.is_purged(content)) else {
             self.conflicts.insert(fork.parents);
             return Ok(Vec::new());
         };

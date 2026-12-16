@@ -310,6 +310,36 @@ async fn purged_blobs_go_and_are_refused() {
     }
 }
 
+/// A file whose op came after the collection of a purge can share blobs with the purged one. The
+/// store refuses to send them until the next collection, so that one comes soon, and another device
+/// that has only this one to fetch from does not wait hours for the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_blob_that_comes_again_asks_for_a_collection() {
+    let (_dir, stores) = stores().await;
+    for store in &stores {
+        let data = noise("secret", 2_000_000);
+        let secret = fetched(&**store, &data).await;
+        store.retain(plan(&[], &[secret])).await.unwrap();
+        let gc = store.gc().unwrap();
+        assert!(gc.wasted().now_or_never().is_none());
+
+        let later = fetched(&**store, &data[..1_000_000]).await;
+        let blobs = blobs(&**store, &later).await;
+        let ids: Vec<_> = blobs.iter().map(|blob| Hash::of(blob)).collect();
+        let refused = ids.iter().filter(|id| gc.refuses(**id)).count();
+        assert!(refused > 10, "{refused} refused");
+        tokio::time::timeout(Duration::from_secs(1), gc.wasted())
+            .await
+            .unwrap();
+        store.retain(plan(&[later], &[secret])).await.unwrap();
+        assert!(ids.iter().all(|id| !gc.refuses(*id)));
+        assert_eq!(
+            store.read(&later, u64::MAX).await.unwrap(),
+            data[..1_000_000]
+        );
+    }
+}
+
 /// A purged secret is gone from the files of the store, not only from its index. Most secrets are
 /// small files, and a blob in a page of the database would stay readable there (spec §4.8).
 #[tokio::test(flavor = "multi_thread")]

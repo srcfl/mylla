@@ -134,6 +134,9 @@ pub struct Engine<S> {
     running: BTreeMap<Content, Turn>,
     /// When to ask for content again. At most one time for each, the one in [`Wanted::retry`].
     retries: BTreeSet<(u64, Content)>,
+    /// Content whose last try came while no peer was there to ask. It is asked for again when one
+    /// comes, and when other content comes: files share chunks, so it may be all here then.
+    alone: BTreeSet<Content>,
     effects: Vec<Effect>,
 }
 
@@ -208,6 +211,7 @@ impl<S: OpStore> Engine<S> {
             turns: BTreeMap::new(),
             running: BTreeMap::new(),
             retries: BTreeSet::new(),
+            alone: BTreeSet::new(),
             effects: Vec::new(),
         };
         // A crash may have cost us some blobs, so look at all of them. This is for the first tick.
@@ -528,6 +532,14 @@ impl<S: OpStore> Engine<S> {
         }
         self.retry(content, None);
         self.contents.insert(content, Arrival::Here);
+        self.ask_alone();
+    }
+
+    /// Asks again for the content that waits for a peer, since blobs have come that it may share.
+    fn ask_alone(&mut self) {
+        for content in std::mem::take(&mut self.alone) {
+            self.ask_for(content);
+        }
     }
 
     /// Makes an op, if [`can_write`](Self::can_write) allows it. It still has to be stored.
@@ -619,6 +631,7 @@ impl<S: OpStore> Engine<S> {
             }
         }
         // This is the next try, so the one that was planned is not.
+        self.alone.clear();
         for content in wanted {
             self.retry(content, None);
             self.ask_for(content);
@@ -933,7 +946,8 @@ impl<S: OpStore> Engine<S> {
         match result {
             Fetched::All => return self.arrived(content),
             Fetched::Bad(error) => return self.mark_bad(&content, error),
-            Fetched::Some | Fetched::Nothing => {}
+            Fetched::Some => self.ask_alone(),
+            Fetched::Nothing => {}
         }
         let Some(Arrival::Wanted(wanted)) = self.contents.get_mut(&content) else {
             return;
@@ -951,9 +965,12 @@ impl<S: OpStore> Engine<S> {
             // A peer that is fetching it as well is a little ahead of us. Keep up with it.
             _ => FIRST_RETRY,
         };
-        // Without a peer, there is nothing to do until one comes.
+        // Without a peer, there is nothing to do until one comes, or other content.
         let at = now_ms + wanted.wait;
         let at = self.peers.values().any(|peer| peer.ready).then_some(at);
+        if at.is_none() {
+            self.alone.insert(content);
+        }
         self.retry(content, at);
     }
 

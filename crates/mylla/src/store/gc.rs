@@ -61,7 +61,8 @@ pub struct Gc {
     pins: Mutex<VecDeque<(Instant, Content)>>,
     /// Blobs of purged files that no file that stays has.
     refused: Mutex<HashSet<Hash>>,
-    /// Told when an import failed, so that a collection can free what it stored.
+    /// Told when an import failed, so that a collection can free what it stored, and when a blob
+    /// that the store refuses was stored again, so that one works out again what to refuse.
     wasted: Notify,
     /// Goes up when a collection starts and when it ends: it is odd while one runs.
     epoch: AtomicU64,
@@ -95,9 +96,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Gc {
-    /// Held by each `put`: no collection deletes anything meanwhile.
-    pub(crate) async fn storing(&self) -> RwLockReadGuard<'_, ()> {
-        self.gate.read().await
+    /// Held by each `put`: no collection deletes anything meanwhile. A blob that the store refuses
+    /// can come again: for a file that stays, whose op came after the last collection, and then the
+    /// store sends it only after the next one, or for a purged file, from a fetch that the purge
+    /// stopped too late. Either way, the next collection comes soon.
+    pub(crate) async fn storing(&self, id: Hash) -> RwLockReadGuard<'_, ()> {
+        let storing = self.gate.read().await;
+        if self.refuses(id) {
+            self.waste();
+        }
+        storing
     }
 
     pub(crate) fn importing(&self) -> Importing<'_> {
@@ -117,12 +125,12 @@ impl Gc {
         pins.push_back((Instant::now(), content));
     }
 
-    /// Notes that an import failed, and that what it stored can go.
+    /// Notes that an import failed, and that what it stored can go, or that a refused blob came.
     pub(crate) fn waste(&self) {
         self.wasted.notify_one();
     }
 
-    /// Returns when an import has failed since the last call.
+    /// Returns when an import has failed, or a refused blob came, since the last call.
     pub async fn wasted(&self) {
         self.wasted.notified().await;
     }

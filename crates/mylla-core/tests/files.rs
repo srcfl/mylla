@@ -1389,6 +1389,42 @@ mod forks {
         assert_eq!(a.engine.store().ops.len(), ops);
     }
 
+    /// The owner purged what a merge comes out as, and that cannot be written again. So both files
+    /// are shown, as after a merge that does not work out, rather than a merge that is tried again
+    /// and again (seed 468 of the simulation).
+    #[test]
+    fn a_merge_that_comes_out_as_purged_content_is_a_conflict() {
+        let [mut a, mut b] = two_with("a.md", "1\n2\n3\n");
+        a.dir.write("b.md", "one\n2\nthree\n");
+        a.look();
+        let of = a.engine.store().ops.last().unwrap().id();
+        a.dir.write("b.md", "other\n");
+        a.look();
+        let purge = OpKind::Purge {
+            path: path("b.md"),
+            of,
+            content: content("one\n2\nthree\n"),
+        };
+        a.engine
+            .write(NOON, local_write(0, purge, Vec::new()))
+            .unwrap();
+        for (machine, text) in [(&mut a, "one\n2\n3\n"), (&mut b, "1\n2\nthree\n")] {
+            machine.dir.write("a.md", text);
+            machine.look();
+        }
+        sync(&mut a, &mut b);
+        let ops = a.engine.store().ops.len();
+        a.settle();
+        assert_eq!(a.engine.store().ops.len(), ops);
+        assert_eq!(a.engine.next_merge(), None);
+        let texts = a.texts();
+        let names: Vec<_> = texts
+            .iter()
+            .map(|(name, _)| name.split('.').next())
+            .collect();
+        assert_eq!(names, [Some("a"), Some("a"), Some("b")], "{texts:?}");
+    }
+
     #[test]
     fn a_reader_does_not_merge() {
         let mut members = writers(3);
