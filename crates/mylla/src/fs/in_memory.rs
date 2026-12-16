@@ -308,11 +308,25 @@ impl World {
             match meta.is_dir() {
                 true => self.walk(&name, found),
                 false => {
-                    let in_memory = self.temps.get(&name).cloned();
+                    let in_memory = self.temp_in_memory(&name);
                     found(in_memory.unwrap_or(name), &entry.path(), meta);
                 }
             }
         }
+    }
+
+    /// The name in memory of a real temporary file. Where letter case does not count, as on a Mac,
+    /// the name that the daemon and the test gave it can spell its directories otherwise than the
+    /// disk does, and the directory in memory.
+    fn temp_in_memory(&self, name: &str) -> Option<String> {
+        let ignores_case = self.real.file_system().ignores_case;
+        let fold = |name: &str| match ignores_case {
+            true => name.to_lowercase(),
+            false => name.to_owned(),
+        };
+        let mut temps = self.temps.iter();
+        let (_, in_memory) = temps.find(|(real, _)| fold(real) == fold(name))?;
+        Some(self.memory.spelling(in_memory).unwrap_or(in_memory.clone()))
     }
 
     fn dirs(&self, dir: &str, dirs: &mut BTreeSet<String>) {
@@ -387,7 +401,7 @@ impl World {
         let mut temps: Vec<_> = found
             .temps
             .iter()
-            .map(|temp| self.temps[temp].clone())
+            .map(|temp| self.temp_in_memory(temp).unwrap())
             .collect();
         temps.sort();
         let names = self
