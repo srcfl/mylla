@@ -554,6 +554,31 @@ fn a_peer_that_sends_a_bad_op_is_cut_off() {
     net.agree(&[0]);
 }
 
+/// A device that joins with files of its own waits for the ops of the others before it looks at
+/// them. When two devices connect at once, one of the links goes: the ops that a device told of on
+/// it are still to come, also while the other link has not said yet what it has.
+#[test]
+fn a_device_is_caught_up_only_with_the_ops_that_it_was_told_of() {
+    let mut net = Net::new(&writers(2), &[0, 1]);
+    net.write(0, put(".myllaignore", "drafts/\n"));
+    let is_caught_up = |net: &Net| net.nodes[&1].engine.is_caught_up();
+    net.connect(1, 0, 1);
+    let at = net.wire.iter().position(|(to, ..)| *to == 1).unwrap();
+    let (_, link, have) = net.wire.remove(at).unwrap();
+    net.step(1, 0, Event::Msg(link, have));
+    assert!(!is_caught_up(&net));
+    for n in [0, 1] {
+        net.step(n, 0, Event::Down(link));
+    }
+    net.wire.clear();
+    assert!(!is_caught_up(&net), "the link went down");
+    net.connect(2, 0, 1);
+    assert!(!is_caught_up(&net), "the new link has not said what it has");
+    net.run();
+    assert!(is_caught_up(&net));
+    net.agree(&[0, 1]);
+}
+
 /// Decision D8.
 mod a_restored_backup {
     use super::*;

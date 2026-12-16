@@ -124,6 +124,8 @@ pub struct Engine<S> {
     peers: BTreeMap<Link, Peer>,
     /// The devices that have told us what they have, since the start.
     heard: BTreeSet<DeviceId>,
+    /// What each of them told us the last time, also if that link is gone.
+    told: BTreeMap<DeviceId, Frontier>,
     /// The last ops of ours that devices had when their links went down, if we lack some of them.
     claims: BTreeMap<DeviceId, Vec<Tip>>,
     contents: BTreeMap<Content, Arrival>,
@@ -200,6 +202,7 @@ impl<S: OpStore> Engine<S> {
             writes_as: None,
             peers: BTreeMap::new(),
             heard: BTreeSet::new(),
+            told: BTreeMap::new(),
             claims: BTreeMap::new(),
             contents: BTreeMap::new(),
             turns: BTreeMap::new(),
@@ -252,10 +255,16 @@ impl<S: OpStore> Engine<S> {
         self.heard.iter().any(|device| *device != me)
     }
 
-    /// Whether we have all ops that the others have told us of. A device that joins with files
-    /// should wait for this before it looks at them, or old ones can look like new ones.
+    /// Whether we have all ops that the members have told us of. A device that joins with files
+    /// should wait for this before it looks at them, or old ones can look like new ones. Ops that a
+    /// member told us of on a link that is gone are still to come.
     pub fn is_caught_up(&self) -> bool {
-        self.has_heard_from_all() && self.peers.values().all(|peer| peer.ahead.is_empty())
+        let members = self.state.members();
+        let told = self.told.iter();
+        let mut told = told.filter(|(device, _)| members.is_member(**device));
+        let has =
+            |(writer, tips): (&DeviceId, &Vec<Tip>)| self.state.lacking(*writer, tips).is_some();
+        self.has_heard_from_all() && told.all(|(_, frontier)| frontier.iter().all(has))
     }
 
     /// The connected devices that have been sent every op that this device has, and have taken
@@ -592,6 +601,7 @@ impl<S: OpStore> Engine<S> {
             return;
         };
         self.heard.insert(peer.device);
+        self.told.insert(peer.device, theirs.clone());
         self.claims.remove(&peer.device);
         peer.ready = true;
         peer.todo.clear();
