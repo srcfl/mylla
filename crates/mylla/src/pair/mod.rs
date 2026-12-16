@@ -248,7 +248,17 @@ pub async fn as_member(
     code: &Code,
     tried: impl FnOnce(),
 ) -> Result<Session, PairError> {
-    let mut pipe = rendezvous.meet(code.nameplate, Side::Member).await?;
+    let pipe = rendezvous.meet(code.nameplate, Side::Member).await?;
+    as_member_at(pipe, code, tried).await
+}
+
+/// The same, where the member waits already: it goes there before it shows the code, so that a new
+/// device that comes at once is heard.
+pub async fn as_member_at(
+    mut pipe: Box<dyn Pipe>,
+    code: &Code,
+    tried: impl FnOnce(),
+) -> Result<Session, PairError> {
     let theirs = pipe.recv().await?;
     tried();
     let (member, new) = code.identities();

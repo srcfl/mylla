@@ -37,10 +37,10 @@ use crate::{
     myllra::record::is_handle,
     pair::{
         ANSWER, ANSWER_WAY, Answer, Code, Hello, JOINED, Join, Joined, Joining, Limiter, PairError,
-        REPLY, Session, as_member, as_new,
+        REPLY, Session, as_member_at, as_new,
         lan::{self, Lan},
         machine_name,
-        rendezvous::{Channel, Either, Rendezvous},
+        rendezvous::{Channel, Either, Pipe, Rendezvous, Side},
     },
     ticket::Ticket,
 };
@@ -304,6 +304,15 @@ impl Daemon {
             answer: Mutex::new(Some(answer)),
         });
         lock(&self.pairing().offers).insert(id.clone(), offer.clone());
+        // The member waits at the places before the code is shown: a new device that comes at
+        // once would not be heard in a channel, where the member reads only after its first post.
+        let pipe = match rendezvous.meet(code.nameplate, Side::Member).await {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                lock(&self.pairing().offers).remove(&id);
+                return Err(PairError::from(error).into());
+            }
+        };
         let role = match reader {
             true => Role::Reader(None),
             false => Role::Writer,
@@ -313,7 +322,7 @@ impl Daemon {
         let name = open.genesis.name.clone();
         let folder = open.id();
         self.0.tasks.spawn(async move {
-            let run = daemon.run_offer(&open, &offer, &*rendezvous, code, role, attest, answered);
+            let run = daemon.run_offer(&open, &offer, pipe, code, role, attest, answered);
             let result = cancel
                 .run_until_cancelled(run)
                 .await
@@ -345,7 +354,7 @@ impl Daemon {
         &self,
         open: &Open,
         offer: &Offer,
-        rendezvous: &dyn Rendezvous,
+        pipe: Box<dyn Pipe>,
         code: Code,
         role: Role,
         attest: bool,
@@ -355,7 +364,7 @@ impl Daemon {
             step(&offer.state, |state| state.state = "tried".into());
         };
         let lasts = self.0.settings.pair_code_lasts();
-        let met = timeout(lasts, as_member(rendezvous, &code, tried)).await;
+        let met = timeout(lasts, as_member_at(pipe, &code, tried)).await;
         let mut session = match met {
             Err(_) => return Err(PairError::Expired),
             // A try that did not show the key counts as wrong, whatever it sent.

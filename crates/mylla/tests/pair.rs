@@ -17,7 +17,7 @@ use mylla::{
         },
     },
     daemon::{Daemon, Options, SOCKET},
-    myllra::{Identity, Local},
+    myllra::{Identity, Local, Myllra},
     pair::{
         Answer, Hello, Join, Joined, Joining, Session, as_new,
         lan::{Lan, MemNetwork},
@@ -924,6 +924,31 @@ async fn an_old_claim_as_a_reader_does_not_demote_a_writer() {
 /// The new device stops while the member asks, as with Ctrl-C or when its daemon stops. In a
 /// Myllra channel nothing tells the member that the other side has gone, so the device says that
 /// it did not join, and nothing is bound.
+/// The member waits at its places before it shows the code, so that a new device that is quick is
+/// heard: in a channel, the member reads only what comes after its own first post.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_member_waits_before_it_shows_the_code() {
+    let channels = tempdir();
+    let one = Device::start_in("alice-claude", channels.path()).await;
+    one.share().await;
+    one.sign_in("laptop").await;
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let nameplate = offer.code.split('-').next().unwrap();
+    let me = Identity {
+        agent: "alice-codex".into(),
+        person: "alice".into(),
+    };
+    let posts = Local::new(channels.path(), me).unwrap();
+    let posts = posts.read("own-alice", None).await.unwrap();
+    let open = format!("mylla:pair v=1 n={nameplate} open");
+    assert!(posts.iter().any(|post| post.text == open), "{posts:?}");
+    one.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_device_that_stops_while_asked_is_not_bound_through_a_channel() {
     let channels = tempdir();
