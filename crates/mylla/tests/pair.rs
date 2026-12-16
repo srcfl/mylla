@@ -334,12 +334,14 @@ async fn a_passkey_vouches_for_a_paired_device_and_the_others_learn_of_it() {
     let signing = next_until(&one.client, &offer.offer, "signing").await;
     let shown = asked(signing.url.as_deref().unwrap()).await.unwrap();
     assert_eq!(shown["kind"], "certify");
-    // The page shows what the passkey vouches for: the folder, the machine and the device.
+    // The page shows what the passkey vouches for: the folder, the machine and the device. A long
+    // name of a machine, such as that of a Mac in CI, is cut.
     let shown = shown.to_string();
+    let machine = mylla::pair::machine_name();
     for part in [
         "\"files\"".to_owned(),
         two.daemon.device().to_string(),
-        mylla::pair::machine_name(),
+        machine.chars().take(mylla::pair::MAX_NAME).collect(),
     ] {
         assert!(shown.contains(&part), "{part} in {shown}");
     }

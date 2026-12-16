@@ -47,8 +47,8 @@ pub const JOINED: Duration = Duration::from_secs(60);
 /// After this many codes are used up by wrong tries within [`PAUSE`], pairing pauses for as long.
 pub const WRONG_TRIES: usize = 3;
 pub const PAUSE: Duration = Duration::from_secs(600);
-/// The longest name of a device that is shown.
-const MAX_NAME: usize = 64;
+/// The longest name of a device that is shown, in characters.
+pub const MAX_NAME: usize = 64;
 const HELLO: &str = "mylla 2026-12-15 pair hello";
 
 #[derive(Debug, thiserror::Error)]
