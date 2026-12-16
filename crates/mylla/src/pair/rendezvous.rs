@@ -79,6 +79,9 @@ pub trait Rendezvous: Send + Sync + 'static {
     }
 }
 
+/// How long the new device looks for the member in memory.
+const MEM_LOOK: Duration = Duration::from_secs(5);
+
 /// In memory, for tests: both sides in one process.
 #[derive(Clone, Default)]
 pub struct Mem(Arc<Mutex<HashMap<u16, MemSlot>>>);
@@ -113,7 +116,7 @@ impl Pipe for MemPipe {
 #[async_trait]
 impl Rendezvous for Mem {
     async fn meet(&self, nameplate: u16, side: Side) -> Result<Box<dyn Pipe>, MeetError> {
-        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match side {
             Side::Member => {
                 let (to_member, member_inbox) = mpsc::unbounded_channel();
@@ -126,17 +129,24 @@ impl Rendezvous for Mem {
                     to: to_member,
                     from: new_inbox,
                 };
-                slots.insert(nameplate, MemSlot(Some(new)));
+                slots().insert(nameplate, MemSlot(Some(new)));
                 Ok(Box::new(member))
             }
+            // As on a network, the new device looks for a while: the member may begin to wait
+            // only after it has given the code.
             Side::New => {
-                let slot = slots.get_mut(&nameplate).ok_or(MeetError::Nobody)?;
-                let new = slot.0.take().ok_or(MeetError::Taken)?;
-                // The member has gone: the code ran out.
-                if new.to.is_closed() {
-                    return Err(MeetError::Nobody);
+                let start = Instant::now();
+                loop {
+                    let found = slots().get_mut(&nameplate).map(|slot| slot.0.take());
+                    match found {
+                        // The member has gone: the code ran out.
+                        Some(Some(new)) if new.to.is_closed() => return Err(MeetError::Nobody),
+                        Some(Some(new)) => return Ok(Box::new(new)),
+                        Some(None) => return Err(MeetError::Taken),
+                        None if start.elapsed() >= MEM_LOOK => return Err(MeetError::Nobody),
+                        None => sleep(Duration::from_millis(10)).await,
+                    }
                 }
-                Ok(Box::new(new))
             }
         }
     }
@@ -548,6 +558,27 @@ mod tests {
         fn via(&self) -> String {
             "failing".into()
         }
+    }
+
+    /// The new device can come before the member, who begins to wait only after it has given the
+    /// code. In memory too, it then looks for a while, as it would on a network.
+    #[tokio::test]
+    async fn the_new_device_can_come_before_the_member() {
+        let mem = Mem::default();
+        let new = tokio::spawn({
+            let mem = mem.clone();
+            async move { mem.meet(7, Side::New).await }
+        });
+        sleep(Duration::from_millis(100)).await;
+        let mut member = mem.meet(7, Side::Member).await.unwrap();
+        let mut new = new.await.unwrap().unwrap();
+        new.send(b"hello".to_vec()).await.unwrap();
+        assert_eq!(member.recv().await.unwrap(), b"hello");
+        // The code is used up.
+        assert!(matches!(
+            mem.meet(7, Side::New).await,
+            Err(MeetError::Taken)
+        ));
     }
 
     /// The member waits at two places, and one fails while a try is on its way at the other: the

@@ -21,7 +21,7 @@ use mylla::{
     pair::{
         Answer, Hello, Join, Joined, Joining, Session, as_new,
         lan::{Lan, MemNetwork},
-        rendezvous::{Channel, Either, MeetError, Mem, Rendezvous},
+        rendezvous::{Channel, Either, Mem, Rendezvous},
         words::WORDS,
     },
 };
@@ -767,14 +767,7 @@ async fn say_hello(mem: &Mem, member: &Device, new: &Device, reader: bool) -> (S
     let code = offer.code.parse().unwrap();
     let key = mylla::identity::device_key(new.daemon.home()).unwrap();
     let me = new.daemon.me();
-    let mut session = loop {
-        match as_new(mem, &code).await {
-            Err(mylla::pair::PairError::Meet(MeetError::Nobody)) => {
-                sleep(Duration::from_millis(20)).await
-            }
-            session => break session.unwrap(),
-        }
-    };
+    let mut session = as_new(mem, &code).await.unwrap();
     let joining: Joining = session.recv().await.unwrap();
     let hello = Hello::new(&key, &session, &joining, &me.agent, &me.person, "by hand");
     session.send(&Join::Hello(hello)).await.unwrap();
