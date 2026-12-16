@@ -189,8 +189,8 @@ enum MemberCommand {
     /// Removes a device for good, as when it is lost: by its id or the start of it, or all devices
     /// of an agent or a person, but for the owner and this one. What it wrote up to now stays;
     /// what it writes from now on, or wrote and nobody here has seen yet, does not count. The
-    /// owner can remove any device, and a device itself; in a folder with a channel, so can a
-    /// device of the same person or agent.
+    /// owner can remove any device but itself. Only in a folder with a channel can the device
+    /// itself, or a device of the same person or agent, remove it; without one, ask the owner.
     Remove {
         who: String,
         #[arg(long)]

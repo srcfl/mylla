@@ -623,6 +623,39 @@ mod tests {
         assert!(as_new(&both, &code).await.is_err());
     }
 
+    /// Someone at the first place with the new device's number hangs up after its first message,
+    /// or answers with what is not part of pairing. Neither stops the new device: it goes on to
+    /// the next place, where the member waits (OPEN-QUESTIONS Q8).
+    #[tokio::test]
+    async fn a_place_that_hangs_up_or_answers_nonsense_is_passed_by() {
+        use crate::pair::{Code, as_member, as_new};
+        for nonsense in [false, true] {
+            let (first, next) = (Mem::default(), Mem::default());
+            let code = Code::new(|_| false).unwrap();
+            let stranger = {
+                let first = first.clone();
+                tokio::spawn(async move {
+                    let mut pipe = first.meet(code.nameplate, Side::Member).await.unwrap();
+                    pipe.recv().await.unwrap();
+                    if nonsense {
+                        pipe.send(b"not a PAKE message".to_vec()).await.unwrap();
+                        // Kept open, so that only the message says what is wrong.
+                        sleep(Duration::from_secs(5)).await;
+                    }
+                })
+            };
+            let member = {
+                let next = next.clone();
+                tokio::spawn(async move { as_member(&next, &code, || {}).await })
+            };
+            sleep(Duration::from_millis(20)).await;
+            let both = Either(vec![Arc::new(first), Arc::new(next)]);
+            let new = as_new(&both, &code).await.unwrap();
+            assert_eq!(member.await.unwrap().unwrap().id, new.id, "{nonsense}");
+            stranger.abort();
+        }
+    }
+
     #[tokio::test]
     async fn two_sides_meet_in_a_channel_and_strangers_are_ignored() {
         let dir = tempfile::tempdir().unwrap();

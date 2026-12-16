@@ -266,9 +266,10 @@ pub async fn as_member(
 }
 
 /// The new device's side of the PAKE. It goes to the places to meet in turn, to the next one if
-/// nobody waits with its number at one. If its try fails at one, as where someone else on the
-/// network offers a code with the same number, it goes on too: the member may wait at the next. What
-/// the first try that failed says counts, or else why no place could be used.
+/// nobody waits with its number at one. If its try fails at one in any way, as where someone else
+/// on the network offers a code with the same number, or announces it and then hangs up or answers
+/// with nonsense, it goes on too: the member may wait at the next. What the first try that failed
+/// says counts, or else why no place could be used.
 pub async fn as_new(rendezvous: &dyn Rendezvous, code: &Code) -> Result<Session, PairError> {
     let (mut failed, mut unmet) = (None, None);
     let mut at = 0;
@@ -277,11 +278,10 @@ pub async fn as_new(rendezvous: &dyn Rendezvous, code: &Code) -> Result<Session,
         match met {
             Ok(pipe) => match try_code(pipe, code).await {
                 Ok(session) => return Ok(session),
-                Err(error @ (PairError::WrongCode | PairError::NoAnswer)) => {
+                Err(error) => {
                     debug!(%error, "the try failed; trying the next place");
                     failed.get_or_insert(error);
                 }
-                Err(error) => return Err(error),
             },
             // That nobody waits says less than why a place could not be used.
             Err(error) if matches!(error, MeetError::Nobody) && unmet.is_some() => {}
