@@ -1458,7 +1458,7 @@ async fn read(folder: &Folder, dir: &Arc<Dir>, name: &str) -> Seen {
         Ok(Some(Err(no_room))) => return Seen::Problem(no_room.into()),
         Err(error) => return Seen::Problem(Problem::Io(error.to_string())),
     }
-    let imported = folder.store().import(Box::new(file), stamp.exec).await;
+    let imported = folder.import(Box::new(file), stamp.exec).await;
     let check = {
         let (dir, name) = (dir.clone(), name.to_owned());
         move || dir.stamp(&name)

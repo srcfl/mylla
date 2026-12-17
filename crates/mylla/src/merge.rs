@@ -99,7 +99,7 @@ async fn merge(folder: &Folder, fork: &Fork) -> Result<Option<Content>, SyncErro
         },
         () = folder.closed() => return Err(SyncError::Closed),
     };
-    let content = folder.store().import(Box::new(Cursor::new(text)), false);
+    let content = folder.import(Box::new(Cursor::new(text)), false);
     Ok(Some(content.await?))
 }
 

@@ -592,7 +592,7 @@ impl Daemon {
         let kind = match (bytes, stays) {
             (Some(bytes), _) => {
                 let source = Box::new(Cursor::new(bytes));
-                let content = open.folder.store().import(source, exec).await?;
+                let content = open.folder.import(source, exec).await?;
                 OpKind::Put {
                     path: path.clone(),
                     content,

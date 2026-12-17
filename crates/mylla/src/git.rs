@@ -1000,11 +1000,18 @@ async fn has_now(
 /// Whether all of a file is in the store, as far as a tree of its size can name blobs. A tree that
 /// names more is not looked through (decision D13). Nor is one of a size that does not fit on the
 /// disk of the store, past what a file on that disk can name, as for a fetch (Q11).
+///
+/// A file larger than the whole disk is not here for an export: only a tree that names the same
+/// chunks again and again can have all of it there, and [`is_whole`] would read many times the disk
+/// to check it, in each run.
 async fn is_here(store: &dyn ContentStore, content: &Content) -> bool {
     let mut most = 2 * (content.size / MIN_CHUNK as u64 + 1) + 64;
     if let Ok(Some(disk)) = store.disk().await
         && disk.fits(content.size).is_err()
     {
+        if content.size > disk.size {
+            return false;
+        }
         most = most.min(disk.most_lookups());
     }
     let here = store::is_all_here(store, content, false, most).await;
@@ -1414,7 +1421,7 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
-    use mylla_core::id::Hash;
+    use mylla_core::{chunk::MAX_CHUNK, id::Hash};
 
     use super::*;
 
@@ -1992,7 +1999,9 @@ mod tests {
     }
 
     /// A store on a full disk of 64 MiB.
-    struct Full(crate::store::MemStore);
+    /// With the bytes that were read from it.
+    #[derive(Default)]
+    struct Full(crate::store::MemStore, std::sync::atomic::AtomicU64);
 
     #[async_trait::async_trait]
     impl ContentStore for Full {
@@ -2001,7 +2010,10 @@ mod tests {
         }
 
         async fn get(&self, id: Hash, max: u64) -> store::Result<Option<bytes::Bytes>> {
-            self.0.get(id, max).await
+            let blob = self.0.get(id, max).await?;
+            let read = blob.as_ref().map_or(0, |blob| blob.len() as u64);
+            self.1.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
+            Ok(blob)
         }
 
         async fn has(&self, id: Hash) -> store::Result<bool> {
@@ -2038,7 +2050,7 @@ mod tests {
     /// file on the disk of the store can have, and a file that is here still counts as here.
     #[tokio::test]
     async fn a_record_that_claims_more_than_the_disk_costs_what_the_disk_holds() {
-        let store = Full(crate::store::MemStore::default());
+        let store = Full::default();
         let here = store
             .0
             .import(Box::new(&b"here\n"[..]), false)
@@ -2062,6 +2074,33 @@ mod tests {
         };
         let whole = timeout(Duration::from_secs(10), is_whole(&store, &claims));
         assert!(!whole.await.expect("it stops").unwrap());
+    }
+
+    /// A tree of a few nodes that name a chunk of 256 KiB over and over can claim more than the
+    /// whole disk with fewer places than may be looked up. The export then read all of it to check
+    /// it, up to about 32 times the disk in each run, before it found that it is not the file. Now
+    /// a file larger than the disk is not read at all.
+    #[tokio::test]
+    async fn a_record_larger_than_the_disk_is_not_read() {
+        let store = Full::default();
+        let disk = store.disk().await.unwrap().unwrap();
+        let mut below = store.put(vec![7; MAX_CHUNK].into()).await.unwrap();
+        for level in 0..=1 {
+            let node: Vec<u8> = std::iter::once(level)
+                .chain((0..32).flat_map(|_| below.0))
+                .collect();
+            below = store.put(node.into()).await.unwrap();
+        }
+        let claims = Content {
+            size: 32 * 32 * MAX_CHUNK as u64,
+            exec: false,
+            tree: below,
+            root: Hash::of(b"file"),
+        };
+        assert!(claims.size > disk.size);
+        assert!(!is_whole(&store, &claims).await.unwrap());
+        let read = store.1.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(read <= disk.size, "{read}");
     }
 
     /// What an op wrote goes from a repository that the export made once the op no longer counts,

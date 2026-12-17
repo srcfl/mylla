@@ -995,6 +995,45 @@ async fn a_file_that_does_not_fit_on_the_disk_is_not_fetched() {
     }
 }
 
+/// A version that did not fit is not looked at again until the next start. Once a fetch or an import
+/// has brought it, it is here, also when the disk is full again: so it can be restored, or kept by the
+/// deletion of a conflict copy. Before, it failed with `NoRoom` until the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_that_came_after_all_is_here_on_a_full_disk() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    a.knows(&b);
+    let no_room = async |at: &str| {
+        b.store.is_full.store(true, Ordering::Relaxed);
+        let data = noise(at, 300_000);
+        a.write(at, &data).await.unwrap();
+        until("there", async || !b.heads(at).await.is_empty()).await;
+        let content = b.heads(at).await[0];
+        let error = b.folder.read(&content, u64::MAX).await.unwrap_err();
+        assert!(matches!(error, SyncError::Store(StoreError::NoRoom(_))));
+        (data, content)
+    };
+
+    // It comes from `a` once there is room.
+    let (_, fetched) = no_room("fetched.bin").await;
+    b.store.is_full.store(false, Ordering::Relaxed);
+    until("fetched", async || b.read("fetched.bin").await.is_some()).await;
+    b.store.is_full.store(true, Ordering::Relaxed);
+    b.put("again.bin", fetched).await.unwrap();
+
+    // `a` is gone, and the same file is saved on `b`.
+    let (data, imported) = no_room("imported.bin").await;
+    a.close().await;
+    b.store.is_full.store(false, Ordering::Relaxed);
+    let source = Box::new(io::Cursor::new(data));
+    assert_eq!(b.folder.import(source, false).await.unwrap(), imported);
+    b.store.is_full.store(true, Ordering::Relaxed);
+    b.put("mine.bin", imported).await.unwrap();
+
+    assert_eq!(b.heads("again.bin").await, [fetched]);
+    assert_eq!(b.heads("mine.bin").await, [imported]);
+    b.close().await;
+}
+
 /// A start looks at all content again, since a crash may have cost some blobs. What is all here
 /// counts as here, also on a disk that has no room for it any more.
 #[tokio::test(flavor = "multi_thread")]

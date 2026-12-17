@@ -83,6 +83,14 @@ fn size(records: &[Bytes]) -> usize {
     records.iter().map(Bytes::len).sum()
 }
 
+/// Content as its blobs alone: the same blobs are here whatever the executable bit.
+fn blobs(content: &Content) -> Content {
+    Content {
+        exec: false,
+        ..*content
+    }
+}
+
 /// Where records from peers go, until whoever checks them takes them.
 struct Inbox {
     tx: mpsc::Sender<(DeviceId, Vec<Bytes>)>,
@@ -143,8 +151,9 @@ struct Shared {
     found_rx: std::sync::Mutex<Option<Found>>,
     /// The blobs that fetches are getting, so that each comes once (spec §7).
     coming: fetch::Coming,
-    /// Versions that did not fit on the disk, and were not all here. Until they fit, or until the
-    /// next start, they are not looked at again: each try would cost as much as the first.
+    /// Versions that did not fit on the disk, and were not all here, as their [`blobs`]. Until they
+    /// fit, until a fetch or an import brings them, or until the next start, they are not looked at
+    /// again: each try would cost as much as the first.
     not_here: std::sync::Mutex<BTreeSet<Content>>,
     /// How many contents were purged. Changes when the owner purges one (spec §4.8).
     purges: watch::Sender<usize>,
@@ -263,6 +272,14 @@ impl Folder {
 
     pub fn store(&self) -> &Arc<dyn ContentStore> {
         &self.0.store
+    }
+
+    /// Reads a file into the [`store`](Self::store). Content that a record brought before, and that
+    /// did not fit then, is here now.
+    pub async fn import(&self, source: store::Source, exec: bool) -> Result<Content, StoreError> {
+        let content = self.0.store.import(source, exec).await?;
+        self.arrived(&content);
+        Ok(content)
     }
 
     /// Changes whenever there may be something new to [`view`](Self::view).
@@ -541,7 +558,25 @@ impl Folder {
             sources.map(|peer| Arc::new(peer) as _).collect()
         };
         let ready = self.0.ready.subscribe();
-        fetch::fetch(&**store, coming, content, repair, priority, ready, sources).await
+        let fetched =
+            fetch::fetch(&**store, coming, content, repair, priority, ready, sources).await;
+        if let Ok(Fetched::All) = fetched {
+            self.arrived(content);
+        }
+        fetched
+    }
+
+    fn not_here(&self) -> std::sync::MutexGuard<'_, BTreeSet<Content>> {
+        self.0
+            .not_here
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Content is all here now, as after a fetch or an import. If it does not fit on the disk, it is
+    /// looked at again: it would otherwise not count as here until the next start.
+    fn arrived(&self, content: &Content) {
+        self.not_here().remove(&blobs(content));
     }
 
     /// What does not fit on the disk of the store is not fetched (Q11), but it may be here all the
@@ -552,23 +587,20 @@ impl Folder {
         content: &Content,
         repair: bool,
     ) -> Result<bool, StoreError> {
-        let Shared {
-            store, not_here, ..
-        } = &*self.0;
+        let store = &self.0.store;
         let Some(disk) = store.disk().await? else {
             return Ok(false);
         };
         let Err(no_room) = disk.fits(content.size) else {
             return Ok(false);
         };
-        let not_here = || not_here.lock().unwrap_or_else(PoisonError::into_inner);
-        if not_here().contains(content) {
+        if self.not_here().contains(&blobs(content)) {
             return Err(no_room.into());
         }
         if store::is_all_here(&**store, content, repair, disk.most_lookups()).await? {
             return Ok(true);
         }
-        not_here().insert(*content);
+        self.not_here().insert(blobs(content));
         Err(no_room.into())
     }
 
