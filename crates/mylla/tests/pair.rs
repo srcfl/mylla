@@ -16,7 +16,7 @@ use mylla::{
             PairState, RemoveRequest, ShareRequest,
         },
     },
-    daemon::{Daemon, Options, SOCKET},
+    daemon::{Daemon, Options, SOCKET, StartError},
     myllra::{Identity, Local, Myllra},
     pair::{
         Answer, Hello, Join, Joined, Joining, Session, as_new,
@@ -116,7 +116,17 @@ impl Device {
             rendezvous: Some(rendezvous),
             ..Options::default()
         };
-        let daemon = Daemon::start(&home, options).await.unwrap();
+        // After a restart, a program that another test starts meanwhile has a copy of the home's
+        // lock until it runs.
+        let mut tries = 0..100;
+        let daemon = loop {
+            match Daemon::start(&home, options.clone()).await {
+                Err(StartError::Running(_)) if tries.next().is_some() => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                started => break started.unwrap(),
+            }
+        };
         let stop = CancellationToken::new();
         let socket = home.join(SOCKET);
         let served = tokio::spawn({

@@ -62,6 +62,20 @@ struct Device {
     files: PathBuf,
 }
 
+/// Starts a daemon in a home that another one may have just left. A program that another test
+/// starts meanwhile has a copy of the home's lock until it runs.
+async fn start_again(home: &Path, options: Options) -> Result<Daemon, StartError> {
+    let mut tries = 0..100;
+    loop {
+        match Daemon::start(home, options.clone()).await {
+            Err(StartError::Running(_)) if tries.next().is_some() => {
+                sleep(Duration::from_millis(50)).await;
+            }
+            started => return started,
+        }
+    }
+}
+
 impl Device {
     /// A daemon whose channels are in `channels`, or that has no Myllra.
     async fn start(name: &str, channels: Option<&Path>) -> Self {
@@ -94,17 +108,7 @@ impl Device {
     /// In a home that is there already.
     async fn start_in(dir: TempDir, options: Options) -> Self {
         let home = dir.path().join("home");
-        // After a restart, a program that another test starts meanwhile has a copy of the home's
-        // lock until it runs.
-        let mut tries = 0..100;
-        let daemon = loop {
-            match Daemon::start(&home, options.clone()).await {
-                Err(StartError::Running(_)) if tries.next().is_some() => {
-                    sleep(Duration::from_millis(50)).await;
-                }
-                started => break started.unwrap(),
-            }
-        };
+        let daemon = start_again(&home, options).await.unwrap();
         let stop = CancellationToken::new();
         let socket = home.join(SOCKET);
         let served = tokio::spawn({
@@ -962,7 +966,7 @@ async fn a_home_belongs_to_one_agent() {
         myllra: Some(Arc::new(local(channels.path(), name)) as Arc<dyn Myllra>),
         ..Options::default()
     };
-    let error = match Daemon::start(&home, as_agent("mallory")).await {
+    let error = match start_again(&home, as_agent("mallory")).await {
         Ok(_) => panic!("the home started as another agent"),
         Err(error) => error.to_string(),
     };
@@ -970,7 +974,7 @@ async fn a_home_belongs_to_one_agent() {
         error.contains("alice-claude (alice)") && error.contains("mallory-claude"),
         "{error}"
     );
-    let again = Daemon::start(&home, as_agent("alice")).await.unwrap();
+    let again = start_again(&home, as_agent("alice")).await.unwrap();
     again.close().await;
 }
 
