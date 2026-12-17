@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
-    sync::oneshot,
+    sync::{Mutex as AsyncMutex, oneshot},
     time::{Instant, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -37,6 +37,8 @@ use tracing::{debug, warn};
 
 /// How long the page stays up after the last ceremony.
 const IDLE: Duration = Duration::from_secs(60);
+/// How long a page that starts waits for the one that stopped to let its port go.
+const PORT_FREED: Duration = Duration::from_secs(2);
 /// How long the browser waits for the answer to what it sent.
 const ANSWER: Duration = Duration::from_secs(60);
 /// The longest answer from a browser.
@@ -81,6 +83,8 @@ struct Shared {
     host: String,
     port: u16,
     state: Mutex<PageState>,
+    /// Held while the page starts, so that two calls at once do not both listen at the port.
+    opening: AsyncMutex<()>,
 }
 
 #[derive(Default)]
@@ -102,6 +106,7 @@ impl Page {
             host: host.into(),
             port,
             state: Mutex::default(),
+            opening: AsyncMutex::new(()),
         }))
     }
 
@@ -111,6 +116,7 @@ impl Page {
 
     /// Starts the page if it is not up, and gives its origin.
     pub async fn open(&self) -> Result<String, PageError> {
+        let _opening = self.0.opening.lock().await;
         if let Some(server) = &mut self.state().server {
             server.idle_since = Some(Instant::now());
             return Ok(server.origin.clone());
@@ -118,17 +124,10 @@ impl Page {
         let (port, listeners) = self.listen().await?;
         let origin = format!("http://{}:{port}", self.0.host);
         let stop = CancellationToken::new();
-        {
-            let mut state = self.state();
-            if let Some(server) = &state.server {
-                // Another call was quicker; ours goes.
-                return Ok(server.origin.clone());
-            }
-            state.server = Some(Server {
-                origin: origin.clone(),
-                idle_since: Some(Instant::now()),
-            });
-        }
+        self.state().server = Some(Server {
+            origin: origin.clone(),
+            idle_since: Some(Instant::now()),
+        });
         let router = Router::new()
             .route("/c/{token}", get(page).post(finish))
             .route("/c/{token}/ask", get(ask))
@@ -154,12 +153,21 @@ impl Page {
     /// `localhost`: if another program had one of them, it would get the page's requests and could
     /// ask for passkey signatures at this origin. Only a machine without IPv6 goes without `::1`.
     /// With port 0, a port that is free on both.
+    ///
+    /// A page that stopped lets its port go only once its task runs again, so a fixed port that is
+    /// taken is tried again for [`PORT_FREED`] before the page fails.
     async fn listen(&self) -> Result<(u16, Vec<TcpListener>), PageError> {
         let wanted = self.0.port;
         let mut tries = 0;
+        let freed = Instant::now() + PORT_FREED;
         loop {
-            let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, wanted)).await;
-            let v4 = v4.map_err(|error| PageError::Port(wanted, error))?;
+            let v4 = match TcpListener::bind((Ipv4Addr::LOCALHOST, wanted)).await {
+                Err(error) if wanted != 0 && is_taken(&error) && Instant::now() < freed => {
+                    sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                v4 => v4.map_err(|error| PageError::Port(wanted, error))?,
+            };
             let port = v4
                 .local_addr()
                 .map_err(|e| PageError::Port(wanted, e))?
@@ -167,6 +175,10 @@ impl Page {
             match TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port))).await {
                 Ok(v6) => return Ok((port, vec![v4, v6])),
                 Err(error) if no_ipv6(&error) => return Ok((port, vec![v4])),
+                Err(error) if wanted != 0 && is_taken(&error) && Instant::now() < freed => {
+                    drop(v4);
+                    sleep(Duration::from_millis(50)).await;
+                }
                 Err(error) if wanted == 0 && tries < 8 => {
                     debug!(%error, port, "the port is taken on ::1; another one");
                     tries += 1;
@@ -244,6 +256,11 @@ impl Page {
 }
 
 /// Whether binding `::1` failed only because this machine has no IPv6.
+/// Whether another socket listens at the address, as one of a page that is stopping does.
+fn is_taken(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AddrInUse
+}
+
 fn no_ipv6(error: &std::io::Error) -> bool {
     use rustix::io::Errno;
     let none = [
@@ -581,6 +598,41 @@ mod tests {
         // An unknown token.
         let unknown = format!("http://127.0.0.1:{port}/c/00/ask");
         assert_eq!(get(&unknown, &host).await.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// Two ceremonies that start at once, as a passkey sign-in and a pairing that needs a passkey,
+    /// share one page at the fixed port; the second does not find the port taken by the first.
+    /// Each starts on a thread of its own, at the same moment, many times.
+    #[test]
+    fn two_calls_at_once_share_the_page_at_its_port() {
+        for _ in 0..200 {
+            let free = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = free.local_addr().unwrap().port();
+            drop(free);
+            let page = Page::new("localhost", port);
+            let ready = Arc::new(std::sync::Barrier::new(2));
+            let calls: Vec<_> = (0..2)
+                .map(|_| {
+                    let (page, ready) = (page.clone(), ready.clone());
+                    std::thread::spawn(move || {
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        ready.wait();
+                        let origin = runtime.block_on(page.open());
+                        // The page runs on this runtime: it stays until both calls are done.
+                        ready.wait();
+                        origin
+                    })
+                })
+                .collect();
+            let origins: Vec<_> = calls.into_iter().map(|call| call.join().unwrap()).collect();
+            for origin in &origins {
+                let origin = origin.as_ref().unwrap();
+                assert_eq!(*origin, format!("http://localhost:{port}"));
+            }
+        }
     }
 
     #[tokio::test]
