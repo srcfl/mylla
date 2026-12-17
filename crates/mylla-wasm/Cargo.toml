@@ -1,0 +1,22 @@
+[package]
+name = "mylla-wasm"
+description = "WebAssembly chunk-tree walker and BLAKE3 verifier for browser downloads of Mylla shares"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+blake3 = "=1.8.9"
+bytes = "=1.12.2"
+mylla-core = { path = "../mylla-core" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

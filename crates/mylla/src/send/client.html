@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Mylla — Encrypted File Share</title>
+<style>
+  :root {
+    --bg: #0e1116; --card: #161b22; --border: #2a3240; --text: #e6edf3;
+    --muted: #8b949e; --accent: #3fb950; --accent2: #58a6ff; --danger: #f85149;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f8fa; --card: #ffffff; --border: #d0d7de; --text: #1f2328;
+      --muted: #656d76; --accent: #1a7f37; --accent2: #0969da; --danger: #cf222e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    background: var(--bg); color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  .card {
+    width: 100%; max-width: 520px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 14px; padding: 28px; box-shadow: 0 12px 32px rgba(0,0,0,.18);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 18px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+  .brand span { font-weight: 700; letter-spacing: .02em; font-size: 15px; }
+  .badge {
+    margin-left: auto; font-size: 11px; padding: 3px 8px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted);
+  }
+  h1 { margin: 0 0 8px; font-size: 20px; word-break: break-word; }
+  .meta { color: var(--muted); font-size: 13px; margin-bottom: 14px; line-height: 1.5; }
+  .note {
+    background: rgba(88,166,255,.08); border-left: 3px solid var(--accent2);
+    padding: 10px 12px; border-radius: 6px; font-size: 13px; margin-bottom: 16px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .hash {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+    color: var(--muted); background: rgba(127,127,127,.08); padding: 8px 10px;
+    border-radius: 8px; margin-bottom: 18px; word-break: break-all;
+  }
+  button {
+    width: 100%; padding: 12px 16px; border: 0; border-radius: 10px; font-size: 15px;
+    font-weight: 600; cursor: pointer; background: var(--accent); color: #fff;
+  }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  .bar-wrap {
+    height: 8px; background: rgba(127,127,127,.2); border-radius: 999px;
+    overflow: hidden; margin: 16px 0 8px; display: none;
+  }
+  .bar { height: 100%; width: 0%; background: var(--accent2); transition: width .12s; }
+  .status { font-size: 13px; color: var(--muted); min-height: 20px; }
+  .ok { color: var(--accent); font-weight: 600; }
+  .err { color: var(--danger); font-weight: 600; }
+  .foot { margin-top: 20px; font-size: 11px; color: var(--muted); line-height: 1.5; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="brand">
+    <div class="dot"></div>
+    <span>Mylla Share</span>
+    <span class="badge">E2E AES-256-GCM + WASM BLAKE3</span>
+  </div>
+  <h1 id="title">Decrypting file info…</h1>
+  <div class="meta" id="meta"></div>
+  <div class="note" id="note" style="display:none"></div>
+  <div class="hash" id="hash" style="display:none"></div>
+  <button id="dl" disabled>Download &amp; Verify</button>
+  <div class="bar-wrap" id="barWrap"><div class="bar" id="bar"></div></div>
+  <div class="status" id="status">Loading WebAssembly verifier…</div>
+  <div class="foot">
+    The decryption key stays in your browser URL fragment (#) and is never sent to the server.
+    Every 64 KiB chunk is decrypted via WebCrypto and cryptographically verified by
+    <code>mylla-core</code> running in WebAssembly.
+  </div>
+</div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  function b64urlToBytes(str) {
+    const s = str.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = s.length % 4 ? '='.repeat(4 - (s.length % 4)) : '';
+    const bin = atob(s + pad);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function bytesToHex(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, '0');
+    return s;
+  }
+
+  function hexToBytes(hex) {
+    const out = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+
+  function fmtSize(n) {
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+    let v = n, i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? v : v.toFixed(2)) + ' ' + units[i];
+  }
+
+  // Extract share id and base path from `/s/<id>` or `/s/<id>/index.html`.
+  const pathname = window.location.pathname.replace(/\/index\.html$/, '').replace(/\/$/, '');
+  const parts = pathname.split('/').filter(Boolean);
+  const shareId = parts[parts.length - 1] || '';
+  const baseUrl = pathname;
+  const keyText = window.location.hash.replace(/^#/, '').trim();
+
+  let wasm = null;
+  let aesKey = null;
+  let manifest = null;
+
+  function deriveNonce(label) {
+    const aad = enc.encode(shareId + ':' + label);
+    const inPtr = wasm.alloc(aad.length);
+    const outPtr = wasm.alloc(12);
+    new Uint8Array(wasm.memory.buffer, inPtr, aad.length).set(aad);
+    wasm.derive_nonce(inPtr, aad.length, outPtr);
+    const nonce = new Uint8Array(wasm.memory.buffer, outPtr, 12).slice();
+    wasm.dealloc(inPtr, aad.length);
+    wasm.dealloc(outPtr, 12);
+    return { nonce, aad };
+  }
+
+  async function decryptBlob(label, ciphertext) {
+    const { nonce, aad } = deriveNonce(label);
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: aad },
+      aesKey,
+      ciphertext
+    );
+    return new Uint8Array(plain);
+  }
+
+  function setStatus(msg, cls = '') {
+    const el = $('status');
+    el.className = 'status ' + cls;
+    el.textContent = msg;
+  }
+
+  async function init() {
+    if (!keyText) {
+      $('title').textContent = 'Missing decryption key';
+      setStatus('This link is missing the #key fragment required to decrypt the file.', 'err');
+      return;
+    }
+    if (!crypto || !crypto.subtle) {
+      $('title').textContent = 'WebCrypto unavailable';
+      setStatus('Open this link over HTTPS or localhost so browser WebCrypto is enabled.', 'err');
+      return;
+    }
+    try {
+      const rawKey = b64urlToBytes(keyText);
+      if (rawKey.length !== 32) throw new Error('Invalid key length');
+      aesKey = await crypto.subtle.importKey('raw', rawKey, 'AES-GCM', false, ['decrypt']);
+
+      const wasmResp = await fetch(baseUrl + '/mylla.wasm');
+      if (!wasmResp.ok) throw new Error('Failed to load WASM verifier (' + wasmResp.status + ')');
+      const wasmBytes = await wasmResp.arrayBuffer();
+      const instantiated = await WebAssembly.instantiate(wasmBytes);
+      wasm = instantiated.instance.exports;
+
+      setStatus('Fetching encrypted manifest…');
+      const manResp = await fetch(baseUrl + '/manifest', { cache: 'no-store' });
+      if (!manResp.ok) {
+        if (manResp.status === 410) throw new Error('This share has expired or reached its download limit.');
+        if (manResp.status === 404) throw new Error('Share not found or revoked.');
+        throw new Error('Server returned HTTP ' + manResp.status);
+      }
+      const manCipher = new Uint8Array(await manResp.arrayBuffer());
+      const manPlain = await decryptBlob('manifest', manCipher);
+      manifest = JSON.parse(dec.decode(manPlain));
+
+      $('title').textContent = manifest.name;
+      const exp = manifest.expires_ms ? ' · expires ' + new Date(manifest.expires_ms).toLocaleString() : '';
+      $('meta').textContent = fmtSize(manifest.size) + exp;
+      if (manifest.note) {
+        $('note').textContent = manifest.note;
+        $('note').style.display = 'block';
+      }
+      $('hash').textContent = 'BLAKE3 root: ' + manifest.root;
+      $('hash').style.display = 'block';
+      $('dl').disabled = false;
+      setStatus('Manifest decrypted & ready. Click to download and verify.');
+    } catch (e) {
+      $('title').textContent = 'Unable to open share';
+      setStatus(e.message || String(e), 'err');
+    }
+  }
+
+  async function fetchAndDecrypt(hashHex) {
+    const resp = await fetch(baseUrl + '/blob/' + hashHex);
+    if (!resp.ok) throw new Error('Failed to fetch blob ' + hashHex.slice(0, 12) + ' (HTTP ' + resp.status + ')');
+    const ct = new Uint8Array(await resp.arrayBuffer());
+    return decryptBlob(hashHex, ct);
+  }
+
+  async function download() {
+    $('dl').disabled = true;
+    $('barWrap').style.display = 'block';
+    $('bar').style.width = '0%';
+
+    // Prefer streaming directly to disk for large files when File System Access API exists.
+    let writable = null;
+    const chunksOut = [];
+    if (typeof window.showSaveFilePicker === 'function') {
+      try {
+        const fh = await window.showSaveFilePicker({ suggestedName: manifest.name });
+        writable = await fh.createWritable();
+      } catch (e) {
+        if (e && e.name === 'AbortError') {
+          $('dl').disabled = false;
+          setStatus('Download cancelled.');
+          return;
+        }
+        writable = null;
+      }
+    }
+
+    const treeBytes = hexToBytes(manifest.tree);
+    const rootBytes = hexToBytes(manifest.root);
+    const treePtr = wasm.alloc(32);
+    const rootPtr = wasm.alloc(32);
+    new Uint8Array(wasm.memory.buffer, treePtr, 32).set(treeBytes);
+    new Uint8Array(wasm.memory.buffer, rootPtr, 32).set(rootBytes);
+
+    const sizeLo = manifest.size >>> 0;
+    const sizeHi = Math.floor(manifest.size / 4294967296) >>> 0;
+    const handle = wasm.walk_new(sizeLo, sizeHi, treePtr, rootPtr);
+    wasm.dealloc(treePtr, 32);
+    wasm.dealloc(rootPtr, 32);
+    if (!handle) {
+      setStatus('Invalid chunk tree metadata in manifest.', 'err');
+      $('dl').disabled = false;
+      return;
+    }
+
+    const hashPtr = wasm.alloc(32);
+    let doneBytes = 0;
+    let verifiedChunks = 0;
+    const t0 = performance.now();
+
+    try {
+      // Collect batches of chunks between tree nodes so we can fetch 6 chunks in parallel!
+      const CONCURRENCY = 6;
+      while (true) {
+        const chunkBatch = [];
+        let pendingNode = null;
+        while (chunkBatch.length < CONCURRENCY) {
+          const kind = wasm.walk_next(handle, hashPtr);
+          if (kind === 0) break;
+          const hBytes = new Uint8Array(wasm.memory.buffer, hashPtr, 32).slice();
+          const hHex = bytesToHex(hBytes);
+          if (kind === 1) {
+            pendingNode = { hBytes, hHex };
+            break;
+          }
+          chunkBatch.push({ hBytes, hHex });
+        }
+
+        if (chunkBatch.length > 0) {
+          const plains = await Promise.all(chunkBatch.map((c) => fetchAndDecrypt(c.hHex)));
+          for (let i = 0; i < chunkBatch.length; i++) {
+            const plain = plains[i];
+            const cPtr = wasm.alloc(plain.length);
+            const hPtr = wasm.alloc(32);
+            new Uint8Array(wasm.memory.buffer, cPtr, plain.length).set(plain);
+            new Uint8Array(wasm.memory.buffer, hPtr, 32).set(chunkBatch[i].hBytes);
+            const ok = wasm.walk_verify_chunk(handle, hPtr, cPtr, plain.length);
+            wasm.dealloc(cPtr, plain.length);
+            wasm.dealloc(hPtr, 32);
+            if (!ok) throw new Error('BLAKE3 chunk verification failed for ' + chunkBatch[i].hHex.slice(0, 12));
+
+            if (writable) {
+              await writable.write(plain);
+            } else {
+              chunksOut.push(plain);
+            }
+            doneBytes += plain.length;
+            verifiedChunks++;
+          }
+          const pct = manifest.size > 0 ? Math.min(100, (doneBytes / manifest.size) * 100) : 100;
+          $('bar').style.width = pct.toFixed(1) + '%';
+          const dt = Math.max(0.001, (performance.now() - t0) / 1000);
+          const mbps = (doneBytes / 1048576 / dt).toFixed(1);
+          setStatus(`Verified ${fmtSize(doneBytes)} / ${fmtSize(manifest.size)} (${verifiedChunks} chunks, ${mbps} MiB/s)…`);
+        }
+
+        if (pendingNode) {
+          const nodePlain = await fetchAndDecrypt(pendingNode.hHex);
+          const nPtr = wasm.alloc(nodePlain.length);
+          new Uint8Array(wasm.memory.buffer, nPtr, nodePlain.length).set(nodePlain);
+          const ok = wasm.walk_enter_node(handle, nPtr, nodePlain.length);
+          wasm.dealloc(nPtr, nodePlain.length);
+          if (!ok) throw new Error('Chunk tree node verification failed for ' + pendingNode.hHex.slice(0, 12));
+          continue;
+        }
+
+        if (chunkBatch.length === 0) break;
+      }
+
+      if (!wasm.walk_finish(handle)) {
+        throw new Error('Whole-file BLAKE3 root hash mismatch!');
+      }
+
+      if (writable) {
+        await writable.close();
+      } else {
+        const blob = new Blob(chunksOut, { type: 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = manifest.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      }
+      $('bar').style.width = '100%';
+      const secs = ((performance.now() - t0) / 1000).toFixed(2);
+      setStatus(`Verified & saved ${fmtSize(doneBytes)} (${verifiedChunks} chunks) in ${secs}s. BLAKE3 root matched.`, 'ok');
+    } catch (e) {
+      if (writable) { try { await writable.abort(); } catch (_) {} }
+      setStatus('Verification failed: ' + (e.message || String(e)), 'err');
+    } finally {
+      wasm.dealloc(hashPtr, 32);
+      wasm.walk_free(handle);
+      $('dl').disabled = false;
+    }
+  }
+
+  $('dl').addEventListener('click', download);
+  init();
+})();
+</script>
+</body>
+</html>

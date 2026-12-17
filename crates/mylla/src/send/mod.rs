@@ -1,0 +1,347 @@
+//! Capability-based, zero-knowledge file sharing (`mylla send` / `mylla receive`).
+//!
+//! A share grants read-only access to one immutable file snapshot (`Content`) without revealing
+//! folder membership, history, or any other blob in the store (decision D10). All metadata
+//! (including file name) and every 64 KiB chunk are encrypted with AES-256-GCM using a random
+//! 256-bit key carried only in the URL `#fragment`. Recipients can open the link in any browser
+//! (where `mylla-core` compiled to WebAssembly verifies every chunk and the whole-file BLAKE3
+//! root) or download via `mylla receive <url>`.
+
+pub mod crypto;
+pub mod download;
+pub mod server;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use data_encoding::HEXLOWER;
+use mylla_core::{
+    chunk::{Content, Part, Walk},
+    id::{FolderId, Hash},
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
+
+use self::crypto::{CryptoError, MANIFEST_VERSION, Manifest};
+use crate::store::{ContentStore, IrohStore, StoreError};
+
+/// Compiled `crates/mylla-wasm` verifier served at `/s/<id>/mylla.wasm`.
+pub const WASM_BYTES: &[u8] = include_bytes!("mylla_wasm.wasm");
+/// Self-contained browser receiver UI served at `/s/<id>`.
+pub const CLIENT_HTML: &str = include_str!("client.html");
+/// Default loopback port for the share HTTP gateway.
+pub const DEFAULT_PORT: u16 = 47914;
+/// Default share lifetime (24 hours).
+pub const DEFAULT_EXPIRES_SECS: u64 = 24 * 60 * 60;
+const SHARES_FILE: &str = "shares.json";
+
+#[derive(Debug, thiserror::Error)]
+pub enum SendError {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Crypto(#[from] CryptoError),
+    #[error("share not found or revoked")]
+    NotFound,
+    #[error("share has expired or reached its download limit")]
+    Gone,
+    #[error("invalid share URL: {0}")]
+    BadUrl(String),
+    #[error("verification failed: {0}")]
+    Verify(String),
+    #[error("HTTP transfer failed: {0}")]
+    Http(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ShareRecord {
+    pub id: String,
+    pub name: String,
+    pub content: Content,
+    /// If the file lives in a Mylla folder's store, its id; otherwise stored in `<home>/shares/blobs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub created_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_downloads: Option<u64>,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub revoked: bool,
+    /// Base64url-encoded 32-byte AES-256-GCM key, stored locally in mode 0600 `shares.json` so
+    /// the live gateway can encrypt blobs on the fly without duplicating files.
+    pub key: String,
+}
+
+impl ShareRecord {
+    pub fn is_expired(&self, now_ms: i64) -> bool {
+        self.expires_ms.is_some_and(|exp| now_ms >= exp)
+    }
+
+    pub fn is_exhausted(&self) -> bool {
+        self.max_downloads.is_some_and(|max| self.downloads >= max)
+    }
+
+    pub fn manifest(&self) -> Manifest {
+        Manifest {
+            v: MANIFEST_VERSION,
+            name: self.name.clone(),
+            size: self.content.size,
+            tree: self.content.tree.to_string(),
+            root: self.content.root.to_string(),
+            note: self.note.clone(),
+            created_ms: self.created_ms,
+            expires_ms: self.expires_ms,
+        }
+    }
+
+    pub fn key_bytes(&self) -> Result<[u8; 32], CryptoError> {
+        crypto::decode_key(&self.key)
+    }
+
+    pub fn url(&self, base: &str) -> String {
+        let base = base.trim_end_matches('/');
+        format!("{base}/s/{}#{}", self.id, self.key)
+    }
+}
+
+/// Manages active capability shares and the lazy standalone blob store for non-folder files.
+pub struct ShareManager {
+    home: PathBuf,
+    records: Mutex<BTreeMap<String, ShareRecord>>,
+    /// Cached allowlist of blob hashes per share id (enforces D10: no blob outside this share).
+    allowed: Mutex<BTreeMap<String, Arc<BTreeSet<Hash>>>>,
+    standalone: OnceCell<Arc<dyn ContentStore>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64)
+}
+
+/// Keeps only a safe filename component so a share can never suggest a path traversal on download.
+pub fn safe_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "file".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+impl ShareManager {
+    pub fn open(home: &Path) -> Result<Self, SendError> {
+        let path = home.join(SHARES_FILE);
+        let map = match fs::read(&path) {
+            Ok(bytes) => {
+                let list: Vec<ShareRecord> = serde_json::from_slice(&bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                list.into_iter().map(|r| (r.id.clone(), r)).collect()
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            home: home.to_owned(),
+            records: Mutex::new(map),
+            allowed: Mutex::new(BTreeMap::new()),
+            standalone: OnceCell::new(),
+        })
+    }
+
+    pub async fn standalone_store(&self) -> Result<Arc<dyn ContentStore>, SendError> {
+        let dir = self.home.join("shares").join("blobs");
+        self.standalone
+            .get_or_try_init(|| async move {
+                fs::create_dir_all(&dir)?;
+                let store = IrohStore::open(&dir).await?;
+                Ok::<Arc<dyn ContentStore>, SendError>(Arc::new(store))
+            })
+            .await
+            .cloned()
+    }
+
+    pub async fn close(&self) {
+        if let Some(store) = self.standalone.get() {
+            let _ = store.close().await;
+        }
+    }
+
+    pub fn insert(&self, record: ShareRecord, blobs: BTreeSet<Hash>) -> Result<(), SendError> {
+        let id = record.id.clone();
+        lock(&self.allowed).insert(id.clone(), Arc::new(blobs));
+        {
+            let mut records = lock(&self.records);
+            records.insert(id, record);
+            self.save_locked(&records)?;
+        }
+        Ok(())
+    }
+
+    pub fn list(&self) -> Vec<ShareRecord> {
+        let mut items: Vec<_> = lock(&self.records).values().cloned().collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.created_ms));
+        items
+    }
+
+    pub fn get(&self, id: &str) -> Option<ShareRecord> {
+        lock(&self.records).get(id).cloned()
+    }
+
+    pub fn revoke(&self, prefix: &str) -> Result<ShareRecord, SendError> {
+        let mut records = lock(&self.records);
+        let matches: Vec<String> = records
+            .keys()
+            .filter(|id| id.starts_with(prefix))
+            .cloned()
+            .collect();
+        if matches.len() != 1 {
+            return Err(SendError::NotFound);
+        }
+        let id = &matches[0];
+        let rec = records.get_mut(id).ok_or(SendError::NotFound)?;
+        rec.revoked = true;
+        let out = rec.clone();
+        self.save_locked(&records)?;
+        lock(&self.allowed).remove(id);
+        Ok(out)
+    }
+
+    /// Checks that the share is active and increments its download count atomically.
+    pub fn record_download(&self, id: &str) -> Result<ShareRecord, SendError> {
+        let now = now_ms();
+        let mut records = lock(&self.records);
+        let rec = records.get_mut(id).ok_or(SendError::NotFound)?;
+        if rec.revoked {
+            return Err(SendError::NotFound);
+        }
+        if rec.is_expired(now) || rec.is_exhausted() {
+            return Err(SendError::Gone);
+        }
+        rec.downloads += 1;
+        let out = rec.clone();
+        self.save_locked(&records)?;
+        Ok(out)
+    }
+
+    /// Returns the cached blob allowlist for `record`, computing it once from `store` if needed.
+    pub async fn allowed_blobs(
+        &self,
+        record: &ShareRecord,
+        store: &dyn ContentStore,
+    ) -> Result<Arc<BTreeSet<Hash>>, SendError> {
+        if let Some(set) = lock(&self.allowed).get(&record.id).cloned() {
+            return Ok(set);
+        }
+        let set = Arc::new(collect_blobs(store, &record.content).await?);
+        lock(&self.allowed).insert(record.id.clone(), Arc::clone(&set));
+        Ok(set)
+    }
+
+    fn save_locked(&self, records: &BTreeMap<String, ShareRecord>) -> Result<(), SendError> {
+        let list: Vec<&ShareRecord> = records.values().collect();
+        let data = serde_json::to_vec_pretty(&list)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let path = self.home.join(SHARES_FILE);
+        let tmp = self.home.join(format!(".{SHARES_FILE}.tmp"));
+        fs::write(&tmp, &data)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        }
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+/// Walks a file's chunk tree in `store` and returns every node and chunk hash that belongs to it.
+pub async fn collect_blobs(
+    store: &dyn ContentStore,
+    content: &Content,
+) -> Result<BTreeSet<Hash>, SendError> {
+    let mut walk = Walk::new(content).map_err(StoreError::from)?;
+    let mut set = BTreeSet::new();
+    while let Some(part) = walk.next_part() {
+        let id = part.id();
+        set.insert(id);
+        if let Part::Node(_) = part {
+            let node = store
+                .get(id, part.max_len())
+                .await?
+                .ok_or_else(|| SendError::Verify(format!("missing tree node {id}")))?;
+            walk.enter(node).map_err(StoreError::from)?;
+        }
+    }
+    Ok(set)
+}
+
+/// Exports a self-contained static share directory (`<out_dir>/s/<id>/...`) with pre-encrypted
+/// manifest and blobs + `index.html` + `mylla.wasm`, ready for S3, R2, Cloudflare Pages, or nginx.
+pub async fn export_static(
+    store: &dyn ContentStore,
+    record: &ShareRecord,
+    out_dir: &Path,
+) -> Result<PathBuf, SendError> {
+    let key = record.key_bytes()?;
+    let share_dir = out_dir.join("s").join(&record.id);
+    let blob_dir = share_dir.join("blob");
+    fs::create_dir_all(&blob_dir)?;
+
+    fs::write(share_dir.join("index.html"), CLIENT_HTML)?;
+    fs::write(share_dir.join("mylla.wasm"), WASM_BYTES)?;
+
+    let manifest_json = serde_json::to_vec(&record.manifest())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let manifest_ct = crypto::seal(&key, &record.id, "manifest", &manifest_json)?;
+    fs::write(share_dir.join("manifest"), manifest_ct)?;
+
+    let mut walk = Walk::new(&record.content).map_err(StoreError::from)?;
+    let mut exported = BTreeSet::new();
+    while let Some(part) = walk.next_part() {
+        let id = part.id();
+        let bytes = store
+            .get(id, part.max_len())
+            .await?
+            .ok_or_else(|| SendError::Verify(format!("missing blob {id}")))?;
+        if exported.insert(id) {
+            let hex = HEXLOWER.encode(&id.0);
+            let ct = crypto::seal(&key, &record.id, &hex, &bytes)?;
+            fs::write(blob_dir.join(&hex), ct)?;
+        }
+        if let Part::Node(_) = part {
+            walk.enter(bytes).map_err(StoreError::from)?;
+        }
+    }
+
+    Ok(share_dir)
+}

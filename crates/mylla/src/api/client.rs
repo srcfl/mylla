@@ -243,6 +243,31 @@ impl Client {
         self.post("pair/accept", request).await
     }
 
+    pub async fn send_file(
+        &self,
+        request: &super::types::SendRequest,
+    ) -> Result<super::types::SendReply, ClientError> {
+        self.post("send", request).await
+    }
+
+    pub async fn sends(&self) -> Result<super::types::SendsReply, ClientError> {
+        let request = self.http.get(format!("{BASE}/v0/sends"));
+        self.answer(request.send().await).await
+    }
+
+    pub async fn revoke_send(
+        &self,
+        id: &str,
+    ) -> Result<super::types::RevokeSendReply, ClientError> {
+        let request = super::types::RevokeSendRequest { id: id.into() };
+        self.post("send/revoke", &request).await
+    }
+
+    pub async fn ui(&self) -> Result<super::types::UiReply, ClientError> {
+        let request = self.http.get(format!("{BASE}/v0/ui"));
+        self.answer(request.send().await).await
+    }
+
     /// The ops that come within `wait`. Returns soon after the first ones.
     pub async fn watch(
         &self,

@@ -96,6 +96,10 @@ pub fn router(daemon: Daemon, stop: CancellationToken) -> Router {
         .route("/v0/pair/answer", post(pair_answer))
         .route("/v0/pair/accept", post(pair_accept))
         .route("/v0/member/remove", post(remove_member))
+        .route("/v0/send", post(send_file))
+        .route("/v0/sends", get(list_sends))
+        .route("/v0/send/revoke", post(revoke_send))
+        .route("/v0/ui", get(ui_info))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(Extension(Stop(stop)))
         .with_state(daemon)
@@ -251,6 +255,28 @@ async fn git_export(
     Json(r): Json<types::GitExportRequest>,
 ) -> Reply<types::GitExportReply> {
     Ok(Json(daemon.git_export(r).await?))
+}
+
+async fn send_file(
+    State(daemon): State<Daemon>,
+    Json(r): Json<types::SendRequest>,
+) -> Reply<types::SendReply> {
+    Ok(Json(daemon.send_file(r).await?))
+}
+
+async fn list_sends(State(daemon): State<Daemon>) -> Reply<types::SendsReply> {
+    Ok(Json(daemon.list_sends()))
+}
+
+async fn revoke_send(
+    State(daemon): State<Daemon>,
+    Json(r): Json<types::RevokeSendRequest>,
+) -> Reply<types::RevokeSendReply> {
+    Ok(Json(daemon.revoke_send(&r.id)?))
+}
+
+async fn ui_info(State(daemon): State<Daemon>) -> Reply<types::UiReply> {
+    Ok(Json(daemon.ui_info().await?))
 }
 
 /// How long a call waits for a ceremony to end. The client asks again.

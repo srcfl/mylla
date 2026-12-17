@@ -67,6 +67,13 @@ pub struct Settings {
     /// always kept, and the history of who changed what for ever. 0 keeps all content for ever. A
     /// seed may keep it longer than laptops do (spec §4.8).
     pub retention_days: Option<u64>,
+    /// Listen address for the `mylla send` HTTP share gateway, such as `0.0.0.0:47914`.
+    pub share_listen: Option<SocketAddr>,
+    /// Public base URL printed in `mylla send` links (for example behind a reverse proxy or
+    /// Tailscale Funnel), such as `https://share.example.com`.
+    pub share_public_url: Option<String>,
+    /// Loopback port for the local Web UI (`mylla ui`). With 0, any free port.
+    pub ui_port: Option<u16>,
 }
 
 /// The port of the passkey page (docs/OPEN-QUESTIONS.md, Q5).

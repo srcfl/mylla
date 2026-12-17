@@ -12,6 +12,7 @@ mod members;
 mod ops;
 mod pairing;
 mod records;
+mod send;
 mod upkeep;
 
 use std::{
@@ -52,9 +53,11 @@ use crate::{
     invite::{self, Invitation},
     myllra::{self, Identity, Local, Myllra},
     pair::rendezvous::Rendezvous,
+    send::{ShareManager, server::ShareServer},
     store::IrohStore,
     sync::{Folder, Node},
     ticket::{Inviter, Ticket, is_channel},
+    ui::UiServer,
 };
 
 const FOLDERS: &str = "folders";
@@ -101,6 +104,12 @@ pub struct Options {
     pub rendezvous: Option<Arc<dyn Rendezvous>>,
     /// Decide what old content to keep as if it were this much later. For tests.
     pub ahead: Duration,
+    /// Listen address for the `mylla send` HTTP share gateway. Overrides `share_listen` in config.
+    pub share_listen: Option<std::net::SocketAddr>,
+    /// Public base URL printed in `mylla send` links. Overrides `share_public_url` in config.
+    pub share_public_url: Option<String>,
+    /// Loopback port for the local Web UI (`mylla ui`). Overrides `ui_port` in config.
+    pub ui_port: Option<u16>,
 }
 
 /// What `folder.toml` says.
@@ -161,6 +170,12 @@ struct Inner {
     /// The folders that this device is pairing into, one pairing each.
     pairing_into: Mutex<BTreeSet<FolderId>>,
     reads: Mutex<Reads>,
+    shares: Arc<ShareManager>,
+    share_listen: Option<std::net::SocketAddr>,
+    share_public_url: Option<String>,
+    share_server: tokio::sync::Mutex<Option<ShareServer>>,
+    ui_port: Option<u16>,
+    ui_server: tokio::sync::Mutex<Option<UiServer>>,
     cancel: CancellationToken,
     tasks: TaskTracker,
     /// Held while the daemon runs.
@@ -279,6 +294,15 @@ impl Daemon {
         info!(device = %key.id(), agent = %crate::text::shown(&me.agent), "started");
         // The home as the paths of folders are compared with it.
         let home = home.canonicalize()?;
+        let shares = Arc::new(
+            ShareManager::open(&home)
+                .map_err(|e| StartError::Io(io::Error::other(e.to_string())))?,
+        );
+        let share_listen = options.share_listen.or(settings.share_listen);
+        let share_public_url = options
+            .share_public_url
+            .or_else(|| settings.share_public_url.clone());
+        let ui_port = options.ui_port.or(settings.ui_port);
         let keys = keys::Keys::new(
             settings.passkey_rp_id()?,
             settings.passkey_port(),
@@ -305,6 +329,12 @@ impl Daemon {
             exporting: tokio::sync::Mutex::default(),
             pairing_into: Mutex::default(),
             reads: Mutex::new(Reads::new(MAX_READS)),
+            shares,
+            share_listen,
+            share_public_url,
+            share_server: tokio::sync::Mutex::default(),
+            ui_port,
+            ui_server: tokio::sync::Mutex::default(),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
             _lock: lock,
@@ -332,6 +362,16 @@ impl Daemon {
             if let Err(error) = daemon.open(&dir, meta, None).await {
                 warn!(dir = %dir.display(), %error, "cannot open the folder");
             }
+        }
+        if daemon.0.share_listen.is_some()
+            && let Err(error) = daemon.ensure_share_server().await
+        {
+            warn!(%error, "cannot start share gateway");
+        }
+        if daemon.0.ui_port.is_some()
+            && let Err(error) = daemon.ui_info().await
+        {
+            warn!(%error, "cannot start local web UI");
         }
         Ok(daemon)
     }
@@ -426,6 +466,13 @@ impl Daemon {
         }
         self.0.tasks.close();
         self.0.tasks.wait().await;
+        if let Some(server) = self.0.share_server.lock().await.take() {
+            server.stop().await;
+        }
+        if let Some(server) = self.0.ui_server.lock().await.take() {
+            server.stop().await;
+        }
+        self.0.shares.close().await;
         self.0.node.shutdown().await;
         // iroh-blobs lets its files go only once it has shut down, which dropping it does not
         // wait for.

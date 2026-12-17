@@ -1,0 +1,428 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Mylla — Shared Folders</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c222b; --border: #2a3240;
+    --text: #e6edf3; --muted: #8b949e; --green: #3fb950; --blue: #58a6ff;
+    --yellow: #d29922; --red: #f85149;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f8fa; --panel: #ffffff; --panel2: #f0f3f6; --border: #d0d7de;
+      --text: #1f2328; --muted: #656d76; --green: #1a7f37; --blue: #0969da;
+      --yellow: #9a6700; --red: #cf222e;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: grid; grid-template-columns: 270px 1fr;
+    background: var(--bg); color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    font-size: 14px;
+  }
+  aside {
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow-y: auto; padding: 16px;
+  }
+  .logo { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); }
+  .sub { font-size: 12px; color: var(--muted); margin-bottom: 16px; word-break: break-all; }
+  .sec-title { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 14px 0 6px; }
+  .nav-item {
+    padding: 9px 10px; border-radius: 8px; cursor: pointer; display: flex;
+    align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px;
+  }
+  .nav-item:hover { background: var(--panel2); }
+  .nav-item.active { background: rgba(88,166,255,.16); color: var(--blue); font-weight: 600; }
+  .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+  .pill.ok { background: rgba(63,185,80,.18); color: var(--green); }
+  .pill.warn { background: rgba(210,153,34,.2); color: var(--yellow); }
+  .pill.bad { background: rgba(248,81,73,.2); color: var(--red); }
+  main { display: flex; flex-direction: column; overflow: hidden; }
+  header {
+    padding: 14px 22px; border-bottom: 1px solid var(--border); background: var(--panel);
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  }
+  header h2 { margin: 0; font-size: 17px; }
+  .tabs { display: flex; gap: 6px; margin-left: auto; }
+  .tab {
+    padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border);
+    background: transparent; color: var(--text); cursor: pointer; font-size: 13px;
+  }
+  .tab.active { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
+  .content { flex: 1; overflow: auto; padding: 20px 22px; }
+  .grid2 { display: grid; grid-template-columns: 320px 1fr; gap: 16px; height: 100%; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px; overflow: auto;
+  }
+  input[type=text] {
+    width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--bg); color: var(--text); margin-bottom: 10px; font-size: 13px;
+  }
+  .file-row {
+    padding: 7px 9px; border-radius: 7px; cursor: pointer; display: flex;
+    justify-content: space-between; align-items: center; gap: 8px;
+  }
+  .file-row:hover { background: var(--panel2); }
+  .file-row.active { background: rgba(88,166,255,.14); }
+  .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-size { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .btn {
+    padding: 6px 11px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--panel2); color: var(--text); cursor: pointer; font-size: 12px; font-weight: 600;
+  }
+  .btn.primary { background: var(--green); border-color: var(--green); color: #fff; }
+  .btn.danger { background: rgba(248,81,73,.16); border-color: var(--red); color: var(--red); }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
+  pre {
+    margin: 0; padding: 12px; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 8px; overflow: auto; font-size: 12px; line-height: 1.45;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; max-height: 460px;
+  }
+  .entry {
+    padding: 10px; border: 1px solid var(--border); border-radius: 8px;
+    margin-bottom: 8px; background: var(--bg);
+  }
+  .entry-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; background: var(--panel);
+    border: 1px solid var(--green); padding: 10px 14px; border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.3); max-width: 480px; word-break: break-all;
+    display: none; font-size: 13px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<aside>
+  <div class="logo"><div class="dot"></div><span>Mylla</span></div>
+  <div class="sub" id="meInfo">Connecting…</div>
+  <div class="sec-title">Folders</div>
+  <div id="folderNav"></div>
+  <div class="sec-title">Tools</div>
+  <div class="nav-item" id="navShares"><span>Encrypted Shares</span><span class="pill ok" id="shareCount">0</span></div>
+  <div class="nav-item" id="navActivity"><span>Live Activity</span><span class="pill ok" id="actCount">0</span></div>
+</aside>
+<main>
+  <header>
+    <h2 id="viewTitle">Overview</h2>
+    <span class="muted" id="viewMeta"></span>
+    <div class="tabs" id="folderTabs" style="display:none">
+      <button class="tab active" data-tab="files">Files</button>
+      <button class="tab" data-tab="conflicts">Conflicts <span id="confBadge"></span></button>
+      <button class="tab" data-tab="peers">Peers</button>
+    </div>
+  </header>
+  <div class="content" id="content">Loading…</div>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  let token = '';
+  const m = window.location.hash.match(/token=([a-f0-9]+)/i);
+  if (m) {
+    token = m[1];
+    sessionStorage.setItem('mylla_ui_token', token);
+    history.replaceState(null, '', '/');
+  } else {
+    token = sessionStorage.getItem('mylla_ui_token') || '';
+  }
+
+  let statusData = null;
+  let activeView = 'folder'; // 'folder' | 'shares' | 'activity'
+  let activeFolder = null;
+  let activeTab = 'files';
+  let activeFiles = [];
+  let selectedPath = null;
+  let activity = [];
+  let sends = [];
+
+  function esc(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function fmtSize(n) {
+    if (n == null) return '—';
+    const u = ['B','KiB','MiB','GiB']; let v = n, i = 0;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return (i ? v.toFixed(1) : v) + ' ' + u[i];
+  }
+  function toast(msg) {
+    const el = $('toast'); el.textContent = msg; el.style.display = 'block';
+    clearTimeout(toast._t); toast._t = setTimeout(() => el.style.display = 'none', 5000);
+  }
+
+  async function api(path, body) {
+    const opts = { headers: { 'Authorization': 'Bearer ' + token } };
+    if (body !== undefined) {
+      opts.method = 'POST';
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body);
+    }
+    const r = await fetch(path, opts);
+    const txt = await r.text();
+    const data = txt ? JSON.parse(txt) : null;
+    if (!r.ok) throw new Error(data?.error?.message || txt || ('HTTP ' + r.status));
+    return data;
+  }
+
+  async function refresh() {
+    try {
+      const [st, sd] = await Promise.all([api('/api/status'), api('/api/sends')]);
+      statusData = st;
+      sends = sd.shares || [];
+      $('meInfo').textContent = `${st.agent} (${st.person})${st.seed ? ' · seed' : ''}`;
+      $('shareCount').textContent = sends.filter((s) => !s.revoked).length;
+      if (!activeFolder && st.folders.length) activeFolder = st.folders[0].name;
+      renderNav();
+      if (activeView === 'folder') await renderFolder();
+      else if (activeView === 'shares') renderShares();
+      else renderActivity();
+    } catch (e) {
+      $('content').innerHTML = `<div class="card"><b>Authentication or daemon error:</b> ${esc(e.message)}<br><br><span class="muted">Run <code>mylla ui</code> to get a tokenized link.</span></div>`;
+    }
+  }
+
+  function renderNav() {
+    const nav = $('folderNav');
+    nav.innerHTML = '';
+    for (const f of statusData.folders) {
+      const div = document.createElement('div');
+      div.className = 'nav-item' + (activeView === 'folder' && activeFolder === f.name ? ' active' : '');
+      const pillCls = f.conflicts.length ? 'bad' : (f.in_sync ? 'ok' : 'warn');
+      const pillTxt = f.conflicts.length ? `${f.conflicts.length} conf` : (f.in_sync ? 'in sync' : 'syncing');
+      div.innerHTML = `<span class="file-name">${esc(f.name)}</span><span class="pill ${pillCls}">${pillTxt}</span>`;
+      div.onclick = () => { activeView = 'folder'; activeFolder = f.name; selectedPath = null; renderNav(); renderFolder(); };
+      nav.appendChild(div);
+    }
+    $('navShares').className = 'nav-item' + (activeView === 'shares' ? ' active' : '');
+    $('navActivity').className = 'nav-item' + (activeView === 'activity' ? ' active' : '');
+  }
+
+  async function renderFolder() {
+    const f = statusData.folders.find((x) => x.name === activeFolder);
+    if (!f) {
+      $('viewTitle').textContent = 'No shared folders yet';
+      $('viewMeta').textContent = 'Run `mylla share <dir>` to share your first folder.';
+      $('folderTabs').style.display = 'none';
+      $('content').innerHTML = '<div class="card">No folders are currently shared on this daemon.</div>';
+      return;
+    }
+    $('viewTitle').textContent = f.name;
+    $('viewMeta').textContent = `${f.ops} ops · store ${fmtSize(f.stored)} · ${f.members.filter(m => m.connected).length} peer(s) online`;
+    $('folderTabs').style.display = 'flex';
+    $('confBadge').textContent = f.conflicts.length ? `(${f.conflicts.length})` : '';
+    document.querySelectorAll('.tab').forEach((t) => {
+      t.classList.toggle('active', t.dataset.tab === activeTab);
+    });
+
+    if (activeTab === 'peers') {
+      const rows = f.members.map((m) => `<tr>
+        <td><b>${esc(m.agent)}</b> (${esc(m.person)})${m.is_me ? ' <span class="pill ok">you</span>' : ''}</td>
+        <td>${esc(m.role)}</td>
+        <td>${m.is_me ? 'local' : (m.connected ? (m.relayed ? 'relayed' : 'direct QUIC') : 'offline')}</td>
+        <td><code>${esc(m.device.slice(0,16))}…</code></td>
+      </tr>`).join('');
+      $('content').innerHTML = `<div class="card"><table><thead><tr><th>Member</th><th>Role</th><th>Connection</th><th>Device</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      return;
+    }
+
+    if (activeTab === 'conflicts') {
+      if (!f.conflicts.length) {
+        $('content').innerHTML = '<div class="card">No conflict copies in this folder.</div>';
+        return;
+      }
+      const list = await api('/api/list', { folder: f.name });
+      const confs = list.files.filter((x) => x.conflict_of);
+      $('content').innerHTML = confs.map((c) => `<div class="entry">
+        <div class="entry-head">
+          <div><b>${esc(c.path)}</b> <span class="muted">conflict copy of ${esc(c.conflict_of)} (${fmtSize(c.size)})</span></div>
+          <div style="display:flex;gap:8px">
+            <button class="btn primary" data-keep-main="${esc(c.path)}">Keep main (delete copy)</button>
+            <button class="btn" data-view-conf="${esc(c.path)}">Inspect</button>
+          </div>
+        </div>
+      </div>`).join('');
+      $('content').querySelectorAll('[data-keep-main]').forEach((b) => {
+        b.onclick = async () => {
+          const p = b.dataset.keepMain;
+          const rd = await api('/api/read', { folder: f.name, path: p, session: 'web-ui' });
+          await api('/api/write', { folder: f.name, path: p, session: 'web-ui', base: rd.base, content: null, why: 'Resolved conflict in Web UI' });
+          toast('Resolved conflict: ' + p);
+          refresh();
+        };
+      });
+      $('content').querySelectorAll('[data-view-conf]').forEach((b) => {
+        b.onclick = () => { activeTab = 'files'; selectedPath = b.dataset.viewConf; renderFolder(); };
+      });
+      return;
+    }
+
+    // Files tab
+    const list = await api('/api/list', { folder: f.name });
+    activeFiles = list.files;
+    $('content').innerHTML = `<div class="grid2">
+      <div class="card">
+        <input type="text" id="filterInput" placeholder="Filter ${activeFiles.length} files…">
+        <div id="fileList"></div>
+      </div>
+      <div class="card" id="fileDetail"><span class="muted">Select a file to preview, inspect history/blame/diff, or create an encrypted share link.</span></div>
+    </div>`;
+    const drawList = (q = '') => {
+      const box = $('fileList');
+      const ql = q.toLowerCase();
+      const shown = activeFiles.filter((x) => !ql || x.path.toLowerCase().includes(ql)).slice(0, 400);
+      box.innerHTML = '';
+      for (const item of shown) {
+        const row = document.createElement('div');
+        row.className = 'file-row' + (selectedPath === item.path ? ' active' : '');
+        row.innerHTML = `<span class="file-name">${item.conflict_of ? '⚠ ' : ''}${esc(item.path)}</span><span class="file-size">${fmtSize(item.size)}</span>`;
+        row.onclick = () => { selectedPath = item.path; drawList($('filterInput').value); loadFileDetail(f.name, item.path); };
+        box.appendChild(row);
+      }
+    };
+    $('filterInput').oninput = (e) => drawList(e.target.value);
+    drawList();
+    if (selectedPath) loadFileDetail(f.name, selectedPath);
+  }
+
+  async function loadFileDetail(folder, path) {
+    const box = $('fileDetail');
+    box.innerHTML = '<span class="muted">Loading…</span>';
+    try {
+      const [rd, lg] = await Promise.all([
+        api('/api/read', { folder, path, session: 'web-ui' }),
+        api('/api/log', { folder, path }),
+      ]);
+      const bodyPreview = rd.encoding === 'base64' ? `(binary file, ${fmtSize(rd.size)})` : rd.content.slice(0, 60000);
+      const entries = lg.entries.slice(0, 25).map((e) => `<div class="entry">
+        <div class="entry-head">
+          <span><b>${esc(e.version)}</b> · ${esc(e.kind)} by <b>${esc(e.agent)}</b> (${esc(e.person)})</span>
+          <span style="display:flex;gap:6px">
+            <button class="btn" data-diff="${esc(e.version)}">Diff</button>
+            <button class="btn" data-restore="${esc(e.version)}">Restore</button>
+          </span>
+        </div>
+        <div class="muted">${new Date(e.time_ms).toLocaleString()} · ${esc(e.precision)}${e.why ? ' — ' + esc(e.why) : ''}</div>
+      </div>`).join('');
+
+      box.innerHTML = `
+        <div class="toolbar">
+          <b>${esc(path)}</b>
+          <span class="muted">${fmtSize(rd.size)}</span>
+          <button class="btn primary" id="btnSend">Send Encrypted Link</button>
+          <button class="btn" id="btnBlame">Blame</button>
+        </div>
+        <pre id="previewBox">${esc(bodyPreview)}</pre>
+        <div class="sec-title">History (${lg.entries.length} versions)</div>
+        <div>${entries}</div>`;
+
+      $('btnSend').onclick = async () => {
+        const res = await api('/api/send', { folder, path, expires_secs: 86400 });
+        try { await navigator.clipboard.writeText(res.url); toast('Encrypted share link copied: ' + res.url); }
+        catch (_) { toast('Share link created: ' + res.url); }
+        refresh();
+      };
+      $('btnBlame').onclick = async () => {
+        const b = await api('/api/blame', { folder, path });
+        $('previewBox').textContent = b.lines.map((l, i) => `${String(i+1).padStart(4)} | ${(l.version+' '+l.agent).padEnd(22)} | ${l.text}`).join('\n');
+      };
+      box.querySelectorAll('[data-diff]').forEach((b) => {
+        b.onclick = async () => {
+          const d = await api('/api/diff', { folder, path, to: b.dataset.diff });
+          $('previewBox').textContent = d.diff || '(empty diff)';
+        };
+      });
+      box.querySelectorAll('[data-restore]').forEach((b) => {
+        b.onclick = async () => {
+          await api('/api/restore', { folder, path, version: b.dataset.restore, why: 'Restored via Web UI' });
+          toast('Restored ' + path + ' to ' + b.dataset.restore);
+          loadFileDetail(folder, path);
+        };
+      });
+    } catch (e) {
+      box.innerHTML = `<span class="muted">Error: ${esc(e.message)}</span>`;
+    }
+  }
+
+  function renderShares() {
+    $('viewTitle').textContent = 'Encrypted Browser Shares (mylla send)';
+    $('viewMeta').textContent = 'Zero-knowledge AES-256-GCM + WASM BLAKE3 links';
+    $('folderTabs').style.display = 'none';
+    if (!sends.length) {
+      $('content').innerHTML = '<div class="card">No shares created yet. Open any file and click <b>Send Encrypted Link</b> or run <code>mylla send &lt;file&gt;</code>.</div>';
+      return;
+    }
+    const rows = sends.map((s) => `<tr>
+      <td><b>${esc(s.name)}</b><div class="muted">${fmtSize(s.size)}${s.note ? ' · ' + esc(s.note) : ''}</div></td>
+      <td>${s.downloads}${s.max_downloads ? ' / ' + s.max_downloads : ''}</td>
+      <td>${s.revoked ? '<span class="pill bad">revoked</span>' : (s.expired ? '<span class="pill warn">expired</span>' : '<span class="pill ok">active</span>')}</td>
+      <td>
+        ${!s.revoked ? `<button class="btn" data-copy="${esc(s.url)}">Copy Link</button> <button class="btn danger" data-revoke="${esc(s.id)}">Revoke</button>` : ''}
+      </td>
+    </tr>`).join('');
+    $('content').innerHTML = `<div class="card"><table><thead><tr><th>File</th><th>Downloads</th><th>State</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    $('content').querySelectorAll('[data-copy]').forEach((b) => {
+      b.onclick = async () => {
+        try { await navigator.clipboard.writeText(b.dataset.copy); toast('Copied: ' + b.dataset.copy); }
+        catch (_) { toast(b.dataset.copy); }
+      };
+    });
+    $('content').querySelectorAll('[data-revoke]').forEach((b) => {
+      b.onclick = async () => {
+        await api('/api/send/revoke', { id: b.dataset.revoke });
+        toast('Revoked share ' + b.dataset.revoke.slice(0, 8));
+        refresh();
+      };
+    });
+  }
+
+  function renderActivity() {
+    $('viewTitle').textContent = 'Live Activity';
+    $('viewMeta').textContent = 'Real-time SSE stream from daemon';
+    $('folderTabs').style.display = 'none';
+    if (!activity.length) {
+      $('content').innerHTML = '<div class="card">Waiting for live changes…</div>';
+      return;
+    }
+    $('content').innerHTML = activity.slice(0, 100).map((ev) => `<div class="entry">
+      <div class="entry-head"><b>${esc(ev.folder)} / ${esc(ev.path)}</b><span class="muted">${esc(ev.kind)} by ${esc(ev.agent)} (${esc(ev.person)})</span></div>
+      <div class="muted">${new Date(ev.time_ms).toLocaleTimeString()}${ev.why ? ' — ' + esc(ev.why) : ''}</div>
+    </div>`).join('');
+  }
+
+  document.querySelectorAll('.tab').forEach((t) => {
+    t.onclick = () => { activeTab = t.dataset.tab; renderFolder(); };
+  });
+  $('navShares').onclick = () => { activeView = 'shares'; renderNav(); renderShares(); };
+  $('navActivity').onclick = () => { activeView = 'activity'; renderNav(); renderActivity(); };
+
+  function connectWatch() {
+    if (!token) return;
+    const es = new EventSource('/api/watch?token=' + encodeURIComponent(token));
+    es.onmessage = (e) => {
+      try {
+        activity.unshift(JSON.parse(e.data));
+        if (activity.length > 200) activity.pop();
+        $('actCount').textContent = activity.length;
+        refresh();
+      } catch (_) {}
+    };
+    es.onerror = () => { es.close(); setTimeout(connectWatch, 3000); };
+  }
+
+  refresh();
+  connectWatch();
+})();
+</script>
+</body>
+</html>

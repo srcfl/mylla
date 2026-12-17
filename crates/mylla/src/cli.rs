@@ -24,7 +24,7 @@ use crate::{
             BlameRequest, Caller, CeremonyReply, DiffRequest, FolderStatus, GitExportReply,
             GitExportRequest, JoinRequest, LeaseInfo, LeaseRequest, LogEntry, MemberRemoveRequest,
             Outcome, PairAcceptRequest, PairOfferRequest, PurgeRequest, ReleaseRequest,
-            RemoveRequest, Removed, RestoreRequest, ShareRequest, Target,
+            RemoveRequest, Removed, RestoreRequest, SendRequest, ShareRequest, Target,
         },
     },
     config,
@@ -65,6 +65,15 @@ enum Command {
         /// the config, or who Myllra says that the key belongs to.
         #[arg(long)]
         agent: Option<String>,
+        /// Listen address for the `mylla send` HTTP share gateway, such as `0.0.0.0:47914`.
+        #[arg(long)]
+        share_listen: Option<std::net::SocketAddr>,
+        /// Public base URL printed in `mylla send` links (behind a reverse proxy or tunnel).
+        #[arg(long)]
+        share_url: Option<String>,
+        /// Loopback port for the local Web UI (`mylla ui`).
+        #[arg(long)]
+        ui_port: Option<u16>,
     },
     /// Shares a directory as a folder, and prints the ticket that others join with.
     Share {
@@ -203,6 +212,43 @@ enum Command {
         #[arg(long)]
         existing: bool,
     },
+    /// Creates an end-to-end encrypted browser download link (AES-256-GCM + WASM BLAKE3) for a
+    /// file in a Mylla folder or anywhere on disk.
+    Send {
+        path: String,
+        #[arg(long)]
+        folder: Option<String>,
+        /// Encrypted note shown to the recipient after decryption.
+        #[arg(long)]
+        note: Option<String>,
+        /// How long the link stays active, such as 30m, 24h, or 0 for no expiry.
+        #[arg(long)]
+        expires: Option<String>,
+        /// Optional maximum number of downloads before the link stops working.
+        #[arg(long)]
+        max_downloads: Option<u64>,
+        /// Export a self-contained static directory (`s/<id>/...`) for S3, R2, or nginx hosting.
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Lists active `mylla send` links, or revokes one with `--revoke <id>`.
+    Sends {
+        /// Revoke the share whose id starts with this prefix.
+        #[arg(long)]
+        revoke: Option<String>,
+    },
+    /// Downloads, decrypts, and BLAKE3-verifies a file from a `mylla send` link.
+    Receive {
+        url: String,
+        /// Destination file or directory. Without it, saves using the encrypted manifest name.
+        out: Option<PathBuf>,
+    },
+    /// Starts and prints the link to the local Web UI (loopback only, token-protected).
+    Ui {
+        /// Open the URL in the default browser.
+        #[arg(long)]
+        open: bool,
+    },
     /// Serves the agent API as MCP tools on standard input and output.
     Mcp {
         /// The agent's session, for calls that name none.
@@ -320,7 +366,133 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         client: Some("cli".into()),
     };
     match cli.command {
-        Command::Daemon { seed, agent } => daemon(&home, seed, agent).await,
+        Command::Daemon {
+            seed,
+            agent,
+            share_listen,
+            share_url,
+            ui_port,
+        } => daemon(&home, seed, agent, share_listen, share_url, ui_port).await,
+        Command::Send {
+            path,
+            folder,
+            note,
+            expires,
+            max_downloads,
+            export,
+        } => {
+            let expires_secs = match expires.as_deref() {
+                None => None,
+                Some("0") => Some(0),
+                Some(raw) => Some(
+                    crate::time::parse_duration(raw)
+                        .context("say how long, such as 30m, 24h, or 0")?
+                        .as_secs(),
+                ),
+            };
+            let resolved_path = match &folder {
+                Some(_) => path,
+                None => absolute(Path::new(&path))?.display().to_string(),
+            };
+            let export = match export {
+                Some(dir) => Some(absolute(&dir)?.display().to_string()),
+                None => None,
+            };
+            let request = SendRequest {
+                folder,
+                path: resolved_path,
+                note,
+                expires_secs,
+                max_downloads,
+                export,
+            };
+            let reply = client()?.send_file(&request).await?;
+            print.out(&reply, || {
+                let mut text = format!(
+                    "Encrypted share ready for {} ({}):\n\n  {}\n\nBLAKE3 root: {}\n",
+                    shown(&reply.name),
+                    bytes(reply.size),
+                    reply.url,
+                    reply.root
+                );
+                if let Some(exp) = reply.expires_ms {
+                    text.push_str(&format!("Expires: {}\n", time(exp)));
+                }
+                if let Some(dir) = &reply.exported_to {
+                    text.push_str(&format!("Static bundle exported to: {}\n", shown(dir)));
+                }
+                text
+            })
+        }
+        Command::Sends { revoke } => {
+            if let Some(id) = revoke {
+                let reply = client()?.revoke_send(&id).await?;
+                return print.out(&reply, || {
+                    format!(
+                        "Revoked share {} ({}).\n",
+                        short(&reply.id),
+                        shown(&reply.name)
+                    )
+                });
+            }
+            let reply = client()?.sends().await?;
+            print.out(&reply, || {
+                if reply.shares.is_empty() {
+                    return "No encrypted shares.\n".into();
+                }
+                let mut text = String::new();
+                for s in &reply.shares {
+                    let state = if s.revoked {
+                        "revoked"
+                    } else if s.expired {
+                        "expired"
+                    } else {
+                        "active"
+                    };
+                    text.push_str(&format!(
+                        "{}  {:7}  {:>9}  {} dl  {}\n  {}\n",
+                        short(&s.id),
+                        state,
+                        bytes(s.size),
+                        s.downloads,
+                        shown(&s.name),
+                        s.url
+                    ));
+                }
+                text
+            })
+        }
+        Command::Receive { url, out } => {
+            crate::install_crypto();
+            let got = crate::send::download::receive(&url, out.as_deref()).await?;
+            let json_val = serde_json::json!({
+                "path": got.path.display().to_string(),
+                "name": got.name,
+                "size": got.size,
+                "root": got.root.to_string(),
+                "note": got.note,
+            });
+            print.out(&json_val, || {
+                let mut text = format!(
+                    "Verified & saved {} ({}) to {}\nBLAKE3 root: {}\n",
+                    shown(&got.name),
+                    bytes(got.size),
+                    shown(&got.path.display().to_string()),
+                    got.root
+                );
+                if let Some(note) = &got.note {
+                    text.push_str(&format!("Note: {}\n", shown(note)));
+                }
+                text
+            })
+        }
+        Command::Ui { open } => {
+            let reply = client()?.ui().await?;
+            if open {
+                let _ = open_browser(&reply.url);
+            }
+            print.out(&reply, || format!("Mylla Web UI:\n\n  {}\n", reply.url))
+        }
         Command::Mcp { session } => Mcp::new(client()?, session).run().await,
         Command::Share { dir, channel } => {
             let path = absolute(&dir)?.display().to_string();
@@ -862,7 +1034,28 @@ impl Print {
     }
 }
 
-async fn daemon(home: &Path, seed: bool, agent: Option<String>) -> anyhow::Result<()> {
+fn open_browser(url: &str) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(not(target_os = "macos"))]
+    let cmd = "xdg-open";
+    std::process::Command::new(cmd)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
+async fn daemon(
+    home: &Path,
+    seed: bool,
+    agent: Option<String>,
+    share_listen: Option<std::net::SocketAddr>,
+    share_url: Option<String>,
+    ui_port: Option<u16>,
+) -> anyhow::Result<()> {
     let filter =
         EnvFilter::try_from_env("MYLLA_LOG").unwrap_or_else(|_| EnvFilter::new("warn,mylla=info"));
     tracing_subscriber::fmt()
@@ -876,6 +1069,9 @@ async fn daemon(home: &Path, seed: bool, agent: Option<String>) -> anyhow::Resul
     let options = Options {
         seed,
         agent,
+        share_listen,
+        share_public_url: share_url,
+        ui_port,
         ..Options::default()
     };
     let daemon = Daemon::start(home, options).await?;

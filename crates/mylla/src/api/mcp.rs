@@ -105,6 +105,11 @@ impl Mcp {
                 let wait = Duration::from_secs(wait.min(MAX_WATCH));
                 json(client.watch(folder, wait).await?)
             }
+            "send" => json(
+                client
+                    .send_file(&parse::<super::types::SendRequest>(arguments)?)
+                    .await?,
+            ),
             _ => {
                 return Err(ClientError::Api {
                     code: "invalid".into(),
@@ -303,6 +308,20 @@ fn tools() -> Vec<Tool> {
                 &[],
             ),
         ),
+        Tool::new(
+            "send",
+            "Creates an end-to-end encrypted, browser-downloadable link (AES-256-GCM + WASM BLAKE3 verifier) for a single file.",
+            schema(
+                json!({
+                    "folder": folder,
+                    "path": path,
+                    "note": {"type": "string", "description": "Optional encrypted note shown to the recipient."},
+                    "expires_secs": {"type": "integer", "description": "Lifetime in seconds (default 86400; 0 for no expiry)."},
+                    "max_downloads": {"type": "integer", "description": "Optional maximum number of downloads."},
+                }),
+                &["path"],
+            ),
+        ),
     ]
 }
 
@@ -313,7 +332,7 @@ mod tests {
     #[test]
     fn every_tool_has_an_object_schema() {
         let tools = tools();
-        assert_eq!(tools.len(), 13);
+        assert_eq!(tools.len(), 14);
         for tool in tools {
             assert_eq!(tool.input_schema["type"], "object", "{}", tool.name);
         }
