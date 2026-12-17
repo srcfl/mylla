@@ -15,7 +15,7 @@ Every gate passes: fmt, clippy, `cargo test`, T3 (2,000 seeds) and T4 (50 rounds
 
 ## What blocks the tag
 
-1. **Fredrik decides two things.** See "Waiting for Fredrik before v0.1.0" in `docs/OPEN-QUESTIONS.md`: **Q11** (the work for a file follows its claimed size) and **§7** (the metadata cost of an edit, and T7 at 10,000 files).
+1. **Fredrik decided both things on 2026-12-17:** he accepts Q11 and §7 for the first release (`docs/OPEN-QUESTIONS.md`).
 2. **A last release review finds no major problems.**
 3. **The PR #1 description is up to date.** A new one is drafted; the release notes are in `docs/releases/v0.1.0.md`.
 
