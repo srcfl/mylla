@@ -10,6 +10,10 @@
 # Use a release build: `cargo build --release`, then `scripts/idle.sh target/release/mylla`.
 set -eu
 
+if [ "$#" -lt 1 ]; then
+    echo "usage: scripts/idle.sh <mylla> [<files> [<seconds>]]" >&2
+    exit 2
+fi
 case "$1" in
 /*) mylla=$1 ;;
 *) mylla=$PWD/$1 ;;
@@ -62,7 +66,11 @@ rss_kib() {
     ps -o rss= -p "$1" | tr -d ' '
 }
 swap_kib() {
-    awk '/^VmSwap:/ { kib = $2 } END { print kib + 0 }' "/proc/$1/status" 2>/dev/null || echo 0
+    if [ -r "/proc/$1/status" ]; then
+        awk '/^VmSwap:/ { kib = $2 } END { print kib + 0 }' "/proc/$1/status"
+    else
+        echo 0
+    fi
 }
 cpu_ms() {
     if [ -r "/proc/$1/stat" ]; then
@@ -90,16 +98,22 @@ lookup = "off"
 listen = "127.0.0.1:0"
 myllra = "file://$dir/channels"
 EOF
-    run "$name" daemon 2>"$dir/$name.log" &
-    pids="$pids $!"
-    eval "pid_$name=\$!"
 done
+run alice daemon 2>"$dir/alice.log" &
+alice=$!
+run bob daemon 2>"$dir/bob.log" &
+bob=$!
+pids="$alice $bob"
 until_ok "alice's daemon answers" run alice status
 until_ok "bob's daemon answers" run bob status
 ticket=$(run alice share "$dir/notes" --channel demo | tr ' ' '\n' | grep '^mylla:' | head -n 1)
 run bob join "$ticket" "$dir/bob-notes"
 has_all() {
-    [ "$(ls "$dir/bob-notes" 2>/dev/null | grep -c '^note-')" -eq "$files" ]
+    count=0
+    for file in "$dir"/bob-notes/note-*; do
+        [ -e "$file" ] && count=$((count + 1))
+    done
+    [ "$count" -eq "$files" ]
 }
 until_ok "bob has all files" has_all
 in_sync() {
@@ -108,17 +122,18 @@ in_sync() {
 until_ok "both are in sync" in_sync
 sleep 60
 
-for name in alice bob; do
-    eval "pid=\$pid_$name"
-    eval "cpu_$name=$(cpu_ms "$pid")"
-done
-sleep "$seconds"
-for name in alice bob; do
-    eval "pid=\$pid_$name"
-    eval "before=\$cpu_$name"
+report() {
+    name=$1
+    pid=$2
+    before=$3
     rss=$(rss_kib "$pid")
     swap=$(swap_kib "$pid")
     cpu=$(($(cpu_ms "$pid") - before))
     percent=$(awk -v c="$cpu" -v s="$seconds" 'BEGIN { printf "%.2f", c / s / 10 }')
     echo "$name: $((rss / 1024)) MiB resident and $((swap / 1024)) MiB swapped out, $cpu ms of CPU in $seconds s ($percent%), $files files"
-done
+}
+cpu_alice=$(cpu_ms "$alice")
+cpu_bob=$(cpu_ms "$bob")
+sleep "$seconds"
+report alice "$alice" "$cpu_alice"
+report bob "$bob" "$cpu_bob"
