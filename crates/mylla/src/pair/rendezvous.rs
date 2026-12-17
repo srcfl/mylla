@@ -305,7 +305,10 @@ impl Pipe for ChannelPipe {
             false => message.chunks(PART).collect(),
         };
         let n = self.nameplate;
+        // The message has its place even if a post fails: one that Myllra took may be read, and the
+        // next message must not have its client ids, which Myllra would take for a retry of it.
         let i = self.sent;
+        self.sent += 1;
         for (j, chunk) in chunks.iter().enumerate() {
             let text = format!(
                 "{PREFIX} n={n} s={session} from={from} i={i} part={j}/{} {}",
@@ -319,7 +322,6 @@ impl Pipe for ChannelPipe {
                 self.cursor = Some(id);
             }
         }
-        self.sent += 1;
         Ok(())
     }
 

@@ -17,7 +17,7 @@ use mylla::{
         },
     },
     daemon::{Daemon, Options, SOCKET, StartError},
-    myllra::{Identity, Local, Myllra},
+    myllra::{Identity, Local, Message, MsgId, Myllra, MyllraError},
     pair::{
         Answer, Hello, Join, Joined, Joining, Session, as_new,
         lan::{Lan, MemNetwork},
@@ -1133,6 +1133,70 @@ async fn a_device_that_stops_right_after_its_hello_is_not_bound() {
     next_until(&one.client, &offer.offer, "asking").await;
     stopped.abort();
     let _ = stopped.await;
+    one.client.pair_answer(&offer.offer, true).await.unwrap();
+    let why = failed(&one.client, &offer.offer).await;
+    assert!(why.contains("stopped"), "{why}");
+    assert_eq!(one.members().await.len(), 1);
+    one.close().await;
+    two.close().await;
+}
+
+/// A Myllra that takes the last part of the new device's hello, but whose answer is lost on the way,
+/// so that the send of the hello fails although the member can read it.
+struct LostAnswer(Local);
+
+#[async_trait::async_trait]
+impl Myllra for LostAnswer {
+    async fn me(&self) -> Result<Identity, MyllraError> {
+        self.0.me().await
+    }
+
+    async fn post(&self, channel: &str, text: &str, client_id: &str) -> Result<MsgId, MyllraError> {
+        let id = self.0.post(channel, text, client_id).await?;
+        let hello = format!(" from=n i={BEFORE_HELLO} part=");
+        let last = text.split_once(&hello).and_then(|(_, rest)| {
+            let (part, rest) = rest.split_once('/')?;
+            let parts = rest.split(' ').next()?;
+            Some(part.parse::<usize>().ok()? + 1 == parts.parse::<usize>().ok()?)
+        });
+        match last {
+            Some(true) => Err(MyllraError::Network("the answer was lost".into())),
+            _ => Ok(id),
+        }
+    }
+
+    async fn read(&self, channel: &str, after: Option<MsgId>) -> Result<Vec<Message>, MyllraError> {
+        self.0.read(channel, after).await
+    }
+}
+
+/// The send of the hello fails after Myllra took it: the member reads it and asks. The device
+/// still says that it did not join, and nothing is bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_whose_hello_seemed_to_fail_is_not_bound() {
+    let channels = tempdir();
+    let one = Device::start_in("alice-claude", channels.path()).await;
+    let me = Identity {
+        agent: "alice-codex".into(),
+        person: "alice".into(),
+    };
+    let myllra = Arc::new(LostAnswer(Local::new(channels.path(), me).unwrap()));
+    let channel = Channel::new(myllra, "own-alice".into(), Duration::from_millis(20));
+    let two = Device::start_meeting("alice-codex", "alice", Arc::new(channel), "").await;
+    one.share().await;
+    one.sign_in("laptop").await;
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let refused = two
+        .client
+        .pair_accept(&accept(&offer.code, Some(&two.files)))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("lost"), "{refused}");
+    next_until(&one.client, &offer.offer, "asking").await;
     one.client.pair_answer(&offer.offer, true).await.unwrap();
     let why = failed(&one.client, &offer.offer).await;
     assert!(why.contains("stopped"), "{why}");
