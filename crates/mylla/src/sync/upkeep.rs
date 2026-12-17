@@ -132,7 +132,7 @@ impl Folder {
             match is_sound {
                 true => scrubbed.sound += 1,
                 false if !is_kept().await? => {}
-                false => match self.repair(&content).await {
+                false => match self.repair_in_background(&content).await {
                     Ok(()) => scrubbed.repaired += 1,
                     Err(SyncError::Closed) => return Err(SyncError::Closed),
                     Err(_) => scrubbed.damaged.push(content),

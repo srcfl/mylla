@@ -13,7 +13,7 @@ use bytes::Bytes;
 use iroh::endpoint::{RecvStream, SendStream};
 use mylla_core::{
     chunk::{Content, ContentError},
-    engine::{Effect, Engine, Event, Fetched, Link, WriteError},
+    engine::{self, Effect, Engine, Event, Fetched, Link, WriteError},
     id::{DeviceId, FolderId, OpId},
     member::MemberSet,
     op::DeviceKey,
@@ -53,7 +53,7 @@ const LEAD: usize = 4;
 /// How long a write waits for ops of this device that a peer has.
 pub(crate) const CATCH_UP: Duration = Duration::from_secs(10);
 /// Ops go before all blobs.
-const OPS_FIRST: i32 = Priority::Asked as i32 + 1;
+const OPS_FIRST: i32 = Priority::MOST as i32 + 1;
 /// Records from peers that wait for whoever checks them: at most this many parts, and this many
 /// bytes, from all peers together. More are dropped: they come again with the next stream, or
 /// when the sender sends all of them again ([`RECORDS_AGAIN`]).
@@ -151,13 +151,23 @@ struct Shared {
     found_rx: std::sync::Mutex<Option<Found>>,
     /// The blobs that fetches are getting, so that each comes once (spec §7).
     coming: fetch::Coming,
-    /// Versions that did not fit on the disk, and were not all here, as their [`blobs`]. Until they
-    /// fit, until a fetch or an import brings them, or until the next start, they are not looked at
-    /// again: each try would cost as much as the first.
-    not_here: std::sync::Mutex<BTreeSet<Content>>,
+    /// Versions that did not fit on the disk, and were not all here. Until they fit, until a fetch
+    /// or an import brings them, or until the next start, they are not looked at again: each try
+    /// would cost as much as the first.
+    not_here: std::sync::Mutex<NotHere>,
     /// How many contents were purged. Changes when the owner purges one (spec §4.8).
     purges: watch::Sender<usize>,
     cancel: CancellationToken,
+}
+
+/// See [`Shared::not_here`].
+#[derive(Default)]
+struct NotHere {
+    /// As their [`blobs`].
+    contents: BTreeSet<Content>,
+    /// How often content has come. A look that content came during may have missed it, so what it
+    /// found is not kept.
+    arrivals: u64,
 }
 
 /// What every folder of a device has in common.
@@ -487,7 +497,8 @@ impl Folder {
         Ok(read().await?)
     }
 
-    /// Fetches what is missing or damaged of a file. Reads all of it to find out.
+    /// Fetches what is missing or damaged of a file that someone waits for: a small one before all
+    /// other files, a large one after the small files (spec §4.2). Reads all of it to find out.
     ///
     /// Goes on for as long as anything comes. A device that does not answer holds this up for 10 to
     /// 20 seconds. A file that does not fit on the disk of the store fails with
@@ -497,19 +508,34 @@ impl Folder {
     /// longer keeps it: so a collection does not take it before whoever asked can use it, such as a
     /// restore that names it.
     pub async fn repair(&self, content: &Content) -> Result<(), SyncError> {
+        self.repair_as(content, true).await
+    }
+
+    /// The same for a file that nobody waits for, as one that a scrub found damaged: it waits for
+    /// its turn as if an op had brought it, so it does not hold up the small files.
+    pub async fn repair_in_background(&self, content: &Content) -> Result<(), SyncError> {
+        self.repair_as(content, false).await
+    }
+
+    async fn repair_as(&self, content: &Content, is_asked: bool) -> Result<(), SyncError> {
         // It must not come back (spec §4.8).
         let it = *content;
-        if self
-            .view(move |engine| engine.state().is_purged(&it))
-            .await?
-        {
+        let (is_purged, is_shown) = self
+            .view(move |engine| {
+                let state = engine.state();
+                // Someone who waits for it has a turn of their own, whatever shows it.
+                (state.is_purged(&it), !is_asked && state.is_shown(&it))
+            })
+            .await?;
+        if is_purged {
             return Err(SyncError::Purged);
         }
         if let Some(gc) = self.0.store.gc() {
             gc.pin(*content);
         }
         let writers = BTreeSet::new();
-        let fetched = self.fetch(content, true, Priority::Asked, &writers);
+        let priority = engine::priority(content, is_shown, is_asked);
+        let fetched = self.fetch(content, true, priority, &writers);
         match fetched.await? {
             Fetched::All => Ok(()),
             _ => Err(SyncError::NotThere),
@@ -566,7 +592,7 @@ impl Folder {
         fetched
     }
 
-    fn not_here(&self) -> std::sync::MutexGuard<'_, BTreeSet<Content>> {
+    fn not_here(&self) -> std::sync::MutexGuard<'_, NotHere> {
         self.0
             .not_here
             .lock()
@@ -576,7 +602,9 @@ impl Folder {
     /// Content is all here now, as after a fetch or an import. If it does not fit on the disk, it is
     /// looked at again: it would otherwise not count as here until the next start.
     fn arrived(&self, content: &Content) {
-        self.not_here().remove(&blobs(content));
+        let mut not_here = self.not_here();
+        not_here.contents.remove(&blobs(content));
+        not_here.arrivals = not_here.arrivals.wrapping_add(1);
     }
 
     /// What does not fit on the disk of the store is not fetched (Q11), but it may be here all the
@@ -594,13 +622,21 @@ impl Folder {
         let Err(no_room) = disk.fits(content.size) else {
             return Ok(false);
         };
-        if self.not_here().contains(&blobs(content)) {
-            return Err(no_room.into());
-        }
+        let arrivals = {
+            let not_here = self.not_here();
+            if not_here.contents.contains(&blobs(content)) {
+                return Err(no_room.into());
+            }
+            not_here.arrivals
+        };
         if store::is_all_here(&**store, content, repair, disk.most_lookups()).await? {
             return Ok(true);
         }
-        self.not_here().insert(blobs(content));
+        // If it came while we looked, the look may have missed it, and the next one finds it.
+        let mut not_here = self.not_here();
+        if not_here.arrivals == arrivals {
+            not_here.contents.insert(blobs(content));
+        }
         Err(no_room.into())
     }
 

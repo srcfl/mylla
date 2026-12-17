@@ -29,6 +29,22 @@ pub const WINDOW: u32 = 4;
 const MAX_TIPS: usize = 16;
 /// A file up to this size goes before larger ones.
 pub const SMALL: u64 = 1024 * 1024;
+
+/// When to fetch content, after the ops (spec §4.2): small files first, then files that someone
+/// waits for (`is_asked`), then the large files that a head shows (`is_shown`), then older
+/// versions. So a 2 KB note never waits behind a large file that someone wants. Among the small
+/// files, one that someone waits for goes first, also an older version.
+pub fn priority(content: &Content, is_shown: bool, is_asked: bool) -> Priority {
+    let is_small = content.size <= SMALL;
+    match () {
+        () if is_small && is_asked => Priority::AskedSmall,
+        () if is_small && is_shown => Priority::Small,
+        () if is_asked => Priority::Asked,
+        () if is_shown => Priority::Large,
+        () => Priority::Old,
+    }
+}
+
 /// The wait before content is asked for again, in milliseconds. It doubles up to the longest.
 const FIRST_RETRY: u64 = 100;
 const LAST_RETRY: u64 = 30_000;
@@ -41,7 +57,7 @@ pub const fn at_a_time(priority: Priority) -> usize {
     match priority {
         Priority::Old => 4,
         Priority::Large => 2,
-        Priority::Small | Priority::Asked => 16,
+        Priority::Small | Priority::Asked | Priority::AskedSmall => 16,
     }
 }
 
@@ -881,11 +897,7 @@ impl<S: OpStore> Engine<S> {
         // One that is here can send it.
         let mut ready = self.peers.values().filter(|peer| peer.ready);
         let by = ready.find(|peer| writers.contains(&peer.device));
-        let priority = match wanted.paths.is_empty() {
-            true => Priority::Old,
-            false if content.size <= SMALL => Priority::Small,
-            false => Priority::Large,
-        };
+        let priority = priority(&content, !wanted.paths.is_empty(), false);
         Some(((by.map_or(*first, |peer| peer.device), priority), writers))
     }
 

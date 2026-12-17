@@ -18,8 +18,8 @@ pub(super) const REFUSED: VarInt = VarInt::from_u32(1);
 pub(super) const OLD: VarInt = VarInt::from_u32(2);
 pub(super) const OLD_REASON: &[u8] = b"update Mylla: this device speaks mylla/1";
 
-/// The most connections to one device. There is more than one if it has lost the old one before we
-/// noticed, or if both devices connect at once.
+/// The most connections to one device. There is more than one if both devices connect at once, or
+/// if it has lost one that we dialed before we noticed.
 const MAX_PER_DEVICE: usize = 4;
 
 pub(super) struct Peers {
@@ -72,6 +72,14 @@ impl Peers {
         let device = device(&connection);
         let mut devices = self.lock();
         let peers = &mut devices.entry(device).or_default().peers;
+        // A device dials only when it has no open connection to us, as after a restart. So one that
+        // it dialed before is gone at its end, whether we have noticed or not, and what we asked for
+        // on it would wait until that is given up on.
+        if !is_dialed {
+            for peer in peers.iter().filter(|peer| !peer.is_dialed) {
+                peer.connection.close(DONE, b"");
+            }
+        }
         peers.push(Peer {
             connection,
             is_dialed,

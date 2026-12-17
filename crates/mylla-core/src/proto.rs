@@ -42,15 +42,24 @@ pub enum Open {
     },
 }
 
-/// Which blobs go first if there is no room for all of them. Ops go before them all.
+/// Which blobs go first if there is no room for all of them: ops go before them all, then small
+/// files, then files that someone waits for, then the rest (spec §4.2). Among the small files,
+/// those that someone waits for go first. See [`engine::priority`](crate::engine::priority).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Priority {
     /// For the history of a file.
     Old,
     Large,
-    Small,
-    /// Someone is waiting for the file.
+    /// Someone is waiting for the file, which is not small.
     Asked,
+    Small,
+    /// Someone is waiting for the file, which is small.
+    AskedSmall,
+}
+
+impl Priority {
+    /// The most urgent. Ops go before it.
+    pub const MOST: Self = Self::AskedSmall;
 }
 
 impl Open {
@@ -100,8 +109,9 @@ mod tests {
         for (priority, byte) in [
             (Priority::Old, "00"),
             (Priority::Large, "01"),
-            (Priority::Small, "02"),
-            (Priority::Asked, "03"),
+            (Priority::Asked, "02"),
+            (Priority::Small, "03"),
+            (Priority::AskedSmall, "04"),
         ] {
             let blob = Open::Blob { folder, priority };
             assert_eq!(hex(&blob), format!("01{}{byte}", "f0".repeat(32)));

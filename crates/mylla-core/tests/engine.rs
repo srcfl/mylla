@@ -7,7 +7,10 @@ use std::collections::{BTreeMap, VecDeque};
 use common::*;
 use mylla_core::{
     chunk::{Content, ContentError},
-    engine::{Effect, Engine, Event, Fetched, Link, MAX_OPS, WINDOW, WriteError, at_a_time},
+    engine::{
+        Effect, Engine, Event, Fetched, Link, MAX_OPS, SMALL, WINDOW, WriteError, at_a_time,
+        priority,
+    },
     files::{Files, FilesChange},
     id::{DeviceId, Hash, OpId, VersionId},
     member::{MemberSet, Role},
@@ -1272,6 +1275,35 @@ mod content {
         let by = vec![key(0).id()];
         assert_eq!(fetches(&mut net), [(content("2"), by.clone())]);
         assert_eq!(old_fetches(&mut net), [(content("1"), by)]);
+    }
+
+    /// Spec §4.2: small files, then files that someone waits for, then the rest. So a note never
+    /// waits behind a large file that an agent asked for. Among the small files, one that someone
+    /// waits for goes first, also as an older version.
+    #[test]
+    fn small_files_go_before_files_that_someone_waits_for() {
+        let sized = |size| Content {
+            size,
+            ..content("a")
+        };
+        let (small, large) = (sized(SMALL), sized(SMALL + 1));
+        assert_eq!(priority(&small, true, true), Priority::AskedSmall);
+        assert_eq!(priority(&small, false, true), Priority::AskedSmall);
+        assert_eq!(priority(&small, true, false), Priority::Small);
+        assert_eq!(priority(&small, false, false), Priority::Old);
+        assert_eq!(priority(&large, true, true), Priority::Asked);
+        assert_eq!(priority(&large, false, true), Priority::Asked);
+        assert_eq!(priority(&large, true, false), Priority::Large);
+        assert_eq!(priority(&large, false, false), Priority::Old);
+        let order = [
+            Priority::Old,
+            Priority::Large,
+            Priority::Asked,
+            Priority::Small,
+            Priority::AskedSmall,
+        ];
+        assert!(order.is_sorted());
+        assert_eq!(Priority::MOST, Priority::AskedSmall);
     }
 
     /// If a device does not send us its files, then those of the others must not wait for that.

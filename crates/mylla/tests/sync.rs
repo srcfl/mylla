@@ -43,7 +43,7 @@ use mylla_core::{
 use serde::Serialize;
 use tempfile::TempDir;
 use tokio::{
-    sync::Mutex,
+    sync::{Mutex, Notify},
     time::{sleep, timeout},
 };
 
@@ -129,6 +129,12 @@ struct Store {
     full_size: AtomicU64,
     /// How often a blob was looked up here.
     looks: AtomicU64,
+    /// The priority of each stream that a blob was sent on.
+    priorities: std::sync::Mutex<Vec<i32>>,
+    /// A lookup of this blob looks, says so with `held`, and answers once `go` says so.
+    hold: std::sync::Mutex<Option<Hash>>,
+    held: Notify,
+    go: Notify,
 }
 
 impl Store {
@@ -143,6 +149,10 @@ impl Store {
             is_full: AtomicBool::new(false),
             full_size: AtomicU64::new(1 << 40),
             looks: AtomicU64::new(0),
+            priorities: std::sync::Mutex::default(),
+            hold: std::sync::Mutex::default(),
+            held: Notify::new(),
+            go: Notify::new(),
         }
     }
 
@@ -172,7 +182,13 @@ impl ContentStore for Store {
 
     async fn get(&self, id: Hash, max: u64) -> store::Result<Option<Bytes>> {
         self.looks.fetch_add(1, Ordering::Relaxed);
-        self.inner.get(id, max).await
+        let blob = self.inner.get(id, max).await;
+        let is_held = self.hold.lock().unwrap().take_if(|held| *held == id);
+        if is_held.is_some() {
+            self.held.notify_one();
+            self.go.notified().await;
+        }
+        blob
     }
 
     async fn has(&self, id: Hash) -> store::Result<bool> {
@@ -200,6 +216,8 @@ impl ContentStore for Store {
 
     async fn serve(&self, to: SendStream, from: RecvStream) -> store::Result<()> {
         self.asked.fetch_add(1, Ordering::Relaxed);
+        let priority = to.priority().unwrap_or(-1);
+        self.priorities.lock().unwrap().push(priority);
         let pace = self.pace.load(Ordering::Relaxed);
         let _line = if pace > 0 {
             let line = async {
@@ -762,6 +780,22 @@ async fn a_device_on_its_own_can_write() {
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
+/// A device dials only when it has no connection to us, as after a `kill -9` and a restart. The one
+/// that it dialed before is gone at its end, so it ends here too. Before, it stayed until QUIC gave
+/// up on it, after 30 s, and what we had asked for on it waited 10 s (docs/SIM.md, T4).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_dials_again_replaces_the_connection_that_it_dialed() {
+    let a = Device::new(0, &[0, 7]).await;
+    let (endpoint, old) = connect(7, &a).await;
+    until("connected", async || a.node.connected() == [key(7).id()]).await;
+    let new = endpoint.connect(a.node.address(), ALPN).await.unwrap();
+    let closed = timeout(Duration::from_secs(5), old.closed()).await;
+    assert!(closed.is_ok(), "the old connection is still open");
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(new.close_reason(), None);
+    assert_eq!(a.node.connected(), [key(7).id()]);
+}
+
 /// T1 without the watcher: 4 KiB files, from the write on one device until the other has the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_small_file_arrives_within_a_second() {
@@ -1032,6 +1066,79 @@ async fn a_version_that_came_after_all_is_here_on_a_full_disk() {
     assert_eq!(b.heads("again.bin").await, [fetched]);
     assert_eq!(b.heads("mine.bin").await, [imported]);
     b.close().await;
+}
+
+/// A look whether a version that does not fit is here can miss content that comes while it looks.
+/// Before, it noted the version as not here all the same, so a restore of it, or the deletion of a
+/// conflict copy that keeps it, failed with `NoRoom` until the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn content_that_came_during_a_look_is_here_on_a_full_disk() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    let data = noise("raced", 300_000);
+    let content = a.import(&data).await;
+    a.close().await;
+    b.store.is_full.store(true, Ordering::Relaxed);
+    // The look finds the root of the tree missing, and the file comes before it says so.
+    *b.store.hold.lock().unwrap() = Some(content.tree);
+    let import = async {
+        b.store.held.notified().await;
+        b.store.is_full.store(false, Ordering::Relaxed);
+        let source = Box::new(io::Cursor::new(data.clone()));
+        assert_eq!(b.folder.import(source, false).await.unwrap(), content);
+        b.store.is_full.store(true, Ordering::Relaxed);
+        b.store.go.notify_one();
+    };
+    let (looked, ()) = tokio::join!(b.put("first.bin", content), import);
+    let error = looked.unwrap_err();
+    assert!(
+        matches!(error, SyncError::Store(StoreError::NoRoom(_))),
+        "{error}"
+    );
+    b.put("second.bin", content).await.unwrap();
+    assert_eq!(b.heads("second.bin").await, [content]);
+    b.close().await;
+}
+
+/// Spec §4.2: a repair that nobody waits for, as after a scrub, has the turn of its file. A large
+/// file that a scrub found damaged must not go before the small files, as if someone waited for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scrub_repairs_a_file_in_its_own_turn() {
+    let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
+    a.knows(&b);
+    for (at, len) in [("small.bin", 300_000), ("large.bin", 2_000_000)] {
+        a.write(at, &noise(at, len)).await.unwrap();
+    }
+    synced(&[&a, &b], 2).await;
+    let dir = a.close().await;
+    for blob in fs::read_dir(dir.path().join("blobs/data")).unwrap() {
+        let blob = blob.unwrap().path();
+        // Chunks, not the nodes of the trees, which a start would find.
+        let is_chunk = fs::metadata(&blob).unwrap().len() >= MIN_CHUNK as u64;
+        if blob.extension().unwrap() == "data" && is_chunk {
+            let mut chunk = fs::read(&blob).unwrap();
+            chunk[100] ^= 1;
+            fs::write(&blob, chunk).unwrap();
+        }
+    }
+    let a = Device::open(0, dir).await;
+    a.knows(&b);
+    a.can_ask().await;
+    b.store.priorities.lock().unwrap().clear();
+    let scrubbed = a.folder.scrub(u64::MAX).await.unwrap();
+    assert_eq!((scrubbed.repaired, scrubbed.damaged), (2, Vec::new()));
+    let priorities: BTreeSet<_> = b
+        .store
+        .priorities
+        .lock()
+        .unwrap()
+        .clone()
+        .into_iter()
+        .collect();
+    let turns = [Priority::Large, Priority::Small].map(|priority| priority as i32);
+    assert_eq!(priorities, turns.into());
+    for device in [a, b] {
+        device.close().await;
+    }
 }
 
 /// A start looks at all content again, since a crash may have cost some blobs. What is all here
@@ -1853,7 +1960,7 @@ async fn what_matters_most_is_sent_first() {
     }
     let blob = a.store.put(noise("blob", LEN).into()).await.unwrap();
 
-    // What has come of the four blobs, the least important first, whenever something is complete.
+    // What has come of the five blobs, the least important first, whenever something is complete.
     let receive_all = async {
         let transport = QuicTransportConfig::builder()
             .stream_receive_window(VarInt::from_u32(10_000_000))
@@ -1863,8 +1970,9 @@ async fn what_matters_most_is_sent_first() {
         for priority in [
             Priority::Old,
             Priority::Large,
-            Priority::Small,
             Priority::Asked,
+            Priority::Small,
+            Priority::AskedSmall,
         ] {
             let (mut to, from) = member.open_bi().await.unwrap();
             let folder = a.folder.id();
@@ -1880,7 +1988,7 @@ async fn what_matters_most_is_sent_first() {
         sleep(Duration::from_millis(1)).await;
         std::thread::sleep(Duration::from_millis(500));
 
-        let came = [const { AtomicU64::new(0) }; 4];
+        let came = [const { AtomicU64::new(0) }; 5];
         let now = || came.each_ref().map(|n| n.load(Ordering::Relaxed));
         let all_ops = async {
             let mut count = 0;
@@ -1892,7 +2000,7 @@ async fn what_matters_most_is_sent_first() {
             }
             now()
         };
-        let [old, large, small, asked] = &mut blobs[..] else {
+        let [old, large, asked, small, asked_small] = &mut blobs[..] else {
             unreachable!()
         };
         let all = async |n: usize, from: &mut RecvStream| {
@@ -1903,22 +2011,29 @@ async fn what_matters_most_is_sent_first() {
         };
         tokio::join!(
             all_ops,
-            all(3, asked),
-            all(2, small),
+            all(4, asked_small),
+            all(3, small),
+            all(2, asked),
             all(1, large),
             all(0, old)
         )
     };
-    let (ops, asked, small, large, _) = tokio::task::block_in_place(|| {
+    let (ops, asked_small, small, asked, large, _) = tokio::task::block_in_place(|| {
         let runtime = tokio::runtime::Builder::new_current_thread();
         let runtime = { runtime }.enable_all().build().unwrap();
         runtime.block_on(receive_all)
     });
-    println!("ops {ops:?}, asked {asked:?}, small {small:?}, large {large:?}");
+    println!(
+        "ops {ops:?}, asked small {asked_small:?}, small {small:?}, asked {asked:?}, large {large:?}"
+    );
     let half = LEN as u64 / 2;
     assert!(ops.iter().all(|came| *came < half), "{ops:?}");
-    assert!(asked[..3].iter().all(|came| *came < half), "{asked:?}");
-    assert!(small[..2].iter().all(|came| *came < half), "{small:?}");
+    assert!(
+        asked_small[..4].iter().all(|came| *came < half),
+        "{asked_small:?}"
+    );
+    assert!(small[..3].iter().all(|came| *came < half), "{small:?}");
+    assert!(asked[..2].iter().all(|came| *came < half), "{asked:?}");
     assert!(large[0] < half, "{large:?}");
 }
 

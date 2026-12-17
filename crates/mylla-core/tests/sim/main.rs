@@ -480,7 +480,7 @@ impl World {
                     match priority {
                         Priority::Old => self.saw("old version"),
                         Priority::Large => self.saw("large file"),
-                        Priority::Small | Priority::Asked => {}
+                        Priority::Small | Priority::Asked | Priority::AskedSmall => {}
                     }
                     for by in &writers {
                         assert!(self.contents.contains(&(*by, content)));

@@ -1491,7 +1491,7 @@ async fn prepare(folder: &Folder, dir: &Arc<Dir>, step: Step) -> Result<Prepared
     let exported = match export(folder, dir, &step.spelling, &content).await {
         // A blob was lost or damaged on disk. Maybe someone else has it.
         Err(StoreError::Missing(_) | StoreError::Content(ContentError::BadBlob(_))) => {
-            match folder.repair(&content).await {
+            match folder.repair_in_background(&content).await {
                 Ok(()) => export(folder, dir, &step.spelling, &content).await,
                 Err(SyncError::Store(error @ StoreError::NoRoom(_))) => Err(error),
                 Err(SyncError::Store(error)) if error.bad_record().is_some() => Err(error),

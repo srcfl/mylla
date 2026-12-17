@@ -37,15 +37,17 @@ const WINDOW: usize = 1024;
 /// The same over all files and folders, for each priority: at first, at least and at most.
 ///
 /// A device can only send the most important blobs first while all that we asked for fits in the send
-/// window of its connection, which is 10 MB. Together, these are at most 96 blobs, or about 7 MB.
+/// window of its connection, which is 10 MB. Together, these are at most 112 blobs, or about 7 MB.
 const FIRST_TURNS: usize = 8;
 const LEAST_TURNS: usize = 2;
 const fn most_turns(priority: Priority) -> usize {
     match priority {
         Priority::Large | Priority::Small => 2 * PARALLEL,
-        Priority::Old | Priority::Asked => PARALLEL,
+        Priority::Old | Priority::Asked | Priority::AskedSmall => PARALLEL,
     }
 }
+/// How many priorities there are, each with turns of its own.
+const PRIORITIES: usize = Priority::MOST as usize + 1;
 /// If a blob takes less than this, we ask the device for more at a time.
 const SHORT: Duration = Duration::from_secs(1);
 /// If it takes more than this, then for fewer. All that we asked for shares the line, so each would
@@ -73,7 +75,7 @@ const LOOK_AGAIN: Duration = Duration::from_millis(250);
 pub(super) struct Requests {
     /// One for each priority. Whoever waits for a file has turns of their own, and does not have to
     /// wait for all the other files.
-    turns: [Arc<Semaphore>; 4],
+    turns: [Arc<Semaphore>; PRIORITIES],
     state: Mutex<State>,
 }
 
@@ -85,7 +87,7 @@ struct State {
     since: Option<Instant>,
     /// Whether the last request came to nothing, other than that the device does not have the blob.
     has_failed: bool,
-    limits: [Limit; 4],
+    limits: [Limit; PRIORITIES],
 }
 
 /// How many requests there can be at a time with the same priority.
@@ -112,12 +114,12 @@ impl Default for Requests {
             since: Instant::now(),
         };
         Self {
-            turns: [(); 4].map(|()| Arc::new(Semaphore::new(FIRST_TURNS))),
+            turns: [(); PRIORITIES].map(|()| Arc::new(Semaphore::new(FIRST_TURNS))),
             state: Mutex::new(State {
                 open: 0,
                 since: None,
                 has_failed: false,
-                limits: [limit; 4],
+                limits: [limit; PRIORITIES],
             }),
         }
     }
