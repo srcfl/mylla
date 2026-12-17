@@ -1105,8 +1105,10 @@ async fn content_that_came_during_a_look_is_here_on_a_full_disk() {
 async fn a_scrub_repairs_a_file_in_its_own_turn() {
     let [a, b] = [Device::new(0, &[0, 1]).await, Device::new(1, &[0, 1]).await];
     a.knows(&b);
+    let mut contents = Vec::new();
     for (at, len) in [("small.bin", 300_000), ("large.bin", 2_000_000)] {
         a.write(at, &noise(at, len)).await.unwrap();
+        contents.push(a.heads(at).await[0]);
     }
     synced(&[&a, &b], 2).await;
     let dir = a.close().await;
@@ -1123,6 +1125,15 @@ async fn a_scrub_repairs_a_file_in_its_own_turn() {
     let a = Device::open(0, dir).await;
     a.knows(&b);
     a.can_ask().await;
+    // A scrub reads what counts as here, which a start looks at first: on a slow machine, that takes
+    // a moment.
+    let has = |contents: Vec<Content>| {
+        move |engine: &Engine<Index>| contents.iter().all(|c| engine.has(c))
+    };
+    until("all is here", async || {
+        a.folder.view(has(contents.clone())).await.unwrap()
+    })
+    .await;
     b.store.priorities.lock().unwrap().clear();
     let scrubbed = a.folder.scrub(u64::MAX).await.unwrap();
     assert_eq!((scrubbed.repaired, scrubbed.damaged), (2, Vec::new()));
@@ -2003,11 +2014,16 @@ async fn what_matters_most_is_sent_first() {
         let [old, large, asked, small, asked_small] = &mut blobs[..] else {
             unreachable!()
         };
+        // When all bytes of the blob have come. The end of the stream can come later.
         let all = async |n: usize, from: &mut RecvStream| {
+            let mut then = None;
             while let Some(chunk) = from.read_chunk(16 * 1024).await.unwrap() {
-                came[n].fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                let len = chunk.len() as u64;
+                if came[n].fetch_add(len, Ordering::Relaxed) + len >= LEN as u64 {
+                    then = then.or_else(|| Some(now()));
+                }
             }
-            now()
+            then.unwrap_or_else(now)
         };
         tokio::join!(
             all_ops,

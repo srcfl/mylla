@@ -6,10 +6,13 @@
 //! temporary files, no conflict copies.
 //!
 //! `MYLLA_CRASH_ROUNDS=50` runs the 50 rounds of T4, `MYLLA_CRASH_SEED=<n>` picks other moments.
+//! `MYLLA_CRASH_KEEP=1` keeps the directory of the daemons, with their logs, and `MYLLA_LOG` says
+//! what they log, as for any daemon.
 //!
 //! Without a lookup service, a daemon only knows the address of a device that was in its ticket. So
 //! when the one that shared the folder is killed, it waits for the other one to dial it again, which
-//! happens once QUIC has given up on the old connection, after 30 s.
+//! happens once QUIC has given up on the old connection, after 30 s. When the other one is killed,
+//! it dials again at once, and that ends the old connection at the other end.
 
 use std::{
     collections::BTreeMap,
@@ -292,7 +295,11 @@ fn no_write_is_lost_when_a_daemon_is_killed() {
     let number = |name| std::env::var(name).ok().map(|value| value.parse().unwrap());
     let rounds = number("MYLLA_CRASH_ROUNDS").unwrap_or(ROUNDS.into());
     let mut rng = StdRng::seed_from_u64(number("MYLLA_CRASH_SEED").unwrap_or(0));
-    let dir = tempdir();
+    let mut dir = tempdir();
+    if std::env::var_os("MYLLA_CRASH_KEEP").is_some() {
+        dir.disable_cleanup(true);
+        println!("the daemons are in {}", dir.path().display());
+    }
     let channels = dir.path().join("channels");
     let mut daemons = [
         Daemon::new(dir.path(), "alice", &channels),
