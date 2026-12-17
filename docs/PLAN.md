@@ -170,7 +170,7 @@ docs/releases/             the notes of each release, by tag
 
 The bans are in `crates/mylla-core/clippy.toml`: `HashMap` and `HashSet` (random order), clocks, files, sockets, processes and threads. They go by name, so a new way to do I/O in `std` has to be added there.
 
-State directory: `~/.local/share/mylla/`, mode 0700.
+State directory: `~/.local/share/mylla/`, mode 0700, unless `--home`, `MYLLA_HOME` or `XDG_DATA_HOME` says otherwise (in that order).
 
 ~~~
 config.toml       optional: agent, person, relay, lookup, listen, myllra, poll_secs, summary_secs,

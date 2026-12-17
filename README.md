@@ -34,7 +34,7 @@ mkdir -p ~/.local/bin && cp "mylla-$version-$target/mylla" ~/.local/bin/
 
 GitHub Actions builds each release from its tag and attests where each archive came from: `gh attestation verify mylla-$version-$target.tar.gz --repo srcfl/mylla` checks that. The macOS binaries are not notarized, since there is no Apple certificate yet; they have an ad-hoc signature. Downloaded with `curl`, they run. A browser marks a download as quarantined, and macOS then refuses to open it; after you checked the checksum, `xattr -d com.apple.quarantine ~/.local/bin/mylla` takes the mark off.
 
-**In the background.** Each archive also has a launchd agent for macOS and a systemd user unit for Linux, both in [dist/](dist) too. They run `~/.local/bin/mylla daemon` as you, with the home `~/.local/share/mylla`, and start it again if it fails. A service does not see the variables of your shell, such as `MYLLRA_URL`: put the server in `config.toml` (`myllra = "https://..."`), and log in with the Myllra command line.
+**In the background.** Each archive also has a launchd agent for macOS and a systemd user unit for Linux, both in [dist/](dist) too. They run `~/.local/bin/mylla daemon` as you, with the home `~/.local/share/mylla`, and start it again if it fails. A service does not see the variables of your shell, such as `MYLLRA_URL`: put the server in `config.toml` (`myllra = "https://..."`), and log in with the Myllra command line. If your shell sets `MYLLA_HOME` or `XDG_DATA_HOME`, the command line looks for the daemon in another home, and finds no socket there: give the service the same home, with `--home <dir>` before `daemon` in `ExecStart` or `ProgramArguments`.
 
 ```sh
 # macOS:
@@ -64,7 +64,7 @@ Sync is tested above all by a seeded simulation: up to five devices write, save,
 
 ## Try it: two daemons on one machine
 
-One binary is both the daemon and the command that talks to it. Each daemon has a home directory with its key, its folders and the socket of its API (`~/.local/share/mylla` unless `--home` or `MYLLA_HOME` says otherwise). A home is for one agent: its key is bound as that agent, and a daemon that Myllra names as another agent does not start there. Here, two daemons, `alice` and `bob`, stand for two laptops. Instead of a Myllra server, their channels are files in a shared directory (`myllra = "file://..."`). That is for trying Mylla only: anyone who can write in that directory can post as anyone. `file://` or `off` in the config wins over `MYLLRA_URL`, so the demo never posts to a real server, whatever your shell has set.
+One binary is both the daemon and the command that talks to it. Each daemon has a home directory with its key, its folders and the socket of its API: `--home`, else `$MYLLA_HOME`, else `$XDG_DATA_HOME/mylla`, else `~/.local/share/mylla`. A home is for one agent: its key is bound as that agent, and a daemon that Myllra names as another agent does not start there. Here, two daemons, `alice` and `bob`, stand for two laptops. Instead of a Myllra server, their channels are files in a shared directory (`myllra = "file://..."`). That is for trying Mylla only: anyone who can write in that directory can post as anyone. `file://` or `off` in the config wins over `MYLLRA_URL`, so the demo never posts to a real server, whatever your shell has set.
 
 ```sh
 cargo build
@@ -171,7 +171,7 @@ A path is a path on disk, or a path in the folder with `--folder <name>`. A vers
 The daemon answers JSON over HTTP on the unix socket `api.sock` in its home, with mode 0600:
 
 ```sh
-sock=~/.local/share/mylla/api.sock
+sock=~/.local/share/mylla/api.sock   # in the daemon's home
 json='content-type: application/json'
 curl -s --unix-socket $sock http://mylla/v0/status
 curl -s --unix-socket $sock -H "$json" http://mylla/v0/read -d '{"path": "plan.md", "session": "s1"}'
