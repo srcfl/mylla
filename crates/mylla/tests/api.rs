@@ -1241,7 +1241,11 @@ async fn a_refused_summary_is_skipped() {
         !posts.contains("first.md") && !posts.contains("; 1 more"),
         "{posts}"
     );
-    assert_eq!(a.status_of_folder().await.channel_error, None);
+    // The daemon clears the error once the post is made, so a moment after it is in the file.
+    until("the error is gone", || async {
+        a.status_of_folder().await.channel_error.is_none()
+    })
+    .await;
     a.stop().await;
 }
 
