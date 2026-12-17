@@ -283,10 +283,22 @@ enum PasskeyCommand {
 
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("a runtime");
+    let runtime = match &cli.command {
+        Command::Daemon { .. } => {
+            // Cap Tokio worker threads so a daemon on a high-core host does not allocate dozens of
+            // worker stacks and glibc malloc arenas (target T7).
+            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .expect("a runtime")
+        }
+        _ => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime"),
+    };
     match runtime.block_on(run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

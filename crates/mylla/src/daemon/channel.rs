@@ -275,10 +275,12 @@ async fn summarize(
         // The versions that are shown as conflict copies, and their names: one pass over the
         // files, since this runs on the engine's thread and nothing syncs until it is done.
         let mut copies = HashMap::new();
-        for (name, versions) in state.tree() {
-            for version in versions {
-                if state.version(&version).is_some_and(|v| v.path != name) {
-                    copies.insert(version, name.as_str().to_owned());
+        if state.has_conflicts() {
+            for (name, versions) in state.tree_ref() {
+                for &version in versions {
+                    if state.version(&version).is_some_and(|v| v.path != *name) {
+                        copies.insert(version, name.as_str().to_owned());
+                    }
                 }
             }
         }

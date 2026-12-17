@@ -4,7 +4,10 @@
 //! conflict copies. These are worked out from the state and are not in the log, so they cannot
 //! spread (decision D4).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use caseless::Caseless;
 use unicode_normalization::UnicodeNormalization;
@@ -18,6 +21,22 @@ use crate::{
 /// Heads of one path with the same content, highest first.
 pub(crate) type File<'a> = Vec<&'a Version>;
 
+/// Cached projected tree of a [`FolderState`].
+///
+/// Built lazily on first read. When `simple` is true (no conflict copies, no case collisions, and
+/// no file/directory collisions), small batches of path updates modify `tree` incrementally in
+/// O(log N) instead of recomputing all paths. Any conflict or collision invalidates the cache so
+/// the next read runs the exact full projection.
+pub(crate) struct TreeCache {
+    tree: BTreeMap<RelPath, Vec<VersionId>>,
+    /// Folded name -> live path (populated only while `simple` is true).
+    folded: BTreeMap<Arc<str>, RelPath>,
+    /// Folded directory prefix -> count of live files beneath it (populated only while `simple`).
+    dirs: BTreeMap<Arc<str>, usize>,
+    /// True iff `tree` has no conflict copies and no case or directory collisions.
+    simple: bool,
+}
+
 impl FolderState {
     /// All files of the folder, conflict copies included. The same on every peer.
     ///
@@ -27,13 +46,146 @@ impl FolderState {
     ///
     /// The names fit on every file system we know: no two differ only in letter case, as in
     /// `Notes.md` and `notes.md`, and no file has the name of a directory.
-    ///
-    /// It goes through all paths, since a file can take the name of another path's conflict copy.
-    /// Call it once for a batch of ops.
     pub fn tree(&self) -> BTreeMap<RelPath, Vec<VersionId>> {
+        self.tree_ref().clone()
+    }
+
+    /// Borrowed view of [`Self::tree`], cached across reads and updated incrementally when there
+    /// are no conflicts or name collisions.
+    pub fn tree_ref(&self) -> &BTreeMap<RelPath, Vec<VersionId>> {
+        &self.cached_tree().tree
+    }
+
+    /// Whether any file in the folder is currently shown as a conflict copy.
+    pub fn has_conflicts(&self) -> bool {
+        let cache = self.cached_tree();
+        if cache.simple {
+            return false;
+        }
+        cache.tree.iter().any(|(name, versions)| {
+            self.version(&versions[0])
+                .is_some_and(|version| version.path != *name)
+        })
+    }
+
+    /// The names of all conflict copies currently shown in the folder. O(1) when there are none.
+    pub fn conflict_names(&self) -> Vec<RelPath> {
+        let cache = self.cached_tree();
+        if cache.simple {
+            return Vec::new();
+        }
+        cache
+            .tree
+            .iter()
+            .filter(|(name, versions)| {
+                self.version(&versions[0])
+                    .is_some_and(|version| version.path != **name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    fn cached_tree(&self) -> &TreeCache {
+        self.tree_cache.get_or_init(|| self.build_tree_cache())
+    }
+
+    /// Incrementally updates the cached tree for a batch of changed paths, or invalidates it to
+    /// trigger a full rebuild if conflicts or collisions may exist.
+    pub(crate) fn update_tree_cache(&mut self, changed: &BTreeSet<RelPath>) {
+        if changed.is_empty() {
+            return;
+        }
+        let Some(simple) = self.tree_cache.get().map(|cache| cache.simple) else {
+            return;
+        };
+        if !simple || changed.len() > 64 {
+            self.tree_cache.take();
+            return;
+        }
+
+        // First collect the desired new state for each changed path, and verify simplicity.
+        let mut updates = Vec::with_capacity(changed.len());
+        for path in changed {
+            let new_ids = match self.paths.get(path) {
+                None => None,
+                Some(state) => {
+                    let heads = self.ranked(state);
+                    let wins = heads.first().is_some_and(|head| head.content.is_some());
+                    let files = files_of(heads);
+                    if files.is_empty() {
+                        None
+                    } else if files.len() == 1 && wins {
+                        Some(files[0].iter().map(|version| version.id).collect())
+                    } else {
+                        // A conflict copy is needed: fall back to full projection.
+                        self.tree_cache.take();
+                        return;
+                    }
+                }
+            };
+            updates.push((path, fold_arc(path), new_ids));
+        }
+
+        let Some(cache) = self.tree_cache.get_mut() else {
+            return;
+        };
+
+        // Apply deletions first so a rename across letter case (e.g. Notes.md -> notes.md) or
+        // file/directory replacement frees the old folded slot before the new one is checked.
+        for &(path, ref name, ref new_ids) in &updates {
+            if new_ids.is_none() && cache.tree.remove(path).is_some() {
+                cache.folded.remove(name);
+                for (i, _) in name.match_indices('/') {
+                    let dir = &name[..i];
+                    if let Some(count) = cache.dirs.get_mut(dir) {
+                        *count -= 1;
+                        if *count == 0 {
+                            cache.dirs.remove(dir);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Now apply insertions/updates, checking for case or file/directory collisions.
+        for (path, name, new_ids) in updates {
+            let Some(ids) = new_ids else {
+                continue;
+            };
+            // Fast path: path is already present in `cache.tree`; folded name and parent dirs are
+            // unchanged, so only its version list needs updating.
+            if let Some(slot) = cache.tree.get_mut(path) {
+                *slot = ids;
+                continue;
+            }
+            // Check for case collision or file-vs-directory collision.
+            if cache.folded.contains_key(&name)
+                || cache.dirs.contains_key(&name)
+                || name
+                    .match_indices('/')
+                    .any(|(i, _)| cache.folded.contains_key(&name[..i]))
+            {
+                self.tree_cache.take();
+                return;
+            }
+            cache.tree.insert(path.clone(), ids);
+            cache.folded.insert(Arc::clone(&name), path.clone());
+            for (i, _) in name.match_indices('/') {
+                let dir = &name[..i];
+                if let Some(count) = cache.dirs.get_mut(dir) {
+                    *count += 1;
+                } else {
+                    cache.dirs.insert(Arc::from(dir), 1);
+                }
+            }
+        }
+    }
+
+    fn build_tree_cache(&self) -> TreeCache {
         // Names that are in use, folded: of directories first, then of files.
-        let mut taken = BTreeSet::new();
-        let mut winners: BTreeMap<String, Vec<File>> = BTreeMap::new();
+        let mut taken: BTreeSet<Arc<str>> = BTreeSet::new();
+        let mut dirs: BTreeMap<Arc<str>, usize> = BTreeMap::new();
+        let mut winners: BTreeMap<Arc<str>, Vec<File>> = BTreeMap::new();
         let mut copies = Vec::new();
         for (path, state) in &self.paths {
             let heads = self.ranked(state);
@@ -42,9 +194,17 @@ impl FolderState {
             if files.is_empty() {
                 continue;
             }
-            let name = fold(path.as_str());
-            let parents = name.match_indices('/').map(|(i, _)| name[..i].to_owned());
-            taken.extend(parents);
+            let name = fold_arc(path);
+            for (i, _) in name.match_indices('/') {
+                let dir = &name[..i];
+                if let Some(count) = dirs.get_mut(dir) {
+                    *count += 1;
+                } else {
+                    let dir_arc: Arc<str> = Arc::from(dir);
+                    taken.insert(Arc::clone(&dir_arc));
+                    dirs.insert(dir_arc, 1);
+                }
+            }
             let mut files = files.into_iter();
             if wins {
                 winners.entry(name).or_default().extend(files.next());
@@ -54,22 +214,45 @@ impl FolderState {
 
         let ids = |file: File| file.iter().map(|version| version.id).collect();
         let mut tree = BTreeMap::new();
+        let mut folded = BTreeMap::new();
+        let mut simple = copies.is_empty();
         for (name, mut files) in winners {
+            if files.len() > 1 {
+                simple = false;
+            }
             files.sort_by_cached_key(|file| self.rank(file[0]));
             if !taken.contains(&name)
                 && let Some(winner) = files.pop()
             {
-                tree.insert(winner[0].path.clone(), ids(winner));
+                let path = winner[0].path.clone();
+                tree.insert(path.clone(), ids(winner));
+                if simple {
+                    folded.insert(Arc::clone(&name), path);
+                }
                 taken.insert(name);
+            } else {
+                simple = false;
             }
             copies.extend(files);
         }
+        if !copies.is_empty() {
+            simple = false;
+        }
         for file in copies {
             let mut names = (0..).map(|attempt| self.copy_name(file[0], attempt));
-            let name = names.find(|name| taken.insert(fold(name.as_str())));
+            let name = names.find(|name| taken.insert(fold_arc(name)));
             tree.extend(name.map(|name| (name, ids(file))));
         }
-        tree
+        if !simple {
+            folded.clear();
+            dirs.clear();
+        }
+        TreeCache {
+            tree,
+            folded,
+            dirs,
+            simple,
+        }
     }
 
     /// `notes.md` becomes `notes.conflict-bob-20261214T1530.md`, with the agent and the time of the
@@ -104,12 +287,31 @@ pub(crate) fn files_of(heads: Vec<&Version>) -> Vec<File<'_>> {
     files
 }
 
+/// Whether `name` is already in canonical folded form (pure ASCII with no uppercase letters).
+fn is_already_folded(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+}
+
+/// Folded path sharing the `RelPath` allocation when already folded (the common ASCII lowercase
+/// case).
+fn fold_arc(path: &RelPath) -> Arc<str> {
+    if is_already_folded(path.as_str()) {
+        path.clone_arc()
+    } else {
+        Arc::from(fold(path.as_str()))
+    }
+}
+
 /// Two names that are the same file on a Mac, and on other systems that ignore letter case, fold to
 /// the same string. This is canonical caseless matching, from section 3.13 of the Unicode standard.
 ///
 /// Every peer needs the same tables, so they come from crates with a fixed version. Those in `std`
 /// change with the compiler.
 pub(crate) fn fold(name: &str) -> String {
+    if is_already_folded(name) {
+        return name.to_owned();
+    }
     name.nfd().default_case_fold().nfd().collect()
 }
 

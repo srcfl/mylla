@@ -912,13 +912,9 @@ impl Daemon {
                 .filter_map(|device| Some((device, members.get(device)?.clone())))
                 .collect();
             let conflicts: Vec<_> = state
-                .tree()
+                .conflict_names()
                 .into_iter()
-                .filter(|(name, versions)| {
-                    let version = state.version(&versions[0]);
-                    version.is_some_and(|version| version.path != *name)
-                })
-                .map(|(name, _)| name.as_str().to_owned())
+                .map(|name| name.as_str().to_owned())
                 .collect();
             let bad: BTreeMap<_, _> = engine
                 .bad()

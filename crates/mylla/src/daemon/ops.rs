@@ -207,7 +207,7 @@ struct Shown {
 }
 
 fn shown_at(state: &FolderState, name: &RelPath) -> Option<Shown> {
-    shown_in(state, &state.tree(), name)
+    shown_in(state, state.tree_ref(), name)
 }
 
 fn shown_in(
@@ -455,9 +455,9 @@ impl Daemon {
         let prefix = prefix.trim_start_matches("./").to_owned();
         let files = open.folder.view(move |engine| {
             let state = engine.state();
-            let tree = state.tree();
+            let tree = state.tree_ref();
             let files = tree
-                .into_iter()
+                .iter()
                 .filter(|(name, _)| name.as_str().starts_with(&prefix));
             files
                 .filter_map(|(name, versions)| {
@@ -467,8 +467,8 @@ impl Daemon {
                         path: name.as_str().to_owned(),
                         size: content.size,
                         exec: content.exec,
-                        base: hex_versions(&versions),
-                        conflict_of: (first.path != name).then(|| first.path.as_str().to_owned()),
+                        base: hex_versions(versions),
+                        conflict_of: (first.path != *name).then(|| first.path.as_str().to_owned()),
                     })
                 })
                 .collect()
@@ -559,8 +559,8 @@ impl Daemon {
         let at = name.clone();
         let current = open.folder.view(move |engine| {
             let state = engine.state();
-            let tree = state.tree();
-            let shown = shown_in(state, &tree, &at);
+            let tree = state.tree_ref();
+            let shown = shown_in(state, tree, &at);
             let exec = shown.as_ref().is_some_and(|shown| shown.content.exec);
             let path = shown
                 .as_ref()
@@ -572,7 +572,7 @@ impl Daemon {
             };
             // What stays at the path when a conflict copy of it is deleted: the file shown there,
             // or else its deletion.
-            let stays = (path != at).then(|| match shown_in(state, &tree, &path) {
+            let stays = (path != at).then(|| match shown_in(state, tree, &path) {
                 Some(file) if file.path == path => (Some(file.content), file.versions),
                 _ => (None, deletions(state, &path)),
             });
@@ -671,7 +671,10 @@ impl Daemon {
         let at = path.clone();
         let copies = open.folder.view(move |engine| {
             let state = engine.state();
-            let tree = state.tree();
+            if !state.has_conflicts() {
+                return Vec::new();
+            }
+            let tree = state.tree_ref();
             let copies = tree.iter().filter(|(name, versions)| {
                 **name != at && state.version(&versions[0]).is_some_and(|v| v.path == at)
             });

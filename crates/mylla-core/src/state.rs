@@ -5,6 +5,7 @@
 //! conflict copies.
 
 use std::{
+    cell::OnceCell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
 };
@@ -16,6 +17,7 @@ use crate::{
     member::MemberSet,
     op::{Author, Genesis, Op, OpError, OpKind, Precision, SignedOp, Tip, encode},
     path::RelPath,
+    project::TreeCache,
 };
 
 /// How many ops may wait for something. With [`Op::MAX_LEN`], it bounds them to 32 MiB as they came,
@@ -29,6 +31,180 @@ pub const MAX_STRANGERS: usize = MAX_HELD / 2;
 /// How many of these may come from one peer, so that a broken one leaves room for the others. If
 /// there are more, the ones that others build on stay (see [`FolderState::ask_again`]).
 pub const MAX_HELD_PER_PEER: usize = MAX_HELD / 4;
+
+/// Compact ordered set storing 0 or 1 element inline without allocating a BTree node.
+///
+/// Almost every version has a single op, and almost every path has a single head and a single
+/// replacing op per version; avoiding a ~400-byte BTree node allocation per entry saves tens of
+/// megabytes on folders with thousands of files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TinySet<T>(TinyInner<T>);
+
+impl<T> Default for TinySet<T> {
+    fn default() -> Self {
+        Self(TinyInner::Empty)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TinyInner<T> {
+    Empty,
+    One(T),
+    Many(BTreeSet<T>),
+}
+
+impl<T: Ord> TinySet<T> {
+    pub fn new() -> Self {
+        Self(TinyInner::Empty)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self.0, TinyInner::Empty)
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            TinyInner::Empty => 0,
+            TinyInner::One(_) => 1,
+            TinyInner::Many(set) => set.len(),
+        }
+    }
+
+    pub fn contains(&self, value: &T) -> bool {
+        match &self.0 {
+            TinyInner::Empty => false,
+            TinyInner::One(one) => one == value,
+            TinyInner::Many(set) => set.contains(value),
+        }
+    }
+
+    pub fn insert(&mut self, value: T) -> bool {
+        match &mut self.0 {
+            TinyInner::Empty => {
+                self.0 = TinyInner::One(value);
+                true
+            }
+            TinyInner::One(one) if *one == value => false,
+            TinyInner::One(_) => {
+                let TinyInner::One(first) = std::mem::replace(&mut self.0, TinyInner::Empty) else {
+                    unreachable!();
+                };
+                let mut set = BTreeSet::new();
+                set.insert(first);
+                set.insert(value);
+                self.0 = TinyInner::Many(set);
+                true
+            }
+            TinyInner::Many(set) => set.insert(value),
+        }
+    }
+
+    pub fn remove(&mut self, value: &T) -> bool {
+        match &mut self.0 {
+            TinyInner::Empty => false,
+            TinyInner::One(one) if one == value => {
+                self.0 = TinyInner::Empty;
+                true
+            }
+            TinyInner::One(_) => false,
+            TinyInner::Many(set) => {
+                let removed = set.remove(value);
+                if removed && set.len() == 1 {
+                    let only = set.pop_first().expect("len is 1");
+                    self.0 = TinyInner::One(only);
+                } else if set.is_empty() {
+                    self.0 = TinyInner::Empty;
+                }
+                removed
+            }
+        }
+    }
+
+    pub fn is_disjoint(&self, other: &BTreeSet<T>) -> bool {
+        match &self.0 {
+            TinyInner::Empty => true,
+            TinyInner::One(one) => !other.contains(one),
+            TinyInner::Many(set) => set.is_disjoint(other),
+        }
+    }
+
+    pub fn iter(&self) -> TinyIter<'_, T> {
+        match &self.0 {
+            TinyInner::Empty => TinyIter::One(None),
+            TinyInner::One(one) => TinyIter::One(Some(one)),
+            TinyInner::Many(set) => TinyIter::Many(set.iter()),
+        }
+    }
+}
+
+pub enum TinyIter<'a, T> {
+    One(Option<&'a T>),
+    Many(std::collections::btree_set::Iter<'a, T>),
+}
+
+impl<'a, T> Iterator for TinyIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(opt) => opt.take(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+}
+
+impl<'a, T: Ord> IntoIterator for &'a TinySet<T> {
+    type Item = &'a T;
+    type IntoIter = TinyIter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: Ord, const N: usize> From<[T; N]> for TinySet<T> {
+    fn from(items: [T; N]) -> Self {
+        let mut set = Self::new();
+        for item in items {
+            set.insert(item);
+        }
+        set
+    }
+}
+
+/// Inline storage for the 0, 1, or 2 versions an op makes (avoids a heap `Vec` per op).
+#[derive(Clone, Copy, Debug)]
+enum Made {
+    Empty,
+    One(VersionId),
+    Two(VersionId, VersionId),
+}
+
+impl Made {
+    fn push(&mut self, id: VersionId) {
+        *self = match *self {
+            Self::Empty => Self::One(id),
+            Self::One(a) => Self::Two(a, id),
+            Self::Two(_, _) => panic!("an op makes at most two versions"),
+        };
+    }
+
+    fn last(&self) -> Option<&VersionId> {
+        match self {
+            Self::Empty => None,
+            Self::One(a) | Self::Two(_, a) => Some(a),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &VersionId> {
+        let (a, b) = match self {
+            Self::Empty => (None, None),
+            Self::One(a) => (Some(a), None),
+            Self::Two(a, b) => (Some(a), Some(b)),
+        };
+        a.into_iter().chain(b)
+    }
+}
 
 /// What one path held at some point: content, or a deletion.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +223,7 @@ pub struct Version {
     /// parents instead.
     pub order: (u64, DeviceId),
     /// The ops that made this version. One, unless several devices did the same merge.
-    pub ops: BTreeSet<OpId>,
+    pub ops: TinySet<OpId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -152,7 +328,7 @@ pub struct FolderState {
     pub(crate) paths: BTreeMap<RelPath, PathState>,
     /// The ops that build on each version, also those that do not count. Only for retention, which
     /// each device decides for itself (spec §4.8).
-    replaced_by: BTreeMap<VersionId, BTreeSet<OpId>>,
+    replaced_by: BTreeMap<VersionId, TinySet<OpId>>,
     /// The content that the owner purged, without the executable bit, with the ops that did it.
     purged: BTreeMap<Content, BTreeSet<OpId>>,
     /// The ops that do not count, since their device could no longer write.
@@ -167,6 +343,8 @@ pub struct FolderState {
     crowded: BTreeSet<DeviceId>,
     /// Whether more of them can be taken now.
     has_changed: bool,
+    /// Lazily computed and incrementally maintained projection of `paths`.
+    pub(crate) tree_cache: OnceCell<TreeCache>,
 }
 
 /// Later ops of a writer that were dropped.
@@ -185,7 +363,7 @@ struct KnownOp {
     sig: [u8; 64],
     /// The versions it made, in the order of [`OpKind::results`]. For a purge, which makes none,
     /// the version whose content it purged.
-    made: Vec<VersionId>,
+    made: Made,
 }
 
 #[derive(Default)]
@@ -197,9 +375,9 @@ struct Log {
 
 #[derive(Default)]
 pub(crate) struct PathState {
-    versions: BTreeSet<VersionId>,
+    versions: TinySet<VersionId>,
     /// The versions that count and that no version that counts builds on.
-    pub(crate) heads: BTreeSet<VersionId>,
+    pub(crate) heads: TinySet<VersionId>,
 }
 
 /// An op that is fine on its own.
@@ -240,6 +418,7 @@ impl FolderState {
             dropped: BTreeMap::new(),
             crowded: BTreeSet::new(),
             has_changed: false,
+            tree_cache: OnceCell::new(),
         }
     }
 
@@ -279,6 +458,7 @@ impl FolderState {
         let in_time: Vec<_> = late.map(|(id, _)| *id).collect();
         ready.extend(in_time.iter().filter_map(|id| self.take(id)));
         self.apply_all(ready, &mut changes);
+        self.update_tree_cache(&changes.paths);
         self.has_changed = true;
         changes
     }
@@ -352,6 +532,7 @@ impl FolderState {
         }
         let mut changes = Changes::default();
         self.apply_all(VecDeque::from([pending]), &mut changes);
+        self.update_tree_cache(&changes.paths);
         self.has_changed |= self.held() < held;
         match reason {
             Some(reason) if changes.ops.is_empty() => Admit::Held(reason),
@@ -760,9 +941,14 @@ impl FolderState {
             .results()
             .map(|(path, content)| self.version_after(id, &op, path, content))
             .collect();
-        let mut made: Vec<_> = versions.iter().map(|version| version.id).collect();
+        let mut made = Made::Empty;
+        for version in &versions {
+            made.push(version.id);
+        }
         if let OpKind::Purge { path, of, content } = &op.kind {
-            made.extend(self.made_at(*of, path));
+            if let Some(version) = self.made_at(*of, path) {
+                made.push(version);
+            }
             let ops = self.purged.entry(blobs(content)).or_default();
             ops.insert(id);
         }
@@ -809,7 +995,7 @@ impl FolderState {
             depth: 1 + depths.max().unwrap_or(0),
             order,
             parents,
-            ops: BTreeSet::new(),
+            ops: TinySet::new(),
         }
     }
 
@@ -823,7 +1009,7 @@ impl FolderState {
     /// The version that an op made at `path`, if it changed that path.
     fn made_at(&self, op: OpId, path: &RelPath) -> Option<VersionId> {
         let KnownOp { op, made, .. } = &self.ops[&op];
-        let mut made = op.kind.results().zip(made);
+        let mut made = op.kind.results().zip(made.iter());
         made.find_map(|((changed, _), version)| (changed == path).then_some(*version))
     }
 
@@ -876,7 +1062,7 @@ impl FolderState {
         let mut versions: Vec<_> = state.versions.iter().map(|id| &self.versions[id]).collect();
         // Children before parents.
         versions.sort_by_key(|version| Reverse(version.depth));
-        let (mut heads, mut covered) = (BTreeSet::new(), BTreeSet::<VersionId>::new());
+        let (mut heads, mut covered) = (TinySet::new(), BTreeSet::<VersionId>::new());
         for version in versions {
             let (counts, is_covered) = (self.counts(&version.id), covered.contains(&version.id));
             if counts && !is_covered {
@@ -1214,7 +1400,7 @@ impl FolderState {
             ops,
             &self.void,
             heads,
-            self.tree(),
+            self.tree_ref(),
         );
         Hash::of_record("mylla 2026-12-14 state", &encode(&record))
     }

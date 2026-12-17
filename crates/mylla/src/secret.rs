@@ -85,9 +85,47 @@ pub fn mask(text: &str) -> String {
     out
 }
 
+/// Lookup table of ASCII bytes that can start any secret shape, so non-matching bytes are skipped
+/// without checking every prefix.
+const START_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < PREFIXES.len() {
+        table[PREFIXES[i].as_bytes()[0] as usize] = true;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < FIXED.len() {
+        table[FIXED[i].0.as_bytes()[0] as usize] = true;
+        i += 1;
+    }
+    table[GOOGLE.as_bytes()[0] as usize] = true;
+    let mut i = 0;
+    while i < DB_SCHEMES.len() {
+        table[DB_SCHEMES[i].as_bytes()[0] as usize] = true;
+        i += 1;
+    }
+    table[PEM_BEGIN.as_bytes()[0] as usize] = true;
+    table
+};
+
 /// The first secret that starts at or after byte `from`: its range and its shape.
 fn next(text: &str, from: usize) -> Option<(usize, usize, &'static str)> {
-    (from..text.len()).find_map(|i| match_at(text, i).map(|(len, shape)| (i, i + len, shape)))
+    let bytes = text.as_bytes();
+    for i in from..bytes.len() {
+        let first = bytes[i];
+        if !START_BYTES[first as usize] {
+            continue;
+        }
+        // Only PEM headers may start immediately after an alphanumeric byte.
+        if first != b'-' && i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        if let Some((len, shape)) = match_at(text, i) {
+            return Some((i, i + len, shape));
+        }
+    }
+    None
 }
 
 /// The length and shape of the secret that starts at byte `i`, if one does. Every shape starts with
@@ -95,56 +133,66 @@ fn next(text: &str, from: usize) -> Option<(usize, usize, &'static str)> {
 fn match_at(text: &str, i: usize) -> Option<(usize, &'static str)> {
     let bytes = text.as_bytes();
     let rest = &bytes[i..];
+    let first = rest[0];
+    if first == b'-' {
+        let after = rest.strip_prefix(PEM_BEGIN.as_bytes())?;
+        // Only as far as a label can go, so that many headers without labels cost no more than
+        // their length.
+        let near = &after[..after.len().min(PEM_MAX_LABEL + PEM_DASHES.len())];
+        let closing = find(near, PEM_DASHES.as_bytes()).filter(|at| *at <= PEM_MAX_LABEL)?;
+        let label = &after[..closing];
+        if !label.ends_with(b"PRIVATE KEY")
+            || !label.iter().all(|b| is_upper_or_digit(b) || *b == b' ')
+        {
+            return None;
+        }
+        // The block runs to its footer, or to the end of the text when there is none.
+        let header_end = PEM_BEGIN.len() + closing + PEM_DASHES.len();
+        let mut footer = b"-----END ".to_vec();
+        footer.extend_from_slice(label);
+        footer.extend_from_slice(PEM_DASHES.as_bytes());
+        return match find(&rest[header_end..], &footer) {
+            Some(at) => Some((header_end + at + footer.len(), PEM_SHAPE)),
+            None => Some((rest.len(), PEM_SHAPE)),
+        };
+    }
     if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() {
         for prefix in PREFIXES {
-            if let Some(tail) = rest.strip_prefix(prefix.as_bytes()) {
+            if prefix.as_bytes()[0] == first
+                && let Some(tail) = rest.strip_prefix(prefix.as_bytes())
+            {
                 let run = token_run(tail);
                 if run >= MIN_TOKEN_TAIL {
                     return Some((prefix.len() + run, prefix));
                 }
             }
         }
-        for (prefix, shape) in FIXED {
-            if let Some(tail) = rest.strip_prefix(prefix.as_bytes())
-                && tail.len() >= FIXED_TAIL
-                && tail[..FIXED_TAIL].iter().all(is_upper_or_digit)
-            {
-                return Some((prefix.len() + FIXED_TAIL, shape));
+        if first == b'A' {
+            for (prefix, shape) in FIXED {
+                if let Some(tail) = rest.strip_prefix(prefix.as_bytes())
+                    && tail.len() >= FIXED_TAIL
+                    && tail[..FIXED_TAIL].iter().all(is_upper_or_digit)
+                {
+                    return Some((prefix.len() + FIXED_TAIL, shape));
+                }
             }
-        }
-        if let Some(tail) = rest.strip_prefix(GOOGLE.as_bytes()) {
-            let run = token_run(tail);
-            if run >= GOOGLE_TAIL {
-                return Some((GOOGLE.len() + run, GOOGLE_SHAPE));
+            if let Some(tail) = rest.strip_prefix(GOOGLE.as_bytes()) {
+                let run = token_run(tail);
+                if run >= GOOGLE_TAIL {
+                    return Some((GOOGLE.len() + run, GOOGLE_SHAPE));
+                }
             }
         }
         for scheme in DB_SCHEMES {
-            if rest.starts_with(scheme.as_bytes())
+            if scheme.as_bytes()[0] == first
+                && rest.starts_with(scheme.as_bytes())
                 && let Some(end) = db_url_with_password(&text[i..], scheme.len())
             {
                 return Some((end, DB_SHAPE));
             }
         }
     }
-    let after = rest.strip_prefix(PEM_BEGIN.as_bytes())?;
-    // Only as far as a label can go, so that many headers without labels cost no more than their
-    // length.
-    let near = &after[..after.len().min(PEM_MAX_LABEL + PEM_DASHES.len())];
-    let closing = find(near, PEM_DASHES.as_bytes()).filter(|at| *at <= PEM_MAX_LABEL)?;
-    let label = &after[..closing];
-    if !label.ends_with(b"PRIVATE KEY") || !label.iter().all(|b| is_upper_or_digit(b) || *b == b' ')
-    {
-        return None;
-    }
-    // The block runs to its footer, or to the end of the text when there is none.
-    let header_end = PEM_BEGIN.len() + closing + PEM_DASHES.len();
-    let mut footer = b"-----END ".to_vec();
-    footer.extend_from_slice(label);
-    footer.extend_from_slice(PEM_DASHES.as_bytes());
-    match find(&rest[header_end..], &footer) {
-        Some(at) => Some((header_end + at + footer.len(), PEM_SHAPE)),
-        None => Some((rest.len(), PEM_SHAPE)),
-    }
+    None
 }
 
 /// The length of the `scheme://user:pass@host...` at the start of `s`, if it has a password before

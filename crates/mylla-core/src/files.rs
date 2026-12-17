@@ -375,13 +375,22 @@ impl<S: OpStore> Engine<S> {
     /// moved to the name of a held file stays where it was (decision D7). They come once the held
     /// file is saved or deleted.
     pub fn kept_out(&self) -> Vec<RelPath> {
-        let tree = self.state.tree();
-        let stays = self.files.entries.values();
-        let stays = stays.filter(|entry| tree.get(&entry.path) != Some(&entry.versions));
-        let stays = stays.map(|entry| fold(entry.path.as_str())).collect();
-        let out = tree.into_keys();
-        let out = out.filter(|name| !self.files.entries.contains_key(name));
-        out.filter(|name| in_the_way(&stays, name)).collect()
+        let tree = self.state.tree_ref();
+        let stays: BTreeSet<_> = self
+            .files
+            .entries
+            .values()
+            .filter(|entry| tree.get(&entry.path) != Some(&entry.versions))
+            .map(|entry| fold(entry.path.as_str()))
+            .collect();
+        if stays.is_empty() {
+            return Vec::new();
+        }
+        let out = tree.keys();
+        let out = out.filter(|name| !self.files.entries.contains_key(*name));
+        out.filter(|name| in_the_way(&stays, name))
+            .cloned()
+            .collect()
     }
 
     /// Whether a file shows only versions that no longer count, and no version that counts builds
@@ -839,7 +848,7 @@ impl<S: OpStore> Engine<S> {
         skip: impl Fn(&RelPath) -> Option<Skip>,
         mut room: Room,
     ) -> Result<Vec<Step>, S::Error> {
-        let tree = self.state.tree();
+        let tree = self.state.tree_ref();
         let refused = std::mem::take(&mut self.refused);
         let skip = |path: &RelPath| match refused.contains_key(path) {
             true => Some(Skip::Later),
@@ -853,25 +862,34 @@ impl<S: OpStore> Engine<S> {
         let old_names: BTreeSet<_> = old_names.collect();
 
         let (mut change, mut steps) = (FilesChange::default(), Vec::new());
-        for (name, versions) in &tree {
-            let version = self.state.version(&versions[0]).expect("it is in the tree");
-            if skip(name).is_some() || skip_all(&version.path) {
-                continue;
-            }
-            let content = version.content.expect("it is a file");
+        for (name, versions) in tree {
             let before = self.files.entries.get(name);
-            if before.is_some_and(|before| self.is_held(before)) {
+            // When no room remains for new files and this path is not on disk yet, nothing can be
+            // scheduled or updated in `change`, so skip ignore/content lookups completely.
+            if before.is_none() && room.small == 0 && room.large == 0 {
                 continue;
             }
-            // A file that was there before the folder can have the right text and still not be
-            // executable.
+            let version = self.state.version(&versions[0]).expect("it is in the tree");
+            let content = version.content.expect("it is a file");
+            // Fast path: the file on disk already matches both content and exact version list.
             let is_right = before.is_some_and(|before| {
                 let is_exec = before.stamp.exec == content.exec || !self.file_system.keeps_exec;
                 let known = self.content_of(&before.versions);
                 is_exec && known.is_some_and(|known| self.shows(known, content))
             });
+            if let Some(before) = before
+                && is_right
+                && before.versions == *versions
+            {
+                continue;
+            }
+            if skip(name).is_some() || skip_all(&version.path) {
+                continue;
+            }
+            if before.is_some_and(|before| self.is_held(before)) {
+                continue;
+            }
             match before {
-                Some(before) if is_right && before.versions == *versions => {}
                 Some(before) if is_right => {
                     let entry = DiskEntry {
                         versions: versions.clone(),
@@ -881,7 +899,7 @@ impl<S: OpStore> Engine<S> {
                 }
                 _ if !self.has(&content) => {}
                 // The other file has to go first.
-                None if in_the_way(&old_names, name) => {}
+                None if !old_names.is_empty() && in_the_way(&old_names, name) => {}
                 _ if !room.take(content.size) => {}
                 _ => steps.push(Step {
                     path: name.clone(),

@@ -91,6 +91,20 @@ impl Content {
             false => Err(ContentError::BadTree),
         }
     }
+
+    /// If this file fits in a single chunk, returns the exact 33-byte root node of its chunk tree
+    /// (`[0, root...]`), verified against `self.tree`.
+    ///
+    /// Receivers can fetch `self.root` directly in one round trip and synthesize this node locally
+    /// instead of fetching it over the network.
+    pub fn single_chunk_node(&self) -> Option<Bytes> {
+        if self.size == 0 || self.size > MAX_CHUNK as u64 {
+            return None;
+        }
+        let mut node = [0u8; 33];
+        node[1..].copy_from_slice(&self.root.0);
+        (Hash::of(&node) == self.tree).then(|| Bytes::copy_from_slice(&node))
+    }
 }
 
 /// Reads `source` to its end and hands every blob of the file to `sink`: each chunk, in order, and

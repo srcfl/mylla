@@ -1,6 +1,6 @@
 //! File names inside a folder.
 
-use std::borrow::Borrow;
+use std::{borrow::Borrow, sync::Arc};
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
@@ -9,8 +9,14 @@ use unicode_normalization::{UnicodeNormalization, is_nfc};
 ///
 /// Another member chose it, so it is treated as an attack until it has been checked (decision
 /// D12). [`RelPath::parse`] is the only way to make one.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct RelPath(String);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RelPath(Arc<str>);
+
+impl Serialize for RelPath {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
 
 impl RelPath {
     pub const MAX_LEN: usize = 1024;
@@ -22,11 +28,15 @@ impl RelPath {
     pub fn parse(path: &str) -> Result<Self, PathError> {
         let path: String = path.nfc().collect();
         check(&path)?;
-        Ok(Self(path))
+        Ok(Self(Arc::from(path)))
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub(crate) fn clone_arc(&self) -> Arc<str> {
+        Arc::clone(&self.0)
     }
 
     /// Whether this is the file `place`, or is in the directory `place`. All files are in the empty one.
@@ -53,7 +63,7 @@ impl RelPath {
         let room = room(dir).min(Self::MAX_PART_LEN - mark.len() - ext.len());
         let stem = &stem[..stem.floor_char_boundary(room)];
         let slash = if dir.is_empty() { "" } else { "/" };
-        Self(format!("{dir}{slash}{stem}{mark}{ext}"))
+        Self(Arc::from(format!("{dir}{slash}{stem}{mark}{ext}")))
     }
 }
 
@@ -69,7 +79,7 @@ impl<'de> Deserialize<'de> for RelPath {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let path = String::deserialize(deserializer)?;
         check(&path).map_err(D::Error::custom)?;
-        Ok(Self(path))
+        Ok(Self(Arc::from(path)))
     }
 }
 
@@ -223,7 +233,8 @@ mod tests {
         assert_eq!(RelPath::parse(decomposed).unwrap().as_str(), composed);
 
         let decode = |path: &str| {
-            postcard::from_bytes::<RelPath>(&postcard::to_stdvec(path).unwrap()).map(|p| p.0)
+            postcard::from_bytes::<RelPath>(&postcard::to_stdvec(path).unwrap())
+                .map(|p| p.as_str().to_owned())
         };
         assert_eq!(decode(composed).unwrap(), composed);
         assert!(decode(decomposed).is_err());
@@ -232,7 +243,13 @@ mod tests {
 
     #[test]
     fn marks_go_before_the_extension() {
-        let marked = |path: &str| RelPath::parse(path).unwrap().with_mark(".conflict-x").0;
+        let marked = |path: &str| {
+            RelPath::parse(path)
+                .unwrap()
+                .with_mark(".conflict-x")
+                .as_str()
+                .to_owned()
+        };
         assert_eq!(marked("notes.md"), "notes.conflict-x.md");
         assert_eq!(marked("a.b/notes.tar.gz"), "a.b/notes.tar.conflict-x.gz");
         assert_eq!(marked("a.b/Makefile"), "a.b/Makefile.conflict-x");

@@ -422,6 +422,15 @@ async fn fetch_in_windows<T>(
     sources: impl Fn(&T) -> Vec<Arc<dyn Source>>,
     window: usize,
 ) -> Result<Fetched> {
+    // Fast path for single-chunk files (up to MAX_CHUNK = 256 KiB): the chunk id is `content.root`
+    // and its 33-byte tree node is cryptographically fixed by `content.tree`, saving one full
+    // network round trip per small file over WAN while remaining 100% compatible with `mylla/1`.
+    if let Some(node) = content.single_chunk_node() {
+        return fetch_single_chunk(
+            store, coming, content, node, repair, priority, &mut ready, &sources,
+        )
+        .await;
+    }
     let (mut walk, mut result) = (Walk::new(content)?, Fetched::Nothing);
     let mut since = store.gc().map(Gc::epoch);
     loop {
@@ -452,6 +461,55 @@ async fn fetch_in_windows<T>(
         }
         // All nodes of the window have come.
         walk.resume();
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "matches fetch_in_windows")]
+async fn fetch_single_chunk<T>(
+    store: &dyn ContentStore,
+    coming: &Coming,
+    content: &Content,
+    node: Bytes,
+    repair: bool,
+    priority: Priority,
+    ready: &mut watch::Receiver<T>,
+    sources: &impl Fn(&T) -> Vec<Arc<dyn Source>>,
+) -> Result<Fetched> {
+    let mut since = store.gc().map(Gc::epoch);
+    let part = Part::Chunk(content.root);
+    loop {
+        let root_here = match repair {
+            true => is_here(store, content.root, part.max_len()).await?,
+            false => store.has(content.root).await?,
+        };
+        if !root_here {
+            let rest = get_blobs(store, coming, &[part], priority, ready, sources).await?;
+            if !rest.is_empty() {
+                return Ok(Fetched::Nothing);
+            }
+        } else if let Some(gc) = store.gc() {
+            gc.fetched(content.root);
+        }
+        let tree_here = match repair {
+            true => is_here(store, content.tree, node.len() as u64).await?,
+            false => store.has(content.tree).await?,
+        };
+        if !tree_here {
+            store.receive(node.clone()).await?;
+        } else if let Some(gc) = store.gc() {
+            gc.fetched(content.tree);
+        }
+        if !root_here || !tree_here {
+            store.flush().await?;
+        }
+        match (store.gc(), since) {
+            (Some(gc), Some(then)) if !gc.is_quiet_since(then) => {
+                gc.settled().await;
+                since = Some(gc.epoch());
+                continue;
+            }
+            _ => return Ok(Fetched::All),
+        }
     }
 }
 

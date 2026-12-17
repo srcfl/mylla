@@ -78,6 +78,8 @@ pub struct IrohStore {
     shared: Arc<Shared>,
     /// One collection at a time.
     collecting: tokio::sync::Mutex<()>,
+    /// Cached byte size of `dir`, incremented on new blobs and cleared after GC or repairs.
+    size_cache: Mutex<Option<u64>>,
 }
 
 impl IrohStore {
@@ -107,6 +109,7 @@ impl IrohStore {
             gc: Gc::default(),
             shared,
             collecting: tokio::sync::Mutex::default(),
+            size_cache: Mutex::new(None),
         })
     }
 
@@ -219,6 +222,11 @@ impl ContentStore for IrohStore {
             .map_err(backend)?;
         if found.is_err() {
             self.wait_for_repair(id, len).await?;
+            *lock(&self.size_cache) = None;
+        } else if matches!(found, Ok(None))
+            && let Some(cached) = lock(&self.size_cache).as_mut()
+        {
+            *cached = cached.saturating_add(len);
         }
         Ok(id)
     }
@@ -244,10 +252,15 @@ impl ContentStore for IrohStore {
     }
 
     async fn size(&self) -> Result<u64> {
+        if let Some(cached) = *lock(&self.size_cache) {
+            return Ok(cached);
+        }
         let dir = self.dir.clone();
-        Ok(spawn_blocking(move || disk_usage(&dir))
+        let size = spawn_blocking(move || disk_usage(&dir))
             .await
-            .map_err(io::Error::from)??)
+            .map_err(io::Error::from)??;
+        *lock(&self.size_cache) = Some(size);
+        Ok(size)
     }
 
     async fn disk(&self) -> Result<Option<Disk>> {
@@ -309,6 +322,7 @@ impl ContentStore for IrohStore {
             // If it gives up, or is dropped, the deletion may go on, and `put` sees to that.
             let swept = timeout(SWEEP, swept).await;
             drop(collection);
+            *lock(&self.size_cache) = None;
             return match swept {
                 Ok(Ok(())) => Ok(()),
                 _ => Err(StoreError::Collect("the deletion did not end")),
