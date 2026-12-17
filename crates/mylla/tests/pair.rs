@@ -1064,6 +1064,83 @@ async fn a_device_that_stops_while_asked_is_not_bound_through_a_channel() {
     two.close().await;
 }
 
+/// A Myllra channel where the new device's post of its hello is in the channel, but the send never
+/// returns, as when a busy machine runs the call again only later.
+struct HelloOut(Channel);
+
+/// What the new device sends before its hello: its half of the key, and that it has the key.
+const BEFORE_HELLO: usize = 2;
+
+#[async_trait::async_trait]
+impl Rendezvous for HelloOut {
+    async fn meet(&self, nameplate: u16, side: Side) -> Result<Box<dyn Pipe>, MeetError> {
+        let pipe = self.0.meet(nameplate, side).await?;
+        Ok(match side {
+            Side::New => Box::new(HeldPipe { pipe, sent: 0 }),
+            Side::Member => pipe,
+        })
+    }
+}
+
+struct HeldPipe {
+    pipe: Box<dyn Pipe>,
+    sent: usize,
+}
+
+#[async_trait::async_trait]
+impl Pipe for HeldPipe {
+    async fn send(&mut self, message: Vec<u8>) -> Result<(), MeetError> {
+        self.pipe.send(message).await?;
+        self.sent += 1;
+        if self.sent == BEFORE_HELLO + 1 {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+
+    async fn recv(&mut self) -> Result<Vec<u8>, MeetError> {
+        self.pipe.recv().await
+    }
+
+    fn via(&self) -> String {
+        self.pipe.via()
+    }
+}
+
+/// The caller goes away (Ctrl-C) once the hello is out, but before the call goes on after sending
+/// it: the member may ask the person already. The device still says that it did not join.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_stops_right_after_its_hello_is_not_bound() {
+    let channels = tempdir();
+    let one = Device::start_in("alice-claude", channels.path()).await;
+    let me = Identity {
+        agent: "alice-codex".into(),
+        person: "alice".into(),
+    };
+    let myllra = Arc::new(Local::new(channels.path(), me).unwrap());
+    let channel = Channel::new(myllra, "own-alice".into(), Duration::from_millis(20));
+    let held = Arc::new(HelloOut(channel));
+    let two = Device::start_meeting("alice-codex", "alice", held, "").await;
+    one.share().await;
+    one.sign_in("laptop").await;
+    let plain = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    let offer = one.client.pair_offer(&plain).await.unwrap();
+    let (client, request) = (two.client.clone(), accept(&offer.code, Some(&two.files)));
+    let stopped = tokio::spawn(async move { client.pair_accept(&request).await });
+    next_until(&one.client, &offer.offer, "asking").await;
+    stopped.abort();
+    let _ = stopped.await;
+    one.client.pair_answer(&offer.offer, true).await.unwrap();
+    let why = failed(&one.client, &offer.offer).await;
+    assert!(why.contains("stopped"), "{why}");
+    assert_eq!(one.members().await.len(), 1);
+    one.close().await;
+    two.close().await;
+}
+
 /// A device that joined with a ticket, and whose binding the others have not read, does not know
 /// whose devices it may invite: its invitations would wait, so it offers no code.
 #[tokio::test(flavor = "multi_thread")]

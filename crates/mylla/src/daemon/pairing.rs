@@ -694,8 +694,15 @@ impl Daemon {
             &me.person,
             &machine_name(),
         );
-        session.send(&Join::Hello(hello)).await?;
+        // Owed before the hello is sent: once the hello is out, the member may ask the person at
+        // once, before this call goes on, and if the caller goes away then, the member is told
+        // too. A hello that is cut off and the word after it leave the member without a hello it
+        // can read, and the session's nonces are never used twice.
         let mut owed = Owed::new(self, session);
+        if let Err(error) = owed.session().send(&Join::Hello(hello)).await {
+            owed.forget();
+            return Err(error.into());
+        }
         let answer = select! {
             answer = timeout(ANSWER + ANSWER_WAY, owed.session().recv::<Answer>()) => answer,
             () = self.0.cancel.cancelled() => return Err(stopped()),
