@@ -1962,8 +1962,13 @@ mod limits {
 /// Spec §4.2. The other device answers nothing for a moment, so all that we have for it waits here.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_matters_most_is_sent_first() {
-    const LEN: usize = 2_000_000;
+    // The sender holds at most 10 MB that we have not acknowledged (noq's default send window).
+    // All five blobs and the ops have to fit in it: if they do not, which stream waits for room
+    // depends on when its task wrote, not on its priority. With five blobs of 2 MB, this failed
+    // now and then.
+    const LEN: usize = 1_500_000;
     const OPS: usize = 1000;
+    const _: () = assert!(5 * LEN <= 7_500_000);
     let a = Device::new(0, &[0, 7]).await;
     for i in 0..OPS {
         let at = format!("{}/{i}", "long".repeat(50));
