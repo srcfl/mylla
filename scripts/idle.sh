@@ -44,6 +44,15 @@ run() {
         "$mylla" --home "$dir/$name" "$@"
 }
 
+# Like `run`, but replaces the subshell so `$!` is the daemon itself on shells such as dash.
+start() {
+    name=$1
+    shift
+    exec env -u MYLLRA_URL -u MYLLRA_TOKEN -u MYLLRA_KEY -u MYLLRA_AGENT -u MYLLA_HOME \
+        HOME="$dir/$name-env" XDG_CONFIG_HOME="$dir/$name-env" XDG_DATA_HOME="$dir/$name-env" \
+        "$mylla" --home "$dir/$name" "$@"
+}
+
 # Waits up to 30 minutes for a command to succeed: a join of many files takes a while.
 until_ok() {
     what=$1
@@ -99,9 +108,9 @@ listen = "127.0.0.1:0"
 myllra = "file://$dir/channels"
 EOF
 done
-run alice daemon 2>"$dir/alice.log" &
+start alice daemon 2>"$dir/alice.log" &
 alice=$!
-run bob daemon 2>"$dir/bob.log" &
+start bob daemon 2>"$dir/bob.log" &
 bob=$!
 pids="$alice $bob"
 until_ok "alice's daemon answers" run alice status
