@@ -1,0 +1,74 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "AGPL-3.0-only"
+repository = "https://github.com/srcfl/mylla"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Pinned to the versions that docs/PLAN.md §3 picked. Take a new crate's version from there.
+[workspace.dependencies]
+mylla-core = { path = "crates/mylla-core" }
+
+anyhow = "=1.0.105"
+async-trait = "=0.1.92"
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+blake3 = "=1.8.9"
+bytes = { version = "=1.12.2", features = ["serde"] }
+# Its table of letter cases, and the tables of unicode-normalization, are part of the protocol.
+caseless = "=0.2.2"
+clap = { version = "=4.6.10", features = ["derive", "env"] }
+data-encoding = "=2.11.1"
+ed25519-dalek = "=3.0.0"
+fastcdc = "=5.0.0"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+ignore = "=0.4.35"
+iroh = "=1.7.0"
+iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
+# Pairing on the local network: a throwaway endpoint, found by mDNS (PLAN 6.1).
+iroh-mdns-address-lookup = "=0.6.1"
+notify = "=9.0.0"
+postcard = { version = "=1.2.0", features = ["use-std"] }
+proptest = "=1.12.0"
+rand = "=0.10.5"
+# AEAD for pairing, and SHA-256 and the signature checks of passkey certificates. The same `ring`
+# that iroh uses, so nothing more is built.
+ring = "=0.17.14"
+# The database of iroh-blobs. Tests change its record of a crash.
+redb = "=4.6.0"
+# The Myllra API, and the local API over its socket. TLS with the crypto that iroh uses, so that
+# aws-lc is not built.
+reqwest = { version = "=0.13.5", default-features = false, features = ["form", "json", "query", "rustls-no-provider"] }
+rmcp = { version = "=3.13.0", default-features = false, features = ["server", "transport-io"] }
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+rustix = { version = "=1.1.6", features = ["fs", "system"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+# How it compares lines is part of the protocol: all peers have to merge alike.
+similar = "=3.3.0"
+# Pairing with a short code, as magic-wormhole does (docs/PRIOR-ART.md).
+spake2 = "=0.4.0"
+tempfile = "=3.27.0"
+thiserror = "=2.0.21"
+tokio = "=1.54.2"
+tokio-stream = { version = "=0.1.19", features = ["sync"] }
+tokio-util = "=0.7.20"
+toml = "=1.2.3"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
+unicode-normalization = "=0.1.26"
+# Passkeys: registration and sign-in. Certificates have a verifier of their own (identity/cert.rs).
+webauthn-rs = { version = "=0.6.3", default-features = false }
+# A passkey in software, for tests only.
+webauthn-authenticator-rs = { version = "=0.6.3", features = ["softpasskey"] }
+
+# Chunking and hashing are far too slow without optimisation, also in tests.
+[profile.dev.package."*"]
+opt-level = 2
