@@ -13,11 +13,11 @@ The work stopped here on purpose, to go on on a larger machine. Remove this file
 
 Every gate passes: fmt, clippy, `cargo test`, T3 (2,000 seeds) and T4 (50 rounds of kill -9), see `docs/SIM.md`. Every CI job passes, macOS included, and the release dry run.
 
-## What blocks the tag
+## What blocked the tag, all done
 
 1. **Fredrik decided both things on 2026-12-17:** he accepts Q11 and §7 for the first release (`docs/OPEN-QUESTIONS.md`).
-2. **A last release review finds no major problems.**
-3. **The PR #1 description is up to date.** A new one is drafted; the release notes are in `docs/releases/v0.1.0.md`.
+2. **The last release review is done.** The review of the whole branch on 2026-12-17 found two major problems, fixed in 08b1e0d (a device whose hello seemed to fail was bound after 60 s) and 0d4c327 (two ceremonies at once could find the passkey page's port taken). A review of those fixes found no important problems.
+3. **The PR #1 description is up to date** (2026-12-17). The release notes are in `docs/releases/v0.1.0.md`.
 
 ## How to go on
 
@@ -30,6 +30,4 @@ Every gate passes: fmt, clippy, `cargo test`, T3 (2,000 seeds) and T4 (50 rounds
 
 Then:
 
-1. Run one more review of the whole branch.
-2. Update PR #1.
-3. Once the decisions above are given and CI is green, merge PR #1, tag `v0.1.0` on `main`, and let `release.yml` publish the binaries.
+1. Remove this file. Once CI is green, merge PR #1, tag `v0.1.0` on `main`, and let `release.yml` publish the binaries.
