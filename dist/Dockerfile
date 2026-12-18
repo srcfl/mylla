@@ -1,4 +1,6 @@
-# Always-on Mylla seed node + zero-knowledge `mylla send` HTTP gateway.
+# A Mylla seed: a device of your own that is always on. It keeps your folders, and answers the
+# `mylla send` links that you make on it. It can read what it keeps, so run it where you trust the
+# machine. For the relay that devices meet at, which keeps nothing, see dist/vps.
 #
 # Build:
 #   docker build -f dist/Dockerfile -t mylla-seed .

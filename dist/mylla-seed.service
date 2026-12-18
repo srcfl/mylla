@@ -1,5 +1,5 @@
 [Unit]
-Description=Mylla always-on seed node and encrypted share gateway
+Description=Mylla seed: keeps your folders while your other devices are off
 After=network-online.target
 Wants=network-online.target
 

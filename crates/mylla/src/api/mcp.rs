@@ -316,7 +316,7 @@ fn tools() -> Vec<Tool> {
                     "folder": folder,
                     "path": path,
                     "note": {"type": "string", "description": "Optional encrypted note shown to the recipient."},
-                    "expires_secs": {"type": "integer", "description": "Lifetime in seconds (default 86400; 0 for no expiry, but a share relay takes at most 30 days)."},
+                    "expires_secs": {"type": "integer", "description": "Lifetime in seconds (default 86400; 0 for no expiry)."},
                     "max_downloads": {"type": "integer", "description": "Optional maximum number of downloads."},
                 }),
                 &["path"],

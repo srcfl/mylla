@@ -197,7 +197,6 @@
   let detail = null;         // {path, mode: 'content' | 'diff' | 'blame', base}
   let activity = [];
   let sends = [];
-  let relayError = null;
 
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -449,7 +448,6 @@
   }
 
   function shareState(s) {
-    if (s.revoke_pending) return '<span class="pill warn">not revoked yet</span><div class="muted">The relay has not deleted it, so the link still works. Mylla keeps trying.</div>';
     if (s.revoked) return '<span class="pill bad">revoked</span>';
     if (s.max_downloads != null && s.downloads >= s.max_downloads) return '<span class="pill warn">used up</span>';
     return s.expired ? '<span class="pill warn">expired</span>' : '<span class="pill ok">active</span>';
@@ -463,7 +461,7 @@
     const rows = sends.map((s) => {
       const isActive = !s.revoked && !s.expired;
       const copyBtn = isActive ? `<button type="button" class="btn" data-act="copy" data-url="${esc(s.url)}" data-key="copy ${esc(s.id)}">Copy Link</button>` : '';
-      const revoke = isActive || s.revoke_pending ? `<button type="button" class="btn danger" data-act="revoke" data-id="${esc(s.id)}" data-key="revoke ${esc(s.id)}">${s.revoke_pending ? 'Try again' : 'Revoke'}</button>` : '';
+      const revoke = isActive ? `<button type="button" class="btn danger" data-act="revoke" data-id="${esc(s.id)}" data-key="revoke ${esc(s.id)}">Revoke</button>` : '';
       return `<tr>
         <td><b>${esc(s.name)}</b><div class="muted">${fmtSize(s.size)}${s.note ? ' · ' + esc(s.note) : ''}</div></td>
         <td>${esc(fmtTime(s.created_ms))}</td>
@@ -473,8 +471,7 @@
         <td><span class="btns">${copyBtn}${revoke}</span></td>
       </tr>`;
     }).join('');
-    const error = relayError ? `<div class="notice">The share relay did not answer, so the number of downloads may be old: ${esc(relayError)}</div>` : '';
-    setHtml($('content'), `${error}<div class="card"><table><thead><tr><th>File</th><th>Created</th><th>Expires</th><th>Downloads</th><th>State</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+    setHtml($('content'), `<div class="card"><table><thead><tr><th>File</th><th>Created</th><th>Expires</th><th>Downloads</th><th>State</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>`);
   }
 
   function drawActivity() {
@@ -536,7 +533,7 @@
             <div class="entry-head"><b>Encrypted link</b><button type="button" class="btn" data-act="copy" data-url="${esc(r.url)}">Copy Link</button></div>
             <code class="url">${esc(r.url)}</code>
             <div class="muted">Expires ${esc(fmtTime(r.expires_ms))}. Revoke it under Encrypted Shares.</div>
-            ${r.local_only ? '<div><b>It works on this computer only, while Mylla runs.</b> For a link that others can open, set <code>share_relay</code> in config.toml.</div>' : ''}
+            ${r.local_only ? '<div><b>It works on this computer only, while Mylla runs.</b> Others can open it once <code>share_public_url</code> in config.toml leads to this computer.</div>' : ''}
           </div>`;
         }
         await loadSends();
@@ -548,10 +545,9 @@
     },
     async revoke(b) {
       const s = sends.find((x) => x.id === b.dataset.id);
-      if (!s.revoke_pending && !await ask('Revoke this link?', `Nobody can download ${s.name} with it any more. This cannot be undone.`, 'Revoke')) return;
-      const r = await api('/api/send/revoke', { id: s.id });
-      if (r.pending) toast(`Not revoked yet: the link to ${s.name} works until the relay has deleted it. Mylla keeps trying. (${r.pending})`, true);
-      else toast('Revoked the link to ' + s.name);
+      if (!await ask('Revoke this link?', `Nobody can download ${s.name} with it any more. This cannot be undone.`, 'Revoke')) return;
+      await api('/api/send/revoke', { id: s.id });
+      toast('Revoked the link to ' + s.name);
       await loadSends();
       await draw();
     },
@@ -600,10 +596,7 @@
     if (before !== undefined && before !== st.folders.map((f) => f.id).join()) connect();
   }
   async function loadSends() {
-    // Only who looks at the shares waits for the relay.
-    const r = await api('/api/sends' + (activeView === 'shares' ? '?relay=true' : ''));
-    sends = r.shares;
-    relayError = r.relay_error ?? null;
+    sends = (await api('/api/sends')).shares;
   }
   async function refresh() {
     try {
@@ -644,7 +637,7 @@
     };
   }
 
-  // Who is connected, and the downloads on a relay, change without an event.
+  // Who is connected, and the downloads of a link, change without an event.
   setInterval(() => {
     if (!document.hidden && stream?.readyState === EventSource.OPEN) refresh();
   }, 15000);

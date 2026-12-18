@@ -1,54 +1,39 @@
-# Always-on Mylla seed + zero-knowledge share relay for https://mylla.myllra.io
+# The server of Mylla: an iroh relay, for https://mylla.myllra.io. See DEPLOY.md.
 #
-# Quick start on a small VPS (Ubuntu/Debian with Docker):
-#   1. Point DNS A/AAAA record for `mylla.myllra.io` to the VPS IP.
-#   2. Create `.env` next to this file:
-#        MYLLA_DOMAIN=mylla.myllra.io
-#        MYLLA_SHARE_UPLOAD_TOKEN=<output of: openssl rand -hex 32>
-#   3. Run: docker compose up -d --build
-#
-# The VPS stores ONLY opaque AES-256-GCM ciphertext blobs for `mylla send` shares
-# (never keys, filenames, or plaintext) and automatically reaps expired shares every 5 min.
+# Devices that cannot reach each other directly meet here. The relay passes their encrypted traffic
+# on, and keeps no file, encrypted or not: it can write nothing but its own certificate.
+
+name: mylla-relay
 
 services:
-  mylla-seed:
-    build:
-      context: ../..
-      dockerfile: dist/Dockerfile
-    restart: unless-stopped
+  relay:
+    image: n0computer/iroh-relay:v1.7.0@sha256:078355bb51c14833cdf023563767df6e76d72d08f19c47e983c27608b4f229c0
+    command: ["--config-path", "/relay.toml"]
     environment:
-      MYLLA_HOME: /data
-      MYLLA_SHARE_URL: "https://${MYLLA_DOMAIN:-mylla.myllra.io}"
-      MYLLA_SHARE_UPLOAD_TOKEN: "${MYLLA_SHARE_UPLOAD_TOKEN:?set MYLLA_SHARE_UPLOAD_TOKEN in .env}"
-      MYLLA_LOG: "warn,mylla=info"
+      IROH_RELAY_ACCESS_TOKEN: "${MYLLA_RELAY_TOKEN:?set MYLLA_RELAY_TOKEN in .env}"
+    # The relay tells devices which address they come from, so nothing may stand in between.
+    network_mode: host
     volumes:
-      - mylla-data:/data
-    # Optional: expose UDP port for direct QUIC sync connections to this seed node.
-    # ports:
-    #   - "47910:47910/udp"
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:47914/healthz"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-
-  caddy:
-    image: caddy:2-alpine
+      - type: bind
+        source: ./relay.toml
+        target: /relay.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - certs:/certs
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    # It logs errors only. Of those, this much is kept.
+    logging:
+      driver: local
+      options:
+        max-size: 1m
+        max-file: "1"
+        compress: "false"
+    stop_signal: SIGINT
     restart: unless-stopped
-    depends_on:
-      - mylla-seed
-    environment:
-      MYLLA_DOMAIN: "${MYLLA_DOMAIN:-mylla.myllra.io}"
-    ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-      - caddy-config:/config
 
 volumes:
-  mylla-data:
-  caddy-data:
-  caddy-config:
+  certs:

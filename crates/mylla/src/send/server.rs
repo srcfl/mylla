@@ -1,30 +1,26 @@
-//! HTTP gateway serving capability shares (`/s/<id>`, `/s/<id>/mylla.wasm`, `/s/<id>/manifest`,
-//! `/s/<id>/download`, `/s/<id>/blob/<hash>`) and zero-knowledge relay upload endpoints (`/v1/upload/...`) for a
-//! central Mylla VPS (such as `https://mylla.myllra.io`).
+//! HTTP gateway serving this device's own capability shares (`/s/<id>`, `/s/<id>/mylla.wasm`,
+//! `/s/<id>/manifest`, `/s/<id>/download`, `/s/<id>/blob/<hash>`). It takes no files from others.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
-    Json, Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    Router,
+    extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use data_encoding::HEXLOWER;
 use mylla_core::{
     chunk::MAX_CHUNK,
     id::{FolderId, Hash},
 };
-use serde::{Deserialize, Serialize};
-use tokio::{net::TcpListener, task::JoinHandle, time::interval};
+use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::{
     CLIENT_HTML, COUNTS_HEADER, SendError, ShareManager, TICKET_HEADER, WASM_BYTES, crypto, now_ms,
-    relay::{MAX_ENCRYPTED_BLOB, MAX_ENCRYPTED_MANIFEST, RelayStore},
 };
 use crate::store::ContentStore;
 
@@ -55,14 +51,9 @@ const LANDING_HTML: &str = r#"<!doctype html>
   <p><a href="https://github.com/srcfl/mylla">github.com/srcfl/mylla</a></p>
 </div></body></html>"#;
 
-/// Background cleanup interval for expired relayed shares.
-const REAP_INTERVAL: Duration = Duration::from_secs(300);
-
 #[derive(Clone)]
 struct AppState {
     shares: Arc<ShareManager>,
-    relay: Arc<RelayStore>,
-    upload_token: Option<Arc<str>>,
     folder_store: FolderStoreLookup,
 }
 
@@ -70,8 +61,6 @@ struct AppState {
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub shares: Arc<ShareManager>,
-    pub relay: Arc<RelayStore>,
-    pub upload_token: Option<String>,
     pub folder_store: FolderStoreLookup,
 }
 
@@ -79,41 +68,18 @@ pub struct ServerConfig {
 pub struct ShareServer {
     addr: SocketAddr,
     task: JoinHandle<()>,
-    reaper: JoinHandle<()>,
 }
 
 impl ShareServer {
     pub async fn start(config: ServerConfig, stop: CancellationToken) -> std::io::Result<Self> {
         let listener = TcpListener::bind(config.listen).await?;
         let addr = listener.local_addr()?;
-        let relay = Arc::clone(&config.relay);
         let state = AppState {
             shares: config.shares,
-            relay: config.relay,
-            upload_token: config.upload_token.map(Arc::from),
             folder_store: config.folder_store,
         };
         let app = router(state);
         info!(%addr, "share gateway listening");
-
-        let reaper_stop = stop.clone();
-        let reaper = tokio::spawn(async move {
-            let mut tick = interval(REAP_INTERVAL);
-            loop {
-                tokio::select! {
-                    () = reaper_stop.cancelled() => break,
-                    _ = tick.tick() => {
-                        let relay = Arc::clone(&relay);
-                        let removed = tokio::task::spawn_blocking(move || relay.reap_expired())
-                            .await
-                            .unwrap_or(0);
-                        if removed > 0 {
-                            info!(removed, "reaped expired relayed shares");
-                        }
-                    }
-                }
-            }
-        });
 
         let task = tokio::spawn(async move {
             let serve = axum::serve(listener, app).with_graceful_shutdown(async move {
@@ -123,7 +89,7 @@ impl ShareServer {
                 warn!(%error, "share gateway stopped");
             }
         });
-        Ok(Self { addr, task, reaper })
+        Ok(Self { addr, task })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -141,7 +107,6 @@ impl ShareServer {
 
     pub async fn stop(self) {
         let _ = self.task.await;
-        let _ = self.reaper.await;
     }
 }
 
@@ -158,15 +123,6 @@ fn router(state: AppState) -> Router {
             post(start_download).delete(end_download),
         )
         .route("/s/{id}/blob/{hash}", get(blob))
-        .route(
-            "/v1/upload/{id}/blob/{hash}",
-            put(upload_blob).layer(DefaultBodyLimit::max(MAX_ENCRYPTED_BLOB + 1024)),
-        )
-        .route(
-            "/v1/upload/{id}/manifest",
-            put(upload_manifest).layer(DefaultBodyLimit::max(MAX_ENCRYPTED_MANIFEST + 1024)),
-        )
-        .route("/v1/upload/{id}", get(upload_state).delete(delete_upload))
         .with_state(state)
 }
 
@@ -179,133 +135,8 @@ async fn landing() -> Response {
     resp
 }
 
-fn check_upload_auth(headers: &HeaderMap, state: &AppState) -> Result<(), Response> {
-    let Some(expected) = state.upload_token.as_deref() else {
-        return Err((StatusCode::FORBIDDEN, "relay uploads are disabled").into_response());
-    };
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    if provided.len() == expected.len()
-        && provided
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
-    {
-        Ok(())
-    } else {
-        Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response())
-    }
-}
-
-async fn upload_blob(
-    headers: HeaderMap,
-    Path((id, hash_hex)): Path<(String, String)>,
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = check_upload_auth(&headers, &state) {
-        return resp;
-    }
-    if !is_valid_hex(&id, 32) || !is_valid_hex(&hash_hex, 64) {
-        return (StatusCode::BAD_REQUEST, "invalid share id or blob hash").into_response();
-    }
-    let relay = Arc::clone(&state.relay);
-    let res = tokio::task::spawn_blocking(move || relay.put_blob(&id, &hash_hex, &body)).await;
-    match res {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(SendError::QuotaExceeded)) => (
-            StatusCode::INSUFFICIENT_STORAGE,
-            "relay storage quota exceeded",
-        )
-            .into_response(),
-        Ok(Err(SendError::Verify(msg))) => (StatusCode::BAD_REQUEST, msg).into_response(),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "storage error").into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct ManifestQuery {
-    expires_secs: Option<u64>,
-    max_downloads: Option<u64>,
-}
-
-async fn upload_manifest(
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Query(query): Query<ManifestQuery>,
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Response {
-    if let Err(resp) = check_upload_auth(&headers, &state) {
-        return resp;
-    }
-    if !is_valid_hex(&id, 32) {
-        return (StatusCode::BAD_REQUEST, "invalid share id").into_response();
-    }
-    let relay = Arc::clone(&state.relay);
-    let res = tokio::task::spawn_blocking(move || {
-        relay.finalize_manifest(&id, &body, query.expires_secs, query.max_downloads)
-    })
-    .await;
-    match res {
-        Ok(Ok(_)) => StatusCode::CREATED.into_response(),
-        Ok(Err(SendError::Verify(msg))) => (StatusCode::BAD_REQUEST, msg).into_response(),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "storage error").into_response(),
-    }
-}
-
-/// What the sender of a relayed share may know about it.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UploadState {
-    pub downloads: u64,
-}
-
-async fn upload_state(
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    State(state): State<AppState>,
-) -> Response {
-    if let Err(resp) = check_upload_auth(&headers, &state) {
-        return resp;
-    }
-    let meta = match is_valid_hex(&id, 32) {
-        true => state.relay.meta(&id),
-        false => None,
-    };
-    match meta {
-        Some(meta) => Json(UploadState {
-            downloads: meta.downloads,
-        })
-        .into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-async fn delete_upload(
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    State(state): State<AppState>,
-) -> Response {
-    if let Err(resp) = check_upload_auth(&headers, &state) {
-        return resp;
-    }
-    if !is_valid_hex(&id, 32) {
-        return (StatusCode::BAD_REQUEST, "invalid share id").into_response();
-    }
-    let relay = Arc::clone(&state.relay);
-    match tokio::task::spawn_blocking(move || relay.delete(&id)).await {
-        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Ok(false)) => StatusCode::NOT_FOUND.into_response(),
-        _ => (StatusCode::INTERNAL_SERVER_ERROR, "delete failed").into_response(),
-    }
-}
-
 fn has_share(state: &AppState, id: &str) -> bool {
-    state.shares.get(id).is_some_and(|r| !r.revoked) || state.relay.meta(id).is_some()
+    state.shares.get(id).is_some_and(|r| !r.revoked)
 }
 
 async fn page(Path(id): Path<String>, State(state): State<AppState>) -> Response {
@@ -355,7 +186,6 @@ async fn manifest(Path(id): Path<String>, State(state): State<AppState>) -> Resp
     if !is_valid_hex(&id, 32) {
         return (StatusCode::NOT_FOUND, "share not found").into_response();
     }
-    // Check local shares first, then zero-knowledge relayed shares.
     let ct = match state.shares.view(&id) {
         Ok(record) => {
             let Ok(key) = record.key_bytes() else {
@@ -374,13 +204,7 @@ async fn manifest(Path(id): Path<String>, State(state): State<AppState>) -> Resp
         Err(SendError::Gone) => {
             return (StatusCode::GONE, "share expired or exhausted").into_response();
         }
-        Err(SendError::NotFound) => match state.relay.manifest(&id) {
-            Ok(ct) => ct,
-            Err(SendError::Gone) => {
-                return (StatusCode::GONE, "share expired or exhausted").into_response();
-            }
-            Err(_) => return (StatusCode::NOT_FOUND, "not found").into_response(),
-        },
+        Err(SendError::NotFound) => return (StatusCode::NOT_FOUND, "not found").into_response(),
         Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
     };
     let mut resp = ct.into_response();
@@ -400,11 +224,7 @@ async fn start_download(Path(id): Path<String>, State(state): State<AppState>) -
     if !is_valid_hex(&id, 32) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    let started = match state.shares.start_download(&id) {
-        Err(SendError::NotFound) => state.relay.start_download(&id),
-        started => started,
-    };
-    match started {
+    match state.shares.start_download(&id) {
         Ok(ticket) => (
             [(header::CACHE_CONTROL, "no-store")],
             ticket.unwrap_or_default(),
@@ -423,10 +243,7 @@ async fn end_download(
     State(state): State<AppState>,
 ) -> Response {
     if let (true, Some(ticket)) = (is_valid_hex(&id, 32), ticket(&headers)) {
-        let _ = match state.shares.end_download(&id, ticket) {
-            Err(SendError::NotFound) => state.relay.end_download(&id, ticket),
-            ended => ended,
-        };
+        let _ = state.shares.end_download(&id, ticket);
     }
     StatusCode::NO_CONTENT.into_response()
 }
@@ -444,64 +261,58 @@ async fn blob(
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     let ticket = ticket(&headers);
-    // Local share path: verify D10 allowlist and encrypt on the fly.
-    if let Some(record) = state.shares.get(&id) {
-        if record.revoked {
-            return (StatusCode::NOT_FOUND, "not found").into_response();
-        }
-        let now = now_ms();
-        if record.is_expired(now) {
-            return (StatusCode::GONE, "share expired or exhausted").into_response();
-        }
-        let Ok(raw_hash) = HEXLOWER.decode(hash_hex.as_bytes()) else {
-            return (StatusCode::NOT_FOUND, "not found").into_response();
-        };
-        let Ok(arr): Result<[u8; 32], _> = raw_hash.try_into() else {
-            return (StatusCode::NOT_FOUND, "not found").into_response();
-        };
-        let hash = Hash(arr);
-
-        let store: Arc<dyn ContentStore> = match record.folder {
-            Some(folder_id) => match (state.folder_store)(folder_id) {
-                Some(store) => store,
-                None => return (StatusCode::NOT_FOUND, "folder unavailable").into_response(),
-            },
-            None => match state.shares.standalone_store().await {
-                Ok(store) => store,
-                Err(_) => {
-                    return (StatusCode::INTERNAL_SERVER_ERROR, "store error").into_response();
-                }
-            },
-        };
-
-        let Ok(allowed) = state.shares.allowed_blobs(&record, &*store).await else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "tree unavailable").into_response();
-        };
-        if !allowed.contains(&hash) {
-            return (StatusCode::NOT_FOUND, "not found").into_response();
-        }
-        if !record.may_fetch(ticket, now) {
-            return (StatusCode::GONE, "share expired or exhausted").into_response();
-        }
-        let max = MAX_CHUNK as u64;
-        let Ok(Some(plain)) = store.get(hash, max).await else {
-            return (StatusCode::NOT_FOUND, "blob missing").into_response();
-        };
-        let Ok(key) = record.key_bytes() else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "key error").into_response();
-        };
-        let Ok(ct) = crypto::seal(&key, &record.id, &hash_hex, &plain) else {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "encrypt error").into_response();
-        };
-        return encrypted_blob_response(ct, ticket.is_some());
+    // Only the blobs of this share (D10), each encrypted as it is sent.
+    let Some(record) = state.shares.get(&id) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    if record.revoked {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-
-    // Relayed share path: serve pre-encrypted ciphertext directly from `<home>/relay/<id>/blob/`.
-    match state.relay.get_blob(&id, &hash_hex, ticket) {
-        Ok(ct) => encrypted_blob_response(ct, ticket.is_some()),
-        Err(SendError::Gone) => (StatusCode::GONE, "share expired or exhausted").into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+    let now = now_ms();
+    if record.is_expired(now) {
+        return (StatusCode::GONE, "share expired or exhausted").into_response();
     }
+    let Ok(raw_hash) = HEXLOWER.decode(hash_hex.as_bytes()) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let Ok(arr): Result<[u8; 32], _> = raw_hash.try_into() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let hash = Hash(arr);
+
+    let store: Arc<dyn ContentStore> = match record.folder {
+        Some(folder_id) => match (state.folder_store)(folder_id) {
+            Some(store) => store,
+            None => return (StatusCode::NOT_FOUND, "folder unavailable").into_response(),
+        },
+        None => match state.shares.standalone_store().await {
+            Ok(store) => store,
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "store error").into_response();
+            }
+        },
+    };
+
+    let Ok(allowed) = state.shares.allowed_blobs(&record, &*store).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "tree unavailable").into_response();
+    };
+    if !allowed.contains(&hash) {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    if !record.may_fetch(ticket, now) {
+        return (StatusCode::GONE, "share expired or exhausted").into_response();
+    }
+    let max = MAX_CHUNK as u64;
+    let Ok(Some(plain)) = store.get(hash, max).await else {
+        return (StatusCode::NOT_FOUND, "blob missing").into_response();
+    };
+    let Ok(key) = record.key_bytes() else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "key error").into_response();
+    };
+    let Ok(ct) = crypto::seal(&key, &record.id, &hash_hex, &plain) else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "encrypt error").into_response();
+    };
+    encrypted_blob_response(ct, ticket.is_some())
 }
 
 /// What came for a ticket is for nobody else, so no cache on the way may keep it.

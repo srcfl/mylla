@@ -71,12 +71,6 @@ enum Command {
         /// Public base URL printed in `mylla send` links (behind a reverse proxy or tunnel).
         #[arg(long)]
         share_url: Option<String>,
-        /// Remote zero-knowledge share relay URL (e.g. `https://mylla.myllra.io`).
-        #[arg(long)]
-        share_relay: Option<String>,
-        /// Bearer token for `/v1/upload/...` (prefer `MYLLA_SHARE_UPLOAD_TOKEN` env var).
-        #[arg(long, env = "MYLLA_SHARE_UPLOAD_TOKEN")]
-        share_upload_token: Option<String>,
         /// Loopback port for the local Web UI (`mylla ui`).
         #[arg(long)]
         ui_port: Option<u16>,
@@ -219,7 +213,8 @@ enum Command {
         existing: bool,
     },
     /// Creates an end-to-end encrypted browser download link (AES-256-GCM + WASM BLAKE3) for a
-    /// file in a Mylla folder or anywhere on disk.
+    /// file in a Mylla folder or anywhere on disk. The file stays on this device, so the link works
+    /// while the daemon runs.
     Send {
         path: String,
         #[arg(long)]
@@ -227,8 +222,7 @@ enum Command {
         /// Encrypted note shown to the recipient after decryption.
         #[arg(long)]
         note: Option<String>,
-        /// How long the link stays active, such as 30m or 7d; 24h without it. 0 is for no expiry. A
-        /// share relay keeps a link for at most 30 days, so it takes neither 0 nor longer.
+        /// How long the link stays active, such as 30m or 7d; 24h without it. 0 is for no expiry.
         #[arg(long)]
         expires: Option<String>,
         /// Optional maximum number of downloads before the link stops working. Opening the page does
@@ -379,22 +373,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             agent,
             share_listen,
             share_url,
-            share_relay,
-            share_upload_token,
             ui_port,
-        } => {
-            daemon(
-                &home,
-                seed,
-                agent,
-                share_listen,
-                share_url,
-                share_relay,
-                share_upload_token,
-                ui_port,
-            )
-            .await
-        }
+        } => daemon(&home, seed, agent, share_listen, share_url, ui_port).await,
         Command::Send {
             path,
             folder,
@@ -444,8 +424,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 if reply.local_only {
                     text.push_str(
-                        "\nNote: this link works on this computer only, while the daemon runs. For a \
-                         link that others can open, set share_relay in config.toml.\n",
+                        "\nNote: this link works on this computer only, while the daemon runs. Others \
+                         can open it once share_public_url in config.toml leads to this computer.\n",
                     );
                 }
                 if let Some(dir) = &reply.exported_to {
@@ -458,16 +438,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if let Some(id) = revoke {
                 let reply = client()?.revoke_send(&id).await?;
                 let what = format!("{} ({})", short(&reply.id), shown(&reply.name));
-                if let Some(why) = &reply.pending {
-                    if print.json {
-                        print.out(&reply, String::new)?;
-                    }
-                    anyhow::bail!(
-                        "share {what} is not revoked yet: the relay has not deleted it, so the link \
-                         still works. The daemon keeps trying. ({})",
-                        shown(why)
-                    );
-                }
                 return print.out(&reply, || format!("Revoked share {what}.\n"));
             }
             let reply = client()?.sends().await?;
@@ -478,9 +448,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 let mut text = String::new();
                 for s in &reply.shares {
                     let max = s.max_downloads;
-                    let state = if s.revoke_pending {
-                        "not revoked yet"
-                    } else if s.revoked {
+                    let state = if s.revoked {
                         "revoked"
                     } else if max.is_some_and(|max| s.downloads >= max) {
                         "used up"
@@ -502,12 +470,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         let expires = s.expires_ms.map_or("never".to_owned(), time);
                         text.push_str(&format!("  {}\n  expires: {expires}\n", s.url));
                     }
-                }
-                if let Some(why) = &reply.relay_error {
-                    text.push_str(&format!(
-                        "\nThe share relay did not answer, so the number of downloads may be old: {}\n",
-                        shown(why)
-                    ));
                 }
                 text
             })
@@ -1116,15 +1078,12 @@ fn open_browser(url: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments, reason = "CLI daemon options")]
 async fn daemon(
     home: &Path,
     seed: bool,
     agent: Option<String>,
     share_listen: Option<std::net::SocketAddr>,
     share_url: Option<String>,
-    share_relay: Option<String>,
-    share_upload_token: Option<String>,
     ui_port: Option<u16>,
 ) -> anyhow::Result<()> {
     let filter =
@@ -1142,8 +1101,6 @@ async fn daemon(
         agent,
         share_listen,
         share_public_url: share_url,
-        share_relay,
-        share_upload_token,
         ui_port,
         ..Options::default()
     };

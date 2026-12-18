@@ -175,9 +175,9 @@ The bans are in `crates/mylla-core/clippy.toml`: `HashMap` and `HashSet` (random
 State directory: `~/.local/share/mylla/`, mode 0700, unless `--home`, `MYLLA_HOME` or `XDG_DATA_HOME` says otherwise (in that order).
 
 ~~~
-config.toml       optional: agent, person, relay, lookup, listen, myllra, poll_secs, summary_secs,
-                  passkey_port, passkey_rp_id, passkey_link_secs, pair_channel, pair_code_secs,
-                  pair_lan, retention_days
+config.toml       optional: agent, person, relay, relay_token, lookup, listen, myllra, poll_secs,
+                  summary_secs, passkey_port, passkey_rp_id, passkey_link_secs, pair_channel,
+                  pair_code_secs, pair_lan, retention_days
 device.key        0600, one Ed25519 key per daemon and agent pair
 daemon.lock       0600, locked while a daemon runs
 api.sock          0600

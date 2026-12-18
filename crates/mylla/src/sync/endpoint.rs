@@ -1,7 +1,7 @@
 //! The iroh endpoint: the key of this device, and how it is found and reached.
 
 use iroh::{
-    Endpoint, RelayMode, SecretKey,
+    Endpoint, RelayConfig, RelayMode, SecretKey,
     address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver, memory::MemoryLookup},
     endpoint::{PortmapperConfig, QuicTransportConfig, VarInt, presets},
 };
@@ -24,11 +24,6 @@ pub(super) async fn bind(
     known: MemoryLookup,
 ) -> Result<Endpoint, SyncError> {
     let failed = |error: &dyn std::fmt::Display| SyncError::Endpoint(error.to_string());
-    let relay = match &config.relay {
-        Relay::Default => RelayMode::Default,
-        Relay::Off => RelayMode::Disabled,
-        Relay::Url(url) => RelayMode::custom([url.clone()]),
-    };
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(fetch::MAX_STREAMS))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
@@ -44,7 +39,7 @@ pub(super) async fn bind(
                 .map(|alpn| alpn.to_vec())
                 .collect(),
         )
-        .relay_mode(relay)
+        .relay_mode(relay_mode(config))
         .transport_config(transport.build())
         .address_lookup(known);
     builder = match &config.lookup {
@@ -67,4 +62,40 @@ pub(super) async fn bind(
         }
     }
     builder.bind().await.map_err(|error| failed(&error))
+}
+
+fn relay_mode(config: &Config) -> RelayMode {
+    let relay: RelayConfig = match &config.relay {
+        Relay::Default => return RelayMode::Default,
+        Relay::Off => return RelayMode::Disabled,
+        Relay::Url(url) => url.clone().into(),
+    };
+    let relay = match &config.relay_token {
+        Some(token) => relay.with_auth_token(token),
+        None => relay,
+    };
+    RelayMode::Custom(relay.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::RelayUrl;
+
+    use super::*;
+
+    #[test]
+    fn the_token_goes_to_our_own_relay() {
+        let url: RelayUrl = "https://relay.example.com".parse().unwrap();
+        let config = Config {
+            relay: Relay::Url(url.clone()),
+            relay_token: Some("secret".into()),
+            ..Config::default()
+        };
+        let map = relay_mode(&config).relay_map();
+        assert_eq!(map.len(), 1);
+        let relay = map.get(&url).unwrap();
+        assert_eq!(relay.auth_token.as_deref(), Some("secret"));
+        // It also tells a device how others see its address, for a direct connection.
+        assert!(relay.quic.is_some());
+    }
 }

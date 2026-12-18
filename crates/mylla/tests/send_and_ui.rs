@@ -1,7 +1,7 @@
 //! End-to-end integration tests for `mylla send` / `mylla receive` (AES-256-GCM + WASM gateway +
 //! D10 blob isolation + static export) and the token-protected Local Web UI (`mylla ui`).
 
-use std::{fs, net::SocketAddr, path::Path, time::Duration};
+use std::{fs, net::SocketAddr, time::Duration};
 
 use mylla::{
     api::types::{LogEntry, SendRequest, SendsReply, Status},
@@ -141,7 +141,7 @@ async fn send_receive_multi_chunk_enforces_d10_limits_revocation_and_static_expo
     );
 
     // 7. Revocation returns 404 NotFound.
-    let revoked = daemon.revoke_send(&reply.id[..8]).await.unwrap();
+    let revoked = daemon.revoke_send(&reply.id[..8]).unwrap();
     assert!(revoked.revoked);
     let after_revoke = http.get(&base).send().await.unwrap();
     assert_eq!(after_revoke.status(), reqwest::StatusCode::NOT_FOUND);
@@ -231,157 +231,6 @@ async fn local_web_ui_enforces_bearer_token_and_host_header() {
     daemon.close().await;
 }
 
-#[tokio::test]
-async fn laptop_uploads_ciphertext_to_vps_relay_and_recipient_downloads_while_laptop_is_offline() {
-    let dir = TempDir::new().unwrap();
-    let vps_home = dir.path().join("vps");
-    let laptop_home = dir.path().join("laptop");
-    fs::create_dir_all(&vps_home).unwrap();
-    fs::create_dir_all(&laptop_home).unwrap();
-    for home in [&vps_home, &laptop_home] {
-        fs::write(
-            home.join("config.toml"),
-            "agent = \"tester\"\nperson = \"fredrik\"\nrelay = \"off\"\nlookup = \"off\"\nlisten = \"127.0.0.1:0\"\nmyllra = \"off\"\n",
-        )
-        .unwrap();
-    }
-
-    let upload_token = "super-secret-vps-token-123";
-    let vps = Daemon::start(
-        &vps_home,
-        Options {
-            seed: true,
-            share_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-            share_upload_token: Some(upload_token.into()),
-            ..Options::default()
-        },
-    )
-    .await
-    .unwrap();
-    let vps_addr = vps.share_server_addr().await.expect("VPS share server up");
-    let vps_url = format!("http://127.0.0.1:{}", vps_addr.port());
-
-    let http = reqwest::Client::new();
-    // Landing page & healthz work.
-    assert_eq!(
-        http.get(format!("{vps_url}/healthz"))
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap(),
-        "ok"
-    );
-    assert!(
-        http.get(&vps_url)
-            .send()
-            .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap()
-            .contains("Mylla")
-    );
-
-    // Unauthenticated upload to VPS is rejected with 401.
-    let unauth = http
-        .put(format!(
-            "{vps_url}/v1/upload/00000000000000000000000000000001/manifest"
-        ))
-        .body(vec![1, 2, 3])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
-
-    // Laptop daemon configured with share_relay -> VPS.
-    let laptop = Daemon::start(
-        &laptop_home,
-        Options {
-            share_relay: Some(vps_url.clone()),
-            share_upload_token: Some(upload_token.into()),
-            ..Options::default()
-        },
-    )
-    .await
-    .unwrap();
-
-    // Create a 1.2 MiB multi-chunk file with recognizable filename and marker bytes.
-    let src_file = dir.path().join("confidential-budget-2026.bin");
-    let mut payload = vec![0u8; 1_200_000];
-    blake3::Hasher::new().finalize_xof().fill(&mut payload);
-    let marker = b"SUPER-SECRET-PLAINTEXT-MARKER-9999";
-    payload[500..500 + marker.len()].copy_from_slice(marker);
-    fs::write(&src_file, &payload).unwrap();
-
-    let sent = laptop
-        .send_file(SendRequest {
-            path: src_file.display().to_string(),
-            note: Some("Offline relay test".into()),
-            expires_secs: Some(3600),
-            max_downloads: Some(2),
-            ..SendRequest::default()
-        })
-        .await
-        .unwrap();
-    assert!(sent.url.starts_with(&vps_url), "got {}", sent.url);
-
-    // Verify ZERO-KNOWLEDGE on VPS disk: neither filename nor plaintext marker appears anywhere.
-    let relay_dir = vps_home.join("relay").join(&sent.id);
-    assert!(relay_dir.join("manifest").is_file());
-    let man_disk = fs::read(relay_dir.join("manifest")).unwrap();
-    assert!(
-        !man_disk
-            .windows(b"confidential-budget-2026.bin".len())
-            .any(|w| w == b"confidential-budget-2026.bin"),
-        "VPS must never see plaintext filename"
-    );
-    for entry in fs::read_dir(relay_dir.join("blob")).unwrap() {
-        let blob_bytes = fs::read(entry.unwrap().path()).unwrap();
-        assert!(
-            !blob_bytes.windows(marker.len()).any(|w| w == marker),
-            "VPS must never see plaintext file bytes"
-        );
-    }
-
-    // CLOSE THE LAPTOP COMPLETELY! The link must still work from the VPS alone.
-    laptop.close().await;
-    drop(laptop);
-
-    let out_file = dir.path().join("downloaded-while-laptop-offline.bin");
-    let got = download::receive(&sent.url, Some(&out_file)).await.unwrap();
-    assert_eq!(got.name, "confidential-budget-2026.bin");
-    assert_eq!(got.note.as_deref(), Some("Offline relay test"));
-    assert_eq!(fs::read(&out_file).unwrap(), payload);
-
-    // Restart laptop and revoke the share -> must wipe ciphertext off the VPS too!
-    let laptop2 = Daemon::start(
-        &laptop_home,
-        Options {
-            share_relay: Some(vps_url.clone()),
-            share_upload_token: Some(upload_token.into()),
-            ..Options::default()
-        },
-    )
-    .await
-    .unwrap();
-    laptop2.revoke_send(&sent.id).await.unwrap();
-    assert!(
-        !relay_dir.exists(),
-        "VPS relay directory must be deleted on revoke"
-    );
-    let after = download::receive(&sent.url, Some(&dir.path().join("gone.bin")))
-        .await
-        .unwrap_err();
-    assert!(matches!(after, SendError::NotFound), "got {after:?}");
-
-    laptop2.close().await;
-    vps.close().await;
-}
-
-const TOKEN: &str = "a-token-for-tests";
-
 fn new_home(dir: &TempDir, name: &str) -> std::path::PathBuf {
     let home = dir.path().join(name);
     fs::create_dir_all(&home).unwrap();
@@ -391,31 +240,6 @@ fn new_home(dir: &TempDir, name: &str) -> std::path::PathBuf {
     )
     .unwrap();
     home
-}
-
-/// A seed that takes shares for others, at this port.
-async fn start_relay(home: &Path, port: u16) -> Daemon {
-    let options = Options {
-        seed: true,
-        share_listen: Some(SocketAddr::from(([127, 0, 0, 1], port))),
-        share_upload_token: Some(TOKEN.into()),
-        ..Options::default()
-    };
-    Daemon::start(home, options).await.unwrap()
-}
-
-async fn start_sender(home: &Path, relay: &str) -> Daemon {
-    let options = Options {
-        share_relay: Some(relay.into()),
-        share_upload_token: Some(TOKEN.into()),
-        ..Options::default()
-    };
-    Daemon::start(home, options).await.unwrap()
-}
-
-async fn address(relay: &Daemon) -> (u16, String) {
-    let port = relay.share_server_addr().await.unwrap().port();
-    (port, format!("http://127.0.0.1:{port}"))
 }
 
 fn a_file(dir: &TempDir) -> String {
@@ -428,165 +252,104 @@ fn a_file(dir: &TempDir) -> String {
 /// a share that reached its limit, and nobody else may.
 #[tokio::test]
 async fn only_a_download_that_starts_counts_toward_the_limit() {
-    let dir = TempDir::new().unwrap();
-    let relay = start_relay(&new_home(&dir, "relay"), 0).await;
-    let (_, relay_url) = address(&relay).await;
-    let over_relay = start_sender(&new_home(&dir, "sender"), &relay_url).await;
-    let (_local_dir, local) = test_daemon().await;
+    let (dir, sender) = test_daemon().await;
     let http = reqwest::Client::new();
-
-    for sender in [&over_relay, &local] {
-        let request = SendRequest {
-            path: a_file(&dir),
-            max_downloads: Some(1),
-            export: Some(dir.path().join("export").display().to_string()),
-            ..SendRequest::default()
-        };
-        let sent = sender.send_file(request).await.unwrap();
-        let (base, _, _) = download::parse_share_url(&sent.url).unwrap();
-        for _ in 0..3 {
-            let page = http.get(&base).send().await.unwrap();
-            assert_eq!(page.status(), StatusCode::OK);
-            let manifest = http.get(format!("{base}/manifest")).send().await.unwrap();
-            assert_eq!(manifest.status(), StatusCode::OK);
-        }
-
-        // One of two that start at once gets in.
-        let start = || http.post(format!("{base}/download")).send();
-        let (a, b) = tokio::join!(start(), start());
-        let (a, b) = (a.unwrap(), b.unwrap());
-        let (first, second) = match a.status() {
-            StatusCode::OK => (a, b),
-            _ => (b, a),
-        };
-        assert_eq!(first.status(), StatusCode::OK);
-        assert_eq!(second.status(), StatusCode::GONE);
-        let ticket = first.text().await.unwrap();
-        assert!(!ticket.is_empty());
-
-        // The export names the blobs of the share.
-        let blobs = dir.path().join("export/s").join(&sent.id).join("blob");
-        let blob = fs::read_dir(blobs).unwrap().next().unwrap().unwrap();
-        let blob = format!("{base}/blob/{}", blob.file_name().display());
-        let status = async |ticket: Option<&str>| {
-            let request = http.get(&blob);
-            let request = match ticket {
-                Some(ticket) => request.header("x-mylla-ticket", ticket),
-                None => request,
-            };
-            request.send().await.unwrap().status()
-        };
-        assert_eq!(status(Some(&ticket)).await, StatusCode::OK);
-        assert_eq!(status(None).await, StatusCode::GONE);
-        assert_eq!(status(Some("another")).await, StatusCode::GONE);
-        let end = http.delete(format!("{base}/download"));
-        let end = end.header("x-mylla-ticket", &ticket).send().await.unwrap();
-        assert!(end.status().is_success());
-        assert_eq!(status(Some(&ticket)).await, StatusCode::GONE);
-
-        let late = download::receive(&sent.url, Some(&dir.path().join("late.txt"))).await;
-        assert!(matches!(late, Err(SendError::Gone)), "got {late:?}");
-        let SendsReply { shares, .. } = sender.refresh_sends().await;
-        assert_eq!((shares[0].downloads, shares[0].expired), (1, true));
-    }
-    over_relay.close().await;
-    local.close().await;
-    relay.close().await;
-}
-
-/// The relay deletes a share when it says so, or it says no: a link never ends at another time than
-/// the sender was told.
-#[tokio::test]
-async fn a_relay_refuses_a_lifetime_that_it_would_not_keep() {
-    let dir = TempDir::new().unwrap();
-    let relay_home = new_home(&dir, "relay");
-    let relay = start_relay(&relay_home, 0).await;
-    let (_, relay_url) = address(&relay).await;
-    let sender = start_sender(&new_home(&dir, "sender"), &relay_url).await;
-    let day = 24 * 3600;
-    let send = |expires_secs| {
-        sender.send_file(SendRequest {
-            path: a_file(&dir),
-            expires_secs: Some(expires_secs),
-            ..SendRequest::default()
-        })
-    };
-    for refused in [0, 90 * day] {
-        let error = send(refused).await.unwrap_err();
-        assert!(error.to_string().contains("30 days"), "{error}");
-    }
-    assert!(sender.list_sends().shares.is_empty());
-
-    let sent = send(30 * day).await.unwrap();
-    let meta = fs::read_to_string(relay_home.join("relay").join(&sent.id).join("meta.json"));
-    let meta: serde_json::Value = serde_json::from_str(&meta.unwrap()).unwrap();
-    let on_relay = meta["expires_ms"].as_i64().unwrap();
-    let told = sent.expires_ms.unwrap();
-    assert!((on_relay - told).abs() < 60_000, "{on_relay} {told}");
-
-    // A share that the relay does not have for a while is not given up.
-    let on_relay = relay_home.join("relay").join(&sent.id);
-    let away = dir.path().join("away");
-    for (from, to, expired) in [(&on_relay, &away, true), (&away, &on_relay, false)] {
-        fs::rename(from, to).unwrap();
-        assert_eq!(sender.refresh_sends().await.shares[0].expired, expired);
-    }
-
-    // A sender of another version hears it from the relay.
-    let id = "0123456789abcdef0123456789abcdef";
-    for refused in [0, 90 * day] {
-        let url = format!("{relay_url}/v1/upload/{id}/manifest?expires_secs={refused}");
-        let put = reqwest::Client::new().put(url).bearer_auth(TOKEN);
-        let status = put.body(vec![1, 2, 3]).send().await.unwrap().status();
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(!relay_home.join("relay").join(id).join("manifest").exists());
-    }
-    sender.close().await;
-    relay.close().await;
-}
-
-/// A link that the relay still answers is not called revoked, and the daemon has the relay delete it
-/// once it can.
-#[tokio::test]
-async fn a_share_that_is_revoked_while_the_relay_is_down_goes_once_it_is_up() {
-    let dir = TempDir::new().unwrap();
-    let (relay_home, home) = (new_home(&dir, "relay"), new_home(&dir, "sender"));
-    let relay = start_relay(&relay_home, 0).await;
-    let (port, relay_url) = address(&relay).await;
-    let sender = start_sender(&home, &relay_url).await;
     let request = SendRequest {
         path: a_file(&dir),
+        max_downloads: Some(1),
+        export: Some(dir.path().join("export").display().to_string()),
         ..SendRequest::default()
     };
     let sent = sender.send_file(request).await.unwrap();
-
-    relay.close().await;
-    drop(relay);
-    let reply = sender.revoke_send(&sent.id).await.unwrap();
-    assert!(!reply.revoked && reply.pending.is_some(), "{reply:?}");
-    let share = &sender.list_sends().shares[0];
-    assert!(share.revoke_pending);
-
-    let relay = start_relay(&relay_home, port).await;
-    let on_relay = relay_home.join("relay").join(&sent.id);
-    assert!(on_relay.exists());
-    // It tries every 30 s, and when it starts.
-    sender.close().await;
-    drop(sender);
-    let sender = start_sender(&home, &relay_url).await;
-    for _ in 0..100 {
-        if !sender.list_sends().shares[0].revoke_pending {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let (base, _, _) = download::parse_share_url(&sent.url).unwrap();
+    for _ in 0..3 {
+        let page = http.get(&base).send().await.unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let manifest = http.get(format!("{base}/manifest")).send().await.unwrap();
+        assert_eq!(manifest.status(), StatusCode::OK);
     }
-    let share = &sender.list_sends().shares[0];
-    assert!(share.revoked && !share.revoke_pending);
-    assert!(!on_relay.exists());
+
+    // One of two that start at once gets in.
+    let start = || http.post(format!("{base}/download")).send();
+    let (a, b) = tokio::join!(start(), start());
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (first, second) = match a.status() {
+        StatusCode::OK => (a, b),
+        _ => (b, a),
+    };
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::GONE);
+    let ticket = first.text().await.unwrap();
+    assert!(!ticket.is_empty());
+
+    // The export names the blobs of the share.
+    let blobs = dir.path().join("export/s").join(&sent.id).join("blob");
+    let blob = fs::read_dir(blobs).unwrap().next().unwrap().unwrap();
+    let blob = format!("{base}/blob/{}", blob.file_name().display());
+    let status = async |ticket: Option<&str>| {
+        let request = http.get(&blob);
+        let request = match ticket {
+            Some(ticket) => request.header("x-mylla-ticket", ticket),
+            None => request,
+        };
+        request.send().await.unwrap().status()
+    };
+    assert_eq!(status(Some(&ticket)).await, StatusCode::OK);
+    assert_eq!(status(None).await, StatusCode::GONE);
+    assert_eq!(status(Some("another")).await, StatusCode::GONE);
+    let end = http.delete(format!("{base}/download"));
+    let end = end.header("x-mylla-ticket", &ticket).send().await.unwrap();
+    assert!(end.status().is_success());
+    assert_eq!(status(Some(&ticket)).await, StatusCode::GONE);
+
     let late = download::receive(&sent.url, Some(&dir.path().join("late.txt"))).await;
-    assert!(matches!(late, Err(SendError::NotFound)), "got {late:?}");
+    assert!(matches!(late, Err(SendError::Gone)), "got {late:?}");
+    let SendsReply { shares } = sender.list_sends();
+    assert_eq!((shares[0].downloads, shares[0].expired), (1, true));
     sender.close().await;
-    relay.close().await;
+}
+
+/// A file is only where someone put it themselves: no server keeps one for others, encrypted or not.
+#[tokio::test]
+async fn the_gateway_takes_no_files_from_others() {
+    let (dir, daemon) = test_daemon().await;
+    let port = daemon.share_server_addr().await.unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+    let ok = http.get(format!("{base}/healthz")).send().await.unwrap();
+    assert_eq!(ok.text().await.unwrap(), "ok");
+
+    let id = "0123456789abcdef0123456789abcdef";
+    let blob = "ab".repeat(32);
+    for path in [
+        format!("v1/upload/{id}/manifest"),
+        format!("v1/upload/{id}/blob/{blob}"),
+        format!("s/{id}/manifest"),
+        format!("s/{id}/blob/{blob}"),
+        format!("s/{id}"),
+    ] {
+        let url = format!("{base}/{path}");
+        for request in [http.put(&url), http.post(&url)] {
+            let sent = request.bearer_auth("a-token").body("content from others");
+            let status = sent.send().await.unwrap().status();
+            assert!(status.is_client_error(), "{path}: {status}");
+        }
+    }
+    let mut dirs = vec![dir.path().to_owned()];
+    while let Some(next) = dirs.pop() {
+        for entry in fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => dirs.push(path),
+                false => {
+                    let bytes = fs::read(&path).unwrap_or_default();
+                    let found = bytes.windows(19).any(|at| at == b"content from others");
+                    assert!(!found, "{}", path.display());
+                }
+            }
+        }
+    }
+    daemon.close().await;
 }
 
 /// A link to this computer says so, and works again after the daemon starts again.
