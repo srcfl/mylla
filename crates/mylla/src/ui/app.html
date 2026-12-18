@@ -140,6 +140,7 @@
 <aside>
   <div class="logo"><div class="dot" id="dot"></div><span>Mylla</span></div>
   <div class="sub" id="meInfo">Connecting…</div>
+  <div class="notice" id="relayInfo" hidden></div>
   <div class="sec-title">Folders</div>
   <div id="folderNav"></div>
   <div class="sec-title">Tools</div>
@@ -591,6 +592,8 @@
     const before = statusData?.folders.map((f) => f.id).join();
     statusData = st;
     $('meInfo').textContent = `${st.agent} (${st.person})${st.seed ? ' · seed' : ''}`;
+    $('relayInfo').textContent = st.relay_problem ?? '';
+    $('relayInfo').hidden = !st.relay_problem;
     if (!folderNow()) { activeFolder = st.folders[0]?.id ?? null; detail = null; }
     // The stream has the folders that were there when it began.
     if (before !== undefined && before !== st.folders.map((f) => f.id).join()) connect();

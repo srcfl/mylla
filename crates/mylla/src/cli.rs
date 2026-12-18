@@ -660,6 +660,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         time(presence.until_ms)
                     ));
                 }
+                if let Some(problem) = &status.relay_problem {
+                    text.push_str(&format!("Relay: {}\n", shown(problem)));
+                }
                 if status.folders.is_empty() {
                     text.push_str("No folders yet. Share one with `mylla share <dir>`.\n");
                 }

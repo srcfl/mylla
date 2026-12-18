@@ -81,6 +81,9 @@ pub struct Status {
     /// Whether the person signed in on this device within the last ten minutes.
     #[serde(default)]
     pub presence: Option<Presence>,
+    /// Why the device cannot use the relay of its own, if so. Others may then not reach it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_problem: Option<String>,
     pub folders: Vec<FolderStatus>,
 }
 

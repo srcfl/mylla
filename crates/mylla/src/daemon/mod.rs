@@ -924,6 +924,7 @@ impl Daemon {
             myllra: self.0.myllra.is_some(),
             seed: self.0.seed,
             presence: self.shown_presence(),
+            relay_problem: self.0.node.relay_problem(),
             folders,
         })
     }

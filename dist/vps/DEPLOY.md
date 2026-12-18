@@ -37,6 +37,6 @@ relay = "https://mylla.myllra.io"
 relay_token = "<the token>"
 ```
 
-Keep the file to yourself (`chmod 600`). A device without the token cannot use the relay, so it reaches yours only where they can connect directly.
+`mylla status` says so if a device cannot use the relay, as with a wrong token. Keep the file to yourself (`chmod 600`). A device without the token cannot use the relay, so it reaches yours only where they can connect directly.
 
 To change the token, change it in `.env`, run `docker compose up -d`, and change it on your devices.

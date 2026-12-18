@@ -420,3 +420,22 @@ async fn the_ui_hears_of_changes_in_every_folder() {
     }
     daemon.close().await;
 }
+
+/// Without it, other devices are only `not connected`, and nobody sees why.
+#[tokio::test]
+async fn a_relay_of_our_own_that_does_not_answer_is_in_the_status() {
+    let dir = TempDir::new().unwrap();
+    let home = new_home(&dir, "home");
+    let daemon = Daemon::start(&home, Options::default()).await.unwrap();
+    assert_eq!(daemon.status().await.unwrap().relay_problem, None);
+    daemon.close().await;
+    drop(daemon);
+
+    let config = fs::read_to_string(home.join("config.toml")).unwrap();
+    let config = config.replace("relay = \"off\"", "relay = \"http://127.0.0.1:1\"");
+    fs::write(home.join("config.toml"), config).unwrap();
+    let daemon = Daemon::start(&home, Options::default()).await.unwrap();
+    let problem = daemon.status().await.unwrap().relay_problem.unwrap();
+    assert!(problem.contains("http://127.0.0.1:1"), "{problem}");
+    daemon.close().await;
+}
