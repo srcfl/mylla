@@ -20,7 +20,7 @@
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0; height: 100vh; display: grid; grid-template-columns: 270px 1fr;
+    margin: 0; height: 100vh; display: grid; grid-template-columns: 270px minmax(0, 1fr);
     background: var(--bg); color: var(--text);
     font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
     font-size: 14px;
@@ -31,14 +31,19 @@
   }
   .logo { font-size: 17px; font-weight: 700; display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--green); }
+  .dot.bad { background: var(--red); }
   .sub { font-size: 12px; color: var(--muted); margin-bottom: 16px; word-break: break-all; }
   .sec-title { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 14px 0 6px; }
   .nav-item {
     padding: 9px 10px; border-radius: 8px; cursor: pointer; display: flex;
     align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px;
   }
-  .nav-item:hover { background: var(--panel2); }
-  .nav-item.active { background: rgba(88,166,255,.16); color: var(--blue); font-weight: 600; }
+  button.nav-item, button.file-row {
+    width: 100%; border: 0; background: none; color: inherit; font: inherit; text-align: left;
+  }
+  :focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+  button.nav-item:hover { background: var(--panel2); }
+  button.nav-item.active { background: rgba(88,166,255,.16); color: var(--blue); font-weight: 600; }
   .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
   .pill.ok { background: rgba(63,185,80,.18); color: var(--green); }
   .pill.warn { background: rgba(210,153,34,.2); color: var(--yellow); }
@@ -56,7 +61,7 @@
   }
   .tab.active { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
   .content { flex: 1; overflow: auto; padding: 20px 22px; }
-  .grid2 { display: grid; grid-template-columns: 320px 1fr; gap: 16px; height: 100%; }
+  .grid2 { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 16px; height: 100%; }
   .card {
     background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
     padding: 14px; overflow: auto;
@@ -69,14 +74,15 @@
     padding: 7px 9px; border-radius: 7px; cursor: pointer; display: flex;
     justify-content: space-between; align-items: center; gap: 8px;
   }
-  .file-row:hover { background: var(--panel2); }
-  .file-row.active { background: rgba(88,166,255,.14); }
+  button.file-row:hover { background: var(--panel2); }
+  button.file-row.active { background: rgba(88,166,255,.14); }
   .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .file-size { font-size: 11px; color: var(--muted); flex-shrink: 0; }
   .btn {
     padding: 6px 11px; border-radius: 7px; border: 1px solid var(--border);
     background: var(--panel2); color: var(--text); cursor: pointer; font-size: 12px; font-weight: 600;
   }
+  .btn:disabled { opacity: .55; cursor: default; }
   .btn.primary { background: var(--green); border-color: var(--green); color: #fff; }
   .btn.danger { background: rgba(248,81,73,.16); border-color: var(--red); color: var(--red); }
   .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
@@ -89,7 +95,25 @@
     padding: 10px; border: 1px solid var(--border); border-radius: 8px;
     margin-bottom: 8px; background: var(--bg);
   }
-  .entry-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+  .entry-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
+  .btns { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+  .path { overflow-wrap: anywhere; }
+  .notice {
+    border: 1px solid var(--yellow); background: rgba(210,153,34,.12); border-radius: 8px;
+    padding: 10px 12px; margin-bottom: 12px; font-size: 13px; line-height: 1.5;
+  }
+  .notice.ok { border-color: var(--green); background: rgba(63,185,80,.12); }
+  .url { display: block; margin: 6px 0; word-break: break-all; user-select: all; }
+  .banner { padding: 10px 22px; background: var(--red); color: #fff; font-weight: 600; }
+  [hidden] { display: none !important; }
+  dialog {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 12px; padding: 20px; max-width: 440px; overflow-wrap: anywhere;
+  }
+  dialog::backdrop { background: rgba(0,0,0,.5); }
+  dialog h3 { margin: 0 0 8px; font-size: 16px; }
+  dialog p { margin: 0 0 16px; line-height: 1.5; }
+  dialog form { display: flex; justify-content: flex-end; gap: 8px; }
   .muted { color: var(--muted); font-size: 12px; }
   .toast {
     position: fixed; right: 20px; bottom: 20px; background: var(--panel);
@@ -97,37 +121,61 @@
     box-shadow: 0 8px 24px rgba(0,0,0,.3); max-width: 480px; word-break: break-all;
     display: none; font-size: 13px;
   }
+  .toast.bad { border-color: var(--red); }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  @media (max-width: 820px) {
+    body { height: auto; min-height: 100vh; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+    aside { border-right: 0; border-bottom: 1px solid var(--border); }
+    main { overflow: visible; }
+    header, .content { padding: 12px 14px; }
+    .tabs { margin-left: 0; }
+    .grid2 { grid-template-columns: minmax(0, 1fr); height: auto; }
+    #fileList { max-height: 40vh; overflow: auto; }
+  }
 </style>
 </head>
 <body>
 <aside>
-  <div class="logo"><div class="dot"></div><span>Mylla</span></div>
+  <div class="logo"><div class="dot" id="dot"></div><span>Mylla</span></div>
   <div class="sub" id="meInfo">Connecting…</div>
   <div class="sec-title">Folders</div>
   <div id="folderNav"></div>
   <div class="sec-title">Tools</div>
-  <div class="nav-item" id="navShares"><span>Encrypted Shares</span><span class="pill ok" id="shareCount">0</span></div>
-  <div class="nav-item" id="navActivity"><span>Live Activity</span><span class="pill ok" id="actCount">0</span></div>
+  <button type="button" class="nav-item" id="navShares" data-act="shares"><span>Encrypted Shares</span><span class="pill ok" id="shareCount">0</span></button>
+  <button type="button" class="nav-item" id="navActivity" data-act="activity"><span>Live Activity</span><span class="pill ok" id="actCount">0</span></button>
 </aside>
 <main>
+  <div class="banner" id="banner" role="alert" hidden></div>
   <header>
     <h2 id="viewTitle">Overview</h2>
     <span class="muted" id="viewMeta"></span>
     <div class="tabs" id="folderTabs" style="display:none">
-      <button class="tab active" data-tab="files">Files</button>
-      <button class="tab" data-tab="conflicts">Conflicts <span id="confBadge"></span></button>
-      <button class="tab" data-tab="peers">Peers</button>
+      <button type="button" class="tab active" data-act="tab" data-tab="files">Files</button>
+      <button type="button" class="tab" data-act="tab" data-tab="conflicts">Conflicts <span id="confBadge"></span></button>
+      <button type="button" class="tab" data-act="tab" data-tab="peers">Peers</button>
     </div>
   </header>
   <div class="content" id="content">Loading…</div>
 </main>
-<div class="toast" id="toast"></div>
+<div class="toast" id="toast" role="status"></div>
+<dialog id="ask" aria-labelledby="askTitle">
+  <h3 id="askTitle"></h3>
+  <p id="askText"></p>
+  <form method="dialog">
+    <button class="btn" value="no">Cancel</button>
+    <button class="btn danger" value="yes" id="askYes"></button>
+  </form>
+</dialog>
 <script>
 (() => {
   const $ = (id) => document.getElementById(id);
+  const SESSION = 'web-ui';
+  const MAX_ROWS = 400;
+  const MAX_PREVIEW = 60000;
+  const EXPIRES_SECS = 86400;
+
   let token = '';
   const m = window.location.hash.match(/token=([a-f0-9]+)/i);
   if (m) {
@@ -137,15 +185,19 @@
   } else {
     token = sessionStorage.getItem('mylla_ui_token') || '';
   }
+  // A new link that is opened in this tab changes only what comes after the #.
+  window.addEventListener('hashchange', () => location.reload());
 
   let statusData = null;
   let activeView = 'folder'; // 'folder' | 'shares' | 'activity'
-  let activeFolder = null;
+  let activeFolder = null;   // a folder's id
   let activeTab = 'files';
   let activeFiles = [];
-  let selectedPath = null;
+  let filter = '';
+  let detail = null;         // {path, mode: 'content' | 'diff' | 'blame', base}
   let activity = [];
   let sends = [];
+  let relayError = null;
 
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -156,10 +208,51 @@
     while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
     return (i ? v.toFixed(1) : v) + ' ' + u[i];
   }
-  function toast(msg) {
-    const el = $('toast'); el.textContent = msg; el.style.display = 'block';
-    clearTimeout(toast._t); toast._t = setTimeout(() => el.style.display = 'none', 5000);
+  function fmtTime(ms) {
+    return ms == null ? '—' : new Date(ms).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
   }
+  function toast(msg, isError = false) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.className = 'toast' + (isError ? ' bad' : '');
+    el.style.display = 'block';
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.style.display = 'none', isError ? 12000 : 5000);
+  }
+  /// Sets the content of an element if it changed, and keeps the focus on the same control.
+  function setHtml(el, html) {
+    if (el._html === html) return;
+    const key = el.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+    el.innerHTML = html;
+    el._html = html;
+    if (key) el.querySelector(`[data-key="${CSS.escape(key)}"]`)?.focus();
+  }
+  function say(text, isBad) {
+    $('dot').className = 'dot' + (isBad ? ' bad' : '');
+    $('banner').textContent = text;
+    $('banner').hidden = !text;
+  }
+  /// Asks before something that cannot simply be taken back.
+  function ask(title, text, verb) {
+    const box = $('ask');
+    $('askTitle').textContent = title;
+    $('askText').textContent = text;
+    $('askYes').textContent = verb;
+    box.returnValue = 'no';
+    box.showModal();
+    return new Promise((resolve) => {
+      box.onclose = () => resolve(box.returnValue === 'yes');
+    });
+  }
+  async function copy(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (_) { return false; }
+  }
+
+  const OLD_TAB = 'This tab is from before the Mylla daemon started again. Run “mylla ui” for a new link.';
+  const NO_TOKEN = 'Run “mylla ui” to get a link that opens this page.';
+  const DOWN = 'The Mylla daemon does not answer. What you see may be old. Trying again…';
+
+  class NoAccess extends Error {}
 
   async function api(path, body) {
     const opts = { headers: { 'Authorization': 'Bearer ' + token } };
@@ -168,260 +261,396 @@
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    const r = await fetch(path, opts);
+    let r;
+    try { r = await fetch(path, opts); }
+    catch (_) { throw new Error('The Mylla daemon does not answer.'); }
     const txt = await r.text();
-    const data = txt ? JSON.parse(txt) : null;
+    let data = null;
+    try { data = txt ? JSON.parse(txt) : null; } catch (_) {}
+    if (r.status === 401) {
+      const why = token ? OLD_TAB : NO_TOKEN;
+      say(why, true);
+      throw new NoAccess(why);
+    }
     if (!r.ok) throw new Error(data?.error?.message || txt || ('HTTP ' + r.status));
     return data;
   }
 
-  async function refresh() {
-    try {
-      const [st, sd] = await Promise.all([api('/api/status'), api('/api/sends')]);
-      statusData = st;
-      sends = sd.shares || [];
-      $('meInfo').textContent = `${st.agent} (${st.person})${st.seed ? ' · seed' : ''}`;
-      $('shareCount').textContent = sends.filter((s) => !s.revoked).length;
-      if (!activeFolder && st.folders.length) activeFolder = st.folders[0].name;
-      renderNav();
-      if (activeView === 'folder') await renderFolder();
-      else if (activeView === 'shares') renderShares();
-      else renderActivity();
-    } catch (e) {
-      $('content').innerHTML = `<div class="card"><b>Authentication or daemon error:</b> ${esc(e.message)}<br><br><span class="muted">Run <code>mylla ui</code> to get a tokenized link.</span></div>`;
-    }
-  }
+  // ---- The page. Each part is drawn from the state above, and only where it changed, so that a
+  // change that comes in does not take away what someone reads or types.
 
-  function renderNav() {
-    const nav = $('folderNav');
-    nav.innerHTML = '';
-    for (const f of statusData.folders) {
-      const div = document.createElement('div');
-      div.className = 'nav-item' + (activeView === 'folder' && activeFolder === f.name ? ' active' : '');
-      const pillCls = f.conflicts.length ? 'bad' : (f.in_sync ? 'ok' : 'warn');
-      const pillTxt = f.conflicts.length ? `${f.conflicts.length} conf` : (f.in_sync ? 'in sync' : 'syncing');
-      div.innerHTML = `<span class="file-name">${esc(f.name)}</span><span class="pill ${pillCls}">${pillTxt}</span>`;
-      div.onclick = () => { activeView = 'folder'; activeFolder = f.name; selectedPath = null; renderNav(); renderFolder(); };
-      nav.appendChild(div);
-    }
-    $('navShares').className = 'nav-item' + (activeView === 'shares' ? ' active' : '');
-    $('navActivity').className = 'nav-item' + (activeView === 'activity' ? ' active' : '');
-  }
+  const folderNow = () => statusData?.folders.find((f) => f.id === activeFolder);
 
-  async function renderFolder() {
-    const f = statusData.folders.find((x) => x.name === activeFolder);
-    if (!f) {
-      $('viewTitle').textContent = 'No shared folders yet';
-      $('viewMeta').textContent = 'Run `mylla share <dir>` to share your first folder.';
-      $('folderTabs').style.display = 'none';
-      $('content').innerHTML = '<div class="card">No folders are currently shared on this daemon.</div>';
-      return;
-    }
-    $('viewTitle').textContent = f.name;
-    $('viewMeta').textContent = `${f.ops} ops · store ${fmtSize(f.stored)} · ${f.members.filter(m => m.connected).length} peer(s) online`;
-    $('folderTabs').style.display = 'flex';
-    $('confBadge').textContent = f.conflicts.length ? `(${f.conflicts.length})` : '';
-    document.querySelectorAll('.tab').forEach((t) => {
-      t.classList.toggle('active', t.dataset.tab === activeTab);
+  function drawNav() {
+    const folders = statusData.folders.map((f) => {
+      const isActive = activeView === 'folder' && activeFolder === f.id;
+      const cls = f.conflicts.length ? 'bad' : (f.in_sync ? 'ok' : 'warn');
+      const text = f.conflicts.length ? `${f.conflicts.length} conf` : (f.in_sync ? 'in sync' : 'syncing');
+      return `<button type="button" class="nav-item${isActive ? ' active' : ''}" data-act="folder" data-id="${esc(f.id)}" data-key="folder ${esc(f.id)}"><span class="file-name">${esc(f.name)}</span><span class="pill ${cls}">${text}</span></button>`;
     });
+    setHtml($('folderNav'), folders.join(''));
+    $('navShares').classList.toggle('active', activeView === 'shares');
+    $('navActivity').classList.toggle('active', activeView === 'activity');
+    $('shareCount').textContent = sends.filter((s) => !s.revoked && !s.expired).length;
+    $('actCount').textContent = activity.length;
+  }
 
-    if (activeTab === 'peers') {
-      const rows = f.members.map((m) => `<tr>
-        <td><b>${esc(m.agent)}</b> (${esc(m.person)})${m.is_me ? ' <span class="pill ok">you</span>' : ''}</td>
-        <td>${esc(m.role)}</td>
-        <td>${m.is_me ? 'local' : (m.connected ? (m.relayed ? 'relayed' : 'direct QUIC') : 'offline')}</td>
-        <td><code>${esc(m.device.slice(0,16))}…</code></td>
-      </tr>`).join('');
-      $('content').innerHTML = `<div class="card"><table><thead><tr><th>Member</th><th>Role</th><th>Connection</th><th>Device</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-      return;
+  function drawHead(title, meta, hasTabs) {
+    $('viewTitle').textContent = title;
+    $('viewMeta').textContent = meta;
+    $('folderTabs').style.display = hasTabs ? 'flex' : 'none';
+    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === activeTab));
+  }
+
+  let drawing = 0;
+  /// Draws the current view. Of two at once, the later one counts.
+  async function draw() {
+    const mine = ++drawing;
+    if (!statusData) return;
+    drawNav();
+    if (activeView === 'shares') return drawShares();
+    if (activeView === 'activity') return drawActivity();
+    const f = folderNow();
+    if (!f) {
+      drawHead('No shared folders yet', 'Run `mylla share <dir>` to share your first folder.', false);
+      return setHtml($('content'), '<div class="card">No folders are currently shared on this daemon.</div>');
     }
-
-    if (activeTab === 'conflicts') {
-      if (!f.conflicts.length) {
-        $('content').innerHTML = '<div class="card">No conflict copies in this folder.</div>';
-        return;
-      }
-      const list = await api('/api/list', { folder: f.name });
-      const confs = list.files.filter((x) => x.conflict_of);
-      $('content').innerHTML = confs.map((c) => `<div class="entry">
-        <div class="entry-head">
-          <div><b>${esc(c.path)}</b> <span class="muted">conflict copy of ${esc(c.conflict_of)} (${fmtSize(c.size)})</span></div>
-          <div style="display:flex;gap:8px">
-            <button class="btn primary" data-keep-main="${esc(c.path)}">Keep main (delete copy)</button>
-            <button class="btn" data-view-conf="${esc(c.path)}">Inspect</button>
-          </div>
-        </div>
-      </div>`).join('');
-      $('content').querySelectorAll('[data-keep-main]').forEach((b) => {
-        b.onclick = async () => {
-          const p = b.dataset.keepMain;
-          const rd = await api('/api/read', { folder: f.name, path: p, session: 'web-ui' });
-          await api('/api/write', { folder: f.name, path: p, session: 'web-ui', base: rd.base, content: null, why: 'Resolved conflict in Web UI' });
-          toast('Resolved conflict: ' + p);
-          refresh();
-        };
-      });
-      $('content').querySelectorAll('[data-view-conf]').forEach((b) => {
-        b.onclick = () => { activeTab = 'files'; selectedPath = b.dataset.viewConf; renderFolder(); };
-      });
-      return;
-    }
-
-    // Files tab
-    const list = await api('/api/list', { folder: f.name });
+    const online = f.members.filter((x) => x.connected && !x.is_me).length;
+    drawHead(f.name, `${f.ops} ops · store ${fmtSize(f.stored)} · ${online} peer(s) online`, true);
+    $('confBadge').textContent = f.conflicts.length ? `(${f.conflicts.length})` : '';
+    if (activeTab === 'peers') return drawPeers(f);
+    const list = await api('/api/list', { folder: f.id });
+    if (mine !== drawing) return;
     activeFiles = list.files;
-    $('content').innerHTML = `<div class="grid2">
+    if (activeTab === 'conflicts') return drawConflicts(f);
+    drawFiles(f);
+  }
+
+  function drawPeers(f) {
+    const rows = f.members.map((x) => `<tr>
+      <td><b>${esc(x.agent)}</b> (${esc(x.person)})${x.is_me ? ' <span class="pill ok">you</span>' : ''}</td>
+      <td>${esc(x.role)}</td>
+      <td>${x.is_me ? 'local' : (x.connected ? (x.relayed ? 'relayed' : 'direct QUIC') : 'offline')}</td>
+      <td><code>${esc(x.device.slice(0, 16))}…</code></td>
+    </tr>`).join('');
+    setHtml($('content'), `<div class="card"><table><thead><tr><th>Member</th><th>Role</th><th>Connection</th><th>Device</th></tr></thead><tbody>${rows}</tbody></table></div>`);
+  }
+
+  function drawConflicts() {
+    const copies = activeFiles.filter((x) => x.conflict_of);
+    const html = copies.map((c) => `<div class="entry">
+      <div class="entry-head">
+        <div><b>${esc(c.path)}</b> <span class="muted">conflict copy of ${esc(c.conflict_of)} (${fmtSize(c.size)})</span></div>
+        <div class="btns">
+          <button type="button" class="btn" data-act="open" data-path="${esc(c.path)}" data-key="open ${esc(c.path)}">Inspect</button>
+          <button type="button" class="btn primary" data-act="keepMain" data-path="${esc(c.path)}" data-key="main ${esc(c.path)}">Keep main (delete copy)</button>
+          <button type="button" class="btn" data-act="keepCopy" data-path="${esc(c.path)}" data-key="copy ${esc(c.path)}">Keep the copy instead</button>
+        </div>
+      </div>
+    </div>`).join('');
+    setHtml($('content'), html || '<div class="card">No conflict copies in this folder.</div>');
+  }
+
+  function drawFiles(f) {
+    setHtml($('content'), `<div class="grid2" data-folder="${esc(f.id)}">
       <div class="card">
-        <input type="text" id="filterInput" placeholder="Filter ${activeFiles.length} files…">
+        <input type="text" id="filterInput" data-key="filter" aria-label="Filter files">
         <div id="fileList"></div>
       </div>
       <div class="card" id="fileDetail"><span class="muted">Select a file to preview, inspect history/blame/diff, or create an encrypted share link.</span></div>
-    </div>`;
-    const drawList = (q = '') => {
-      const box = $('fileList');
-      const ql = q.toLowerCase();
-      const shown = activeFiles.filter((x) => !ql || x.path.toLowerCase().includes(ql)).slice(0, 400);
-      box.innerHTML = '';
-      for (const item of shown) {
-        const row = document.createElement('div');
-        row.className = 'file-row' + (selectedPath === item.path ? ' active' : '');
-        row.innerHTML = `<span class="file-name">${item.conflict_of ? '⚠ ' : ''}${esc(item.path)}</span><span class="file-size">${fmtSize(item.size)}</span>`;
-        row.onclick = () => { selectedPath = item.path; drawList($('filterInput').value); loadFileDetail(f.name, item.path); };
-        box.appendChild(row);
-      }
-    };
-    $('filterInput').oninput = (e) => drawList(e.target.value);
+    </div>`);
+    const input = $('filterInput');
+    input.placeholder = `Filter ${activeFiles.length} files…`;
+    if (input.value !== filter) input.value = filter;
+    input.oninput = () => { filter = input.value; drawList(); };
     drawList();
-    if (selectedPath) loadFileDetail(f.name, selectedPath);
+    // The detail is drawn when a file is opened. Here only after another view was shown.
+    if (detail && !$('dHead')) openFile(detail.path);
   }
 
-  async function loadFileDetail(folder, path) {
-    const box = $('fileDetail');
-    box.innerHTML = '<span class="muted">Loading…</span>';
-    try {
-      const [rd, lg] = await Promise.all([
-        api('/api/read', { folder, path, session: 'web-ui' }),
-        api('/api/log', { folder, path }),
-      ]);
-      const bodyPreview = rd.encoding === 'base64' ? `(binary file, ${fmtSize(rd.size)})` : rd.content.slice(0, 60000);
-      const entries = lg.entries.slice(0, 25).map((e) => `<div class="entry">
+  function drawList() {
+    const wanted = filter.toLowerCase();
+    const found = activeFiles.filter((x) => x.path.toLowerCase().includes(wanted));
+    const rows = found.slice(0, MAX_ROWS).map((x) => {
+      const isActive = detail?.path === x.path;
+      return `<button type="button" class="file-row${isActive ? ' active' : ''}" data-act="open" data-path="${esc(x.path)}" data-key="file ${esc(x.path)}"><span class="file-name">${x.conflict_of ? '⚠ ' : ''}${esc(x.path)}</span><span class="file-size">${fmtSize(x.size)}</span></button>`;
+    });
+    if (found.length > MAX_ROWS) rows.push(`<div class="muted">${found.length - MAX_ROWS} more. Filter to find them.</div>`);
+    if (!found.length) rows.push(`<div class="muted">${activeFiles.length ? 'No file matches.' : 'The folder is empty.'}</div>`);
+    setHtml($('fileList'), rows.join(''));
+  }
+
+  async function openFile(path) {
+    detail = { path, mode: 'content', base: [] };
+    drawList();
+    $('fileDetail')._html = null;
+    $('fileDetail').innerHTML = `
+      <div class="toolbar" id="dHead">
+        <b class="path">${esc(path)}</b>
+        <span class="muted" id="dSize"></span>
+        <button type="button" class="btn primary" data-act="send" data-key="send">Send Encrypted Link</button>
+        <button type="button" class="btn" data-act="blame" data-key="blame">Blame</button>
+        <button type="button" class="btn" data-act="content" data-key="content" id="dBack" hidden>Show the file</button>
+      </div>
+      <div id="dShare"></div>
+      <div class="notice" id="dNotice" hidden>This file has changed since. “Show the file” shows it as it is now.</div>
+      <pre id="preview">Loading…</pre>
+      <div class="sec-title" id="dCount">History</div>
+      <div id="dHistory"></div>`;
+    await drawDetail();
+  }
+
+  /// Reads the open file and its history again. A diff or blame that someone reads stays.
+  async function drawDetail() {
+    const at = detail;
+    const folder = activeFolder;
+    const [rd, lg] = await Promise.allSettled([
+      api('/api/read', { folder, path: at.path, session: SESSION }),
+      api('/api/log', { folder, path: at.path }),
+    ]);
+    if (detail !== at || !$('dHead')) return;
+    const file = rd.value;
+    const known = file ?? activeFiles.find((x) => x.path === at.path);
+    $('dSize').textContent = known ? fmtSize(known.size) : 'deleted';
+    if (at.mode === 'content') {
+      let text = file ? file.content.slice(0, MAX_PREVIEW) : rd.reason.message;
+      if (file?.encoding === 'base64') text = `(binary file, ${fmtSize(file.size)})`;
+      else if (file && file.content.length > MAX_PREVIEW) text += '\n… (the rest is not shown here)';
+      show(text, 'content');
+    } else {
+      $('dNotice').hidden = false;
+    }
+    if (!lg.value) return setHtml($('dHistory'), `<span class="muted">${esc(lg.reason.message)}</span>`);
+    const log = lg.value;
+    at.base = log.base;
+    const total = log.entries.length;
+    $('dCount').textContent = `History (${total > 25 ? `the latest 25 of ${total}` : total} changes)`;
+    setHtml($('dHistory'), log.entries.slice(0, 25).map((e) => {
+      const hasContent = !e.gone && e.kind !== 'purge';
+      const isNow = log.base.includes(e.version);
+      const name = e.n || e.version.slice(0, 8);
+      const diff = hasContent ? `<button type="button" class="btn" data-act="diff" data-version="${esc(e.version)}" data-key="diff ${esc(e.op)}">Diff</button>` : '';
+      const restore = hasContent && !isNow && e.kind !== 'delete' ? `<button type="button" class="btn" data-act="restore" data-version="${esc(e.version)}" data-name="${esc(name)}" data-key="restore ${esc(e.op)}">Restore</button>` : '';
+      return `<div class="entry">
         <div class="entry-head">
-          <span><b>${esc(e.version)}</b> · ${esc(e.kind)} by <b>${esc(e.agent)}</b> (${esc(e.person)})</span>
-          <span style="display:flex;gap:6px">
-            <button class="btn" data-diff="${esc(e.version)}">Diff</button>
-            <button class="btn" data-restore="${esc(e.version)}">Restore</button>
-          </span>
+          <span title="${esc(e.version)}"><b>${esc(name)}</b> · ${esc(e.kind)} by <b>${esc(e.agent)}</b> (${esc(e.person)})${isNow ? ' <span class="pill ok">now</span>' : ''}</span>
+          <span class="btns">${diff}${restore}</span>
         </div>
-        <div class="muted">${new Date(e.time_ms).toLocaleString()} · ${esc(e.precision)}${e.why ? ' — ' + esc(e.why) : ''}</div>
-      </div>`).join('');
-
-      box.innerHTML = `
-        <div class="toolbar">
-          <b>${esc(path)}</b>
-          <span class="muted">${fmtSize(rd.size)}</span>
-          <button class="btn primary" id="btnSend">Send Encrypted Link</button>
-          <button class="btn" id="btnBlame">Blame</button>
-        </div>
-        <pre id="previewBox">${esc(bodyPreview)}</pre>
-        <div class="sec-title">History (${lg.entries.length} versions)</div>
-        <div>${entries}</div>`;
-
-      $('btnSend').onclick = async () => {
-        const res = await api('/api/send', { folder, path, expires_secs: 86400 });
-        try { await navigator.clipboard.writeText(res.url); toast('Encrypted share link copied: ' + res.url); }
-        catch (_) { toast('Share link created: ' + res.url); }
-        refresh();
-      };
-      $('btnBlame').onclick = async () => {
-        const b = await api('/api/blame', { folder, path });
-        $('previewBox').textContent = b.lines.map((l, i) => `${String(i+1).padStart(4)} | ${(l.version+' '+l.agent).padEnd(22)} | ${l.text}`).join('\n');
-      };
-      box.querySelectorAll('[data-diff]').forEach((b) => {
-        b.onclick = async () => {
-          const d = await api('/api/diff', { folder, path, to: b.dataset.diff });
-          $('previewBox').textContent = d.diff || '(empty diff)';
-        };
-      });
-      box.querySelectorAll('[data-restore]').forEach((b) => {
-        b.onclick = async () => {
-          await api('/api/restore', { folder, path, version: b.dataset.restore, why: 'Restored via Web UI' });
-          toast('Restored ' + path + ' to ' + b.dataset.restore);
-          loadFileDetail(folder, path);
-        };
-      });
-    } catch (e) {
-      box.innerHTML = `<span class="muted">Error: ${esc(e.message)}</span>`;
-    }
+        <div class="muted">${esc(fmtTime(e.wall_ms))} · ${esc(e.precision)}${e.gone ? ' · content ' + esc(e.gone) : ''}${e.why ? ' — ' + esc(e.why) : ''}</div>
+      </div>`;
+    }).join(''));
   }
 
-  function renderShares() {
-    $('viewTitle').textContent = 'Encrypted Browser Shares (mylla send)';
-    $('viewMeta').textContent = 'Zero-knowledge AES-256-GCM + WASM BLAKE3 links';
-    $('folderTabs').style.display = 'none';
+  function show(text, mode) {
+    detail.mode = mode;
+    if ($('preview').textContent !== text) $('preview').textContent = text;
+    $('dBack').hidden = mode === 'content';
+    $('dNotice').hidden = true;
+  }
+
+  function shareState(s) {
+    if (s.revoke_pending) return '<span class="pill warn">not revoked yet</span><div class="muted">The relay has not deleted it, so the link still works. Mylla keeps trying.</div>';
+    if (s.revoked) return '<span class="pill bad">revoked</span>';
+    if (s.max_downloads != null && s.downloads >= s.max_downloads) return '<span class="pill warn">used up</span>';
+    return s.expired ? '<span class="pill warn">expired</span>' : '<span class="pill ok">active</span>';
+  }
+
+  function drawShares() {
+    drawHead('Encrypted Browser Shares (mylla send)', 'Zero-knowledge AES-256-GCM + WASM BLAKE3 links', false);
     if (!sends.length) {
-      $('content').innerHTML = '<div class="card">No shares created yet. Open any file and click <b>Send Encrypted Link</b> or run <code>mylla send &lt;file&gt;</code>.</div>';
-      return;
+      return setHtml($('content'), '<div class="card">No shares created yet. Open any file and click <b>Send Encrypted Link</b> or run <code>mylla send &lt;file&gt;</code>.</div>');
     }
-    const rows = sends.map((s) => `<tr>
-      <td><b>${esc(s.name)}</b><div class="muted">${fmtSize(s.size)}${s.note ? ' · ' + esc(s.note) : ''}</div></td>
-      <td>${s.downloads}${s.max_downloads ? ' / ' + s.max_downloads : ''}</td>
-      <td>${s.revoked ? '<span class="pill bad">revoked</span>' : (s.expired ? '<span class="pill warn">expired</span>' : '<span class="pill ok">active</span>')}</td>
-      <td>
-        ${!s.revoked ? `<button class="btn" data-copy="${esc(s.url)}">Copy Link</button> <button class="btn danger" data-revoke="${esc(s.id)}">Revoke</button>` : ''}
-      </td>
-    </tr>`).join('');
-    $('content').innerHTML = `<div class="card"><table><thead><tr><th>File</th><th>Downloads</th><th>State</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-    $('content').querySelectorAll('[data-copy]').forEach((b) => {
-      b.onclick = async () => {
-        try { await navigator.clipboard.writeText(b.dataset.copy); toast('Copied: ' + b.dataset.copy); }
-        catch (_) { toast(b.dataset.copy); }
-      };
-    });
-    $('content').querySelectorAll('[data-revoke]').forEach((b) => {
-      b.onclick = async () => {
-        await api('/api/send/revoke', { id: b.dataset.revoke });
-        toast('Revoked share ' + b.dataset.revoke.slice(0, 8));
-        refresh();
-      };
-    });
+    const rows = sends.map((s) => {
+      const isActive = !s.revoked && !s.expired;
+      const copyBtn = isActive ? `<button type="button" class="btn" data-act="copy" data-url="${esc(s.url)}" data-key="copy ${esc(s.id)}">Copy Link</button>` : '';
+      const revoke = isActive || s.revoke_pending ? `<button type="button" class="btn danger" data-act="revoke" data-id="${esc(s.id)}" data-key="revoke ${esc(s.id)}">${s.revoke_pending ? 'Try again' : 'Revoke'}</button>` : '';
+      return `<tr>
+        <td><b>${esc(s.name)}</b><div class="muted">${fmtSize(s.size)}${s.note ? ' · ' + esc(s.note) : ''}</div></td>
+        <td>${esc(fmtTime(s.created_ms))}</td>
+        <td>${s.expires_ms == null ? 'never' : esc(fmtTime(s.expires_ms))}</td>
+        <td>${s.downloads}${s.max_downloads != null ? ' / ' + s.max_downloads : ''}</td>
+        <td>${shareState(s)}</td>
+        <td><span class="btns">${copyBtn}${revoke}</span></td>
+      </tr>`;
+    }).join('');
+    const error = relayError ? `<div class="notice">The share relay did not answer, so the number of downloads may be old: ${esc(relayError)}</div>` : '';
+    setHtml($('content'), `${error}<div class="card"><table><thead><tr><th>File</th><th>Created</th><th>Expires</th><th>Downloads</th><th>State</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>`);
   }
 
-  function renderActivity() {
-    $('viewTitle').textContent = 'Live Activity';
-    $('viewMeta').textContent = 'Real-time SSE stream from daemon';
-    $('folderTabs').style.display = 'none';
-    if (!activity.length) {
-      $('content').innerHTML = '<div class="card">Waiting for live changes…</div>';
-      return;
-    }
-    $('content').innerHTML = activity.slice(0, 100).map((ev) => `<div class="entry">
+  function drawActivity() {
+    drawHead('Live Activity', 'Real-time SSE stream from daemon', false);
+    const html = activity.slice(0, 100).map((ev) => `<div class="entry">
       <div class="entry-head"><b>${esc(ev.folder)} / ${esc(ev.path)}</b><span class="muted">${esc(ev.kind)} by ${esc(ev.agent)} (${esc(ev.person)})</span></div>
-      <div class="muted">${new Date(ev.time_ms).toLocaleTimeString()}${ev.why ? ' — ' + esc(ev.why) : ''}</div>
+      <div class="muted">${esc(fmtTime(ev.wall_ms))}${ev.why ? ' — ' + esc(ev.why) : ''}</div>
     </div>`).join('');
+    setHtml($('content'), html || '<div class="card">Waiting for live changes…</div>');
   }
 
-  document.querySelectorAll('.tab').forEach((t) => {
-    t.onclick = () => { activeTab = t.dataset.tab; renderFolder(); };
-  });
-  $('navShares').onclick = () => { activeView = 'shares'; renderNav(); renderShares(); };
-  $('navActivity').onclick = () => { activeView = 'activity'; renderNav(); renderActivity(); };
+  // ---- What the buttons do. A failure is always shown.
 
-  function connectWatch() {
-    if (!token) return;
-    const es = new EventSource('/api/watch?token=' + encodeURIComponent(token));
-    es.onmessage = (e) => {
+  const actions = {
+    async folder(b) {
+      activeView = 'folder';
+      if (activeFolder !== b.dataset.id) { activeFolder = b.dataset.id; detail = null; filter = ''; }
+      await draw();
+    },
+    async tab(b) { activeTab = b.dataset.tab; await draw(); },
+    async shares() { activeView = 'shares'; await draw(); await loadSends(); await draw(); },
+    async activity() { activeView = 'activity'; await draw(); },
+    async open(b) {
+      const path = b.dataset.path;
+      if (activeTab !== 'files') { activeTab = 'files'; detail = null; await draw(); }
+      await openFile(path);
+      // On a narrow screen, the file is below the list.
+      if (window.matchMedia('(max-width: 820px)').matches) $('fileDetail')?.scrollIntoView();
+    },
+    async content() { detail.mode = 'content'; await drawDetail(); },
+    async blame() {
+      const at = detail;
+      const r = await api('/api/blame', { folder: activeFolder, path: at.path });
+      if (detail !== at) return;
+      show(r.lines.map((l, i) => `${String(i + 1).padStart(4)} | ${(l.version + ' ' + l.agent).padEnd(22)} | ${l.text}`).join('\n') || '(empty file)', 'blame');
+    },
+    async diff(b) {
+      const at = detail;
+      const r = await api('/api/diff', { folder: activeFolder, path: at.path, to: b.dataset.version });
+      if (detail === at) show(r.diff || '(empty diff)', 'diff');
+    },
+    async restore(b) {
+      const at = detail;
+      const { version, name } = b.dataset;
+      if (!await ask(`Restore ${name}?`, `${at.path} gets the content of ${name} again, on every device. What it shows now stays in its history.`, 'Restore')) return;
+      await api('/api/restore', { folder: activeFolder, path: at.path, version, base: at.base, session: SESSION, why: 'Restored via Web UI' });
+      toast(`Restored ${at.path} to ${name}`);
+      if (detail === at) { at.mode = 'content'; await drawDetail(); }
+    },
+    async send(b) {
+      const at = detail;
+      b.textContent = 'Encrypting…';
       try {
-        activity.unshift(JSON.parse(e.data));
-        if (activity.length > 200) activity.pop();
-        $('actCount').textContent = activity.length;
-        refresh();
-      } catch (_) {}
-    };
-    es.onerror = () => { es.close(); setTimeout(connectWatch, 3000); };
+        const r = await api('/api/send', { folder: activeFolder, path: at.path, expires_secs: EXPIRES_SECS });
+        const isCopied = await copy(r.url);
+        toast(isCopied ? 'Encrypted share link copied' : 'Encrypted share link created');
+        if (detail === at) {
+          $('dShare').innerHTML = `<div class="notice${r.local_only ? '' : ' ok'}">
+            <div class="entry-head"><b>Encrypted link</b><button type="button" class="btn" data-act="copy" data-url="${esc(r.url)}">Copy Link</button></div>
+            <code class="url">${esc(r.url)}</code>
+            <div class="muted">Expires ${esc(fmtTime(r.expires_ms))}. Revoke it under Encrypted Shares.</div>
+            ${r.local_only ? '<div><b>It works on this computer only, while Mylla runs.</b> For a link that others can open, set <code>share_relay</code> in config.toml.</div>' : ''}
+          </div>`;
+        }
+        await loadSends();
+        drawNav();
+      } finally { b.textContent = 'Send Encrypted Link'; }
+    },
+    async copy(b) {
+      toast(await copy(b.dataset.url) ? 'Link copied' : b.dataset.url);
+    },
+    async revoke(b) {
+      const s = sends.find((x) => x.id === b.dataset.id);
+      if (!s.revoke_pending && !await ask('Revoke this link?', `Nobody can download ${s.name} with it any more. This cannot be undone.`, 'Revoke')) return;
+      const r = await api('/api/send/revoke', { id: s.id });
+      if (r.pending) toast(`Not revoked yet: the link to ${s.name} works until the relay has deleted it. Mylla keeps trying. (${r.pending})`, true);
+      else toast('Revoked the link to ' + s.name);
+      await loadSends();
+      await draw();
+    },
+    async keepMain(b) {
+      const c = activeFiles.find((x) => x.path === b.dataset.path);
+      if (!await ask('Keep the main file?', `${c.conflict_of} stays as it is. The conflict copy ${c.path} is deleted on every device.`, 'Delete the copy')) return;
+      await api('/api/write', { folder: activeFolder, path: c.path, session: SESSION, base: c.base, content: null, why: 'Resolved conflict in Web UI' });
+      toast('Kept ' + c.conflict_of);
+      await draw();
+    },
+    async keepCopy(b) {
+      const c = activeFiles.find((x) => x.path === b.dataset.path);
+      const main = activeFiles.find((x) => x.path === c.conflict_of);
+      if (!await ask('Keep the conflict copy?', `${c.conflict_of} gets the content of ${c.path}, and the copy goes, on every device. What ${c.conflict_of} shows now stays in its history.`, 'Keep the copy')) return;
+      const r = await api('/api/read', { folder: activeFolder, path: c.path, session: SESSION });
+      // A write that builds on both versions settles the conflict.
+      await api('/api/write', {
+        folder: activeFolder, path: c.conflict_of, session: SESSION, base: [...(main?.base ?? []), ...r.base],
+        content: r.content, encoding: r.encoding, why: 'Resolved conflict in Web UI',
+        force: true, // What it has is in the folder already.
+      });
+      toast('Kept the copy as ' + c.conflict_of);
+      await draw();
+    },
+  };
+
+  document.addEventListener('click', async (event) => {
+    const b = event.target.closest('[data-act]');
+    if (!b || b.disabled) return;
+    const changes = ['restore', 'send', 'revoke', 'keepMain', 'keepCopy'].includes(b.dataset.act);
+    if (changes) b.disabled = true;
+    try { await actions[b.dataset.act](b); }
+    catch (e) { toast(e.message, true); }
+    finally { if (changes) b.disabled = false; }
+  });
+
+  // ---- What comes from the daemon.
+
+  async function loadStatus() {
+    const st = await api('/api/status');
+    const before = statusData?.folders.map((f) => f.id).join();
+    statusData = st;
+    $('meInfo').textContent = `${st.agent} (${st.person})${st.seed ? ' · seed' : ''}`;
+    if (!folderNow()) { activeFolder = st.folders[0]?.id ?? null; detail = null; }
+    // The stream has the folders that were there when it began.
+    if (before !== undefined && before !== st.folders.map((f) => f.id).join()) connect();
   }
+  async function loadSends() {
+    // Only who looks at the shares waits for the relay.
+    const r = await api('/api/sends' + (activeView === 'shares' ? '?relay=true' : ''));
+    sends = r.shares;
+    relayError = r.relay_error ?? null;
+  }
+  async function refresh() {
+    try {
+      await Promise.all([loadStatus(), loadSends()]);
+      await draw();
+    } catch (e) {
+      if (!(e instanceof NoAccess)) say(e.message, true);
+      if (!statusData) setHtml($('content'), `<div class="card">${esc(e.message)}</div>`);
+    }
+  }
+
+  let stream = null;
+  let soon = null;
+  function connect() {
+    stream?.close();
+    if (!token) return;
+    stream = new EventSource('/api/watch?token=' + encodeURIComponent(token));
+    stream.onopen = () => say('', false);
+    stream.onmessage = (e) => {
+      const ev = JSON.parse(e.data);
+      activity.unshift(ev);
+      if (activity.length > 200) activity.pop();
+      const isOpen = ev.folder === folderNow()?.name && detail && [ev.path, ev.from].includes(detail.path);
+      if (isOpen) connect.isTouched = true;
+      clearTimeout(soon);
+      soon = setTimeout(async () => {
+        await refresh();
+        if (connect.isTouched && detail && $('dHead')) drawDetail();
+        connect.isTouched = false;
+      }, 150);
+    };
+    stream.onerror = async () => {
+      stream.close();
+      say(DOWN, true);
+      // An old token will not work again; anything else may.
+      try { await api('/api/status'); } catch (e) { if (e instanceof NoAccess) return; }
+      setTimeout(() => { connect(); refresh(); }, 3000);
+    };
+  }
+
+  // Who is connected, and the downloads on a relay, change without an event.
+  setInterval(() => {
+    if (!document.hidden && stream?.readyState === EventSource.OPEN) refresh();
+  }, 15000);
 
   refresh();
-  connectWatch();
+  connect();
 })();
 </script>
 </body>

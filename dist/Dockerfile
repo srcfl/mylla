@@ -14,7 +14,9 @@ COPY crates/mylla crates/mylla
 RUN cargo build --release --locked --bin mylla
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates && adduser -D -u 1000 mylla
+# A new volume takes the owner of the directory that it is mounted on, so /data has to be mylla's.
+RUN apk add --no-cache ca-certificates && adduser -D -u 1000 mylla \
+    && mkdir /data && chown mylla:mylla /data
 COPY --from=build /src/target/release/mylla /usr/local/bin/mylla
 USER mylla
 ENV MYLLA_HOME=/data

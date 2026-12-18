@@ -60,4 +60,6 @@ Mylla encrypts locally, uploads only ciphertext to `mylla.myllra.io`, and prints
 https://mylla.myllra.io/s/<id>#<key>
 ```
 
-You can close your laptop immediately. Anyone can open that link in any browser (decrypted & BLAKE3-verified in WebAssembly) or download via `mylla receive <url>`. Revoking with `mylla sends --revoke <id>` deletes the ciphertext from `mylla.myllra.io` immediately.
+The relay keeps a link for at most 30 days, so it refuses `--expires 0` and anything longer.
+
+You can close your laptop immediately. Anyone can open that link in any browser (decrypted & BLAKE3-verified in WebAssembly) or download via `mylla receive <url>`. Revoking with `mylla sends --revoke <id>` deletes the ciphertext from `mylla.myllra.io`. If the relay cannot be reached, the command says that the link still works, and the laptop's daemon tries again every 30 s.

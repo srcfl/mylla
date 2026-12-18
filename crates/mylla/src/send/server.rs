@@ -1,29 +1,29 @@
 //! HTTP gateway serving capability shares (`/s/<id>`, `/s/<id>/mylla.wasm`, `/s/<id>/manifest`,
-//! `/s/<id>/blob/<hash>`) and zero-knowledge relay upload endpoints (`/v1/upload/...`) for a
+//! `/s/<id>/download`, `/s/<id>/blob/<hash>`) and zero-knowledge relay upload endpoints (`/v1/upload/...`) for a
 //! central Mylla VPS (such as `https://mylla.myllra.io`).
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    Router,
+    Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, put},
+    routing::{get, post, put},
 };
 use data_encoding::HEXLOWER;
 use mylla_core::{
     chunk::MAX_CHUNK,
     id::{FolderId, Hash},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, task::JoinHandle, time::interval};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use super::{
-    CLIENT_HTML, SendError, ShareManager, WASM_BYTES, crypto, now_ms,
+    CLIENT_HTML, COUNTS_HEADER, SendError, ShareManager, TICKET_HEADER, WASM_BYTES, crypto, now_ms,
     relay::{MAX_ENCRYPTED_BLOB, MAX_ENCRYPTED_MANIFEST, RelayStore},
 };
 use crate::store::ContentStore;
@@ -153,6 +153,10 @@ fn router(state: AppState) -> Router {
         .route("/s/{id}/", get(page))
         .route("/s/{id}/mylla.wasm", get(wasm))
         .route("/s/{id}/manifest", get(manifest))
+        .route(
+            "/s/{id}/download",
+            post(start_download).delete(end_download),
+        )
         .route("/s/{id}/blob/{hash}", get(blob))
         .route(
             "/v1/upload/{id}/blob/{hash}",
@@ -162,7 +166,7 @@ fn router(state: AppState) -> Router {
             "/v1/upload/{id}/manifest",
             put(upload_manifest).layer(DefaultBodyLimit::max(MAX_ENCRYPTED_MANIFEST + 1024)),
         )
-        .route("/v1/upload/{id}", delete(delete_upload))
+        .route("/v1/upload/{id}", get(upload_state).delete(delete_upload))
         .with_state(state)
 }
 
@@ -254,6 +258,33 @@ async fn upload_manifest(
     }
 }
 
+/// What the sender of a relayed share may know about it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UploadState {
+    pub downloads: u64,
+}
+
+async fn upload_state(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Response {
+    if let Err(resp) = check_upload_auth(&headers, &state) {
+        return resp;
+    }
+    let meta = match is_valid_hex(&id, 32) {
+        true => state.relay.meta(&id),
+        false => None,
+    };
+    match meta {
+        Some(meta) => Json(UploadState {
+            downloads: meta.downloads,
+        })
+        .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn delete_upload(
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -274,14 +305,15 @@ async fn delete_upload(
 }
 
 fn has_share(state: &AppState, id: &str) -> bool {
-    state.shares.get(id).is_some_and(|r| !r.revoked) || state.relay.has_active(id)
+    state.shares.get(id).is_some_and(|r| !r.revoked) || state.relay.meta(id).is_some()
 }
 
 async fn page(Path(id): Path<String>, State(state): State<AppState>) -> Response {
-    if !is_valid_hex(&id, 32) || !has_share(&state, &id) {
-        return (StatusCode::NOT_FOUND, "share not found").into_response();
-    }
     let mut resp = Html(CLIENT_HTML).into_response();
+    if !is_valid_hex(&id, 32) || !has_share(&state, &id) {
+        // The page itself says to the recipient that the link no longer works.
+        *resp.status_mut() = StatusCode::NOT_FOUND;
+    }
     let headers = resp.headers_mut();
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
@@ -301,10 +333,7 @@ async fn page(Path(id): Path<String>, State(state): State<AppState>) -> Response
     resp
 }
 
-async fn wasm(Path(id): Path<String>, State(state): State<AppState>) -> Response {
-    if !is_valid_hex(&id, 32) || !has_share(&state, &id) {
-        return (StatusCode::NOT_FOUND, "share not found").into_response();
-    }
+async fn wasm() -> Response {
     let mut resp = WASM_BYTES.into_response();
     let headers = resp.headers_mut();
     headers.insert(
@@ -327,7 +356,7 @@ async fn manifest(Path(id): Path<String>, State(state): State<AppState>) -> Resp
         return (StatusCode::NOT_FOUND, "share not found").into_response();
     }
     // Check local shares first, then zero-knowledge relayed shares.
-    let ct = match state.shares.record_download(&id) {
+    let ct = match state.shares.view(&id) {
         Ok(record) => {
             let Ok(key) = record.key_bytes() else {
                 return (StatusCode::INTERNAL_SERVER_ERROR, "corrupt share key").into_response();
@@ -345,7 +374,7 @@ async fn manifest(Path(id): Path<String>, State(state): State<AppState>) -> Resp
         Err(SendError::Gone) => {
             return (StatusCode::GONE, "share expired or exhausted").into_response();
         }
-        Err(SendError::NotFound) => match state.relay.take_manifest(&id) {
+        Err(SendError::NotFound) => match state.relay.manifest(&id) {
             Ok(ct) => ct,
             Err(SendError::Gone) => {
                 return (StatusCode::GONE, "share expired or exhausted").into_response();
@@ -361,23 +390,68 @@ async fn manifest(Path(id): Path<String>, State(state): State<AppState>) -> Resp
     );
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(COUNTS_HEADER, HeaderValue::from_static("yes"));
     resp
 }
 
+/// Counts a download. The answer is its ticket, or empty if the share has no limit.
+async fn start_download(Path(id): Path<String>, State(state): State<AppState>) -> Response {
+    if !is_valid_hex(&id, 32) {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let started = match state.shares.start_download(&id) {
+        Err(SendError::NotFound) => state.relay.start_download(&id),
+        started => started,
+    };
+    match started {
+        Ok(ticket) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            ticket.unwrap_or_default(),
+        )
+            .into_response(),
+        Err(SendError::Gone) => (StatusCode::GONE, "share expired or exhausted").into_response(),
+        Err(SendError::NotFound) => (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response(),
+    }
+}
+
+/// The recipient has the whole file. A share that reached its limit can go then.
+async fn end_download(
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Response {
+    if let (true, Some(ticket)) = (is_valid_hex(&id, 32), ticket(&headers)) {
+        let _ = match state.shares.end_download(&id, ticket) {
+            Err(SendError::NotFound) => state.relay.end_download(&id, ticket),
+            ended => ended,
+        };
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+fn ticket(headers: &HeaderMap) -> Option<&str> {
+    headers.get(TICKET_HEADER)?.to_str().ok()
+}
+
 async fn blob(
+    headers: HeaderMap,
     Path((id, hash_hex)): Path<(String, String)>,
     State(state): State<AppState>,
 ) -> Response {
     if !is_valid_hex(&id, 32) || !is_valid_hex(&hash_hex, 64) {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
+    let ticket = ticket(&headers);
     // Local share path: verify D10 allowlist and encrypt on the fly.
     if let Some(record) = state.shares.get(&id) {
         if record.revoked {
             return (StatusCode::NOT_FOUND, "not found").into_response();
         }
-        if record.is_expired(now_ms()) {
-            return (StatusCode::GONE, "expired").into_response();
+        let now = now_ms();
+        if record.is_expired(now) {
+            return (StatusCode::GONE, "share expired or exhausted").into_response();
         }
         let Ok(raw_hash) = HEXLOWER.decode(hash_hex.as_bytes()) else {
             return (StatusCode::NOT_FOUND, "not found").into_response();
@@ -406,6 +480,9 @@ async fn blob(
         if !allowed.contains(&hash) {
             return (StatusCode::NOT_FOUND, "not found").into_response();
         }
+        if !record.may_fetch(ticket, now) {
+            return (StatusCode::GONE, "share expired or exhausted").into_response();
+        }
         let max = MAX_CHUNK as u64;
         let Ok(Some(plain)) = store.get(hash, max).await else {
             return (StatusCode::NOT_FOUND, "blob missing").into_response();
@@ -416,18 +493,19 @@ async fn blob(
         let Ok(ct) = crypto::seal(&key, &record.id, &hash_hex, &plain) else {
             return (StatusCode::INTERNAL_SERVER_ERROR, "encrypt error").into_response();
         };
-        return encrypted_blob_response(ct);
+        return encrypted_blob_response(ct, ticket.is_some());
     }
 
     // Relayed share path: serve pre-encrypted ciphertext directly from `<home>/relay/<id>/blob/`.
-    match state.relay.get_blob(&id, &hash_hex) {
-        Ok(ct) => encrypted_blob_response(ct),
-        Err(SendError::Gone) => (StatusCode::GONE, "expired").into_response(),
+    match state.relay.get_blob(&id, &hash_hex, ticket) {
+        Ok(ct) => encrypted_blob_response(ct, ticket.is_some()),
+        Err(SendError::Gone) => (StatusCode::GONE, "share expired or exhausted").into_response(),
         Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
 
-fn encrypted_blob_response(ct: Vec<u8>) -> Response {
+/// What came for a ticket is for nobody else, so no cache on the way may keep it.
+fn encrypted_blob_response(ct: Vec<u8>, has_ticket: bool) -> Response {
     let mut resp = ct.into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -435,7 +513,10 @@ fn encrypted_blob_response(ct: Vec<u8>) -> Response {
     );
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3600, immutable"),
+        HeaderValue::from_static(match has_ticket {
+            true => "no-store",
+            false => "public, max-age=3600, immutable",
+        }),
     );
     resp
 }

@@ -265,7 +265,7 @@ async fn send_file(
 }
 
 async fn list_sends(State(daemon): State<Daemon>) -> Reply<types::SendsReply> {
-    Ok(Json(daemon.list_sends()))
+    Ok(Json(daemon.refresh_sends().await))
 }
 
 async fn revoke_send(
@@ -360,7 +360,7 @@ struct WatchQuery {
     folder: Option<String>,
 }
 
-/// New ops of a folder as server-sent events, one `op` event each.
+/// New ops of a folder, or of all folders, as server-sent events, one `op` event each.
 async fn watch(
     State(daemon): State<Daemon>,
     Extension(Stop(stop)): Extension<Stop>,

@@ -281,6 +281,7 @@ fn entry(entry: &Entry, n: Option<String>, gone: Option<&str>) -> LogEntry {
     };
     LogEntry {
         n,
+        folder: None,
         op: entry.id.to_string(),
         version: entry.version.id.to_string(),
         kind: kind(op).into(),
@@ -1044,48 +1045,60 @@ impl Daemon {
         })
     }
 
-    /// Ops of a folder from now on, as they come.
+    /// Ops from now on, as they come: those of a folder, or without one, of all folders that are
+    /// open now.
     pub fn watch(&self, folder: Option<String>) -> Result<mpsc::Receiver<LogEntry>, ApiError> {
-        let target = Target {
-            folder,
-            path: "x".into(),
+        let opens = match folder {
+            None => self.folders(),
+            folder => {
+                let path = "x".into();
+                vec![self.locate(&Target { folder, path })?.0]
+            }
         };
-        let (open, _) = self.locate(&target)?;
         let (tx, rx) = mpsc::channel(256);
+        for open in opens {
+            let (tx, cancel) = (tx.clone(), self.0.cancel.clone());
+            self.0.tasks.spawn(async move {
+                cancel.run_until_cancelled(watch_folder(&open, tx)).await;
+            });
+        }
+        // It does not end while someone listens, also if there is no folder yet.
         let cancel = self.0.cancel.clone();
         self.0.tasks.spawn(async move {
-            let watch = async {
-                let mut changes = open.folder.changes();
-                changes.mark_unchanged();
-                // Where each log is now, without a walk through the history.
-                let now = open
-                    .folder
-                    .view(|engine| highest(&engine.state().frontier()));
-                let Ok(mut seen) = now.await else {
-                    return;
-                };
-                loop {
-                    tokio::select! {
-                        changed = changes.changed() => if changed.is_err() { return },
-                        () = tx.closed() => return,
-                    }
-                    changes.mark_unchanged();
-                    let seen_now = seen.clone();
-                    let new = open.folder.view(move |engine| new_ops(engine, seen_now));
-                    let Ok((new, now)) = new.await else {
-                        return;
-                    };
-                    seen = now;
-                    for entry in new {
-                        if tx.send(entry).await.is_err() {
-                            return;
-                        }
-                    }
-                }
-            };
-            cancel.run_until_cancelled(watch).await;
+            cancel.run_until_cancelled(tx.closed()).await;
         });
         Ok(rx)
+    }
+}
+
+async fn watch_folder(open: &Open, tx: mpsc::Sender<LogEntry>) {
+    let mut changes = open.folder.changes();
+    changes.mark_unchanged();
+    // Where each log is now, without a walk through the history.
+    let now = open
+        .folder
+        .view(|engine| highest(&engine.state().frontier()));
+    let Ok(mut seen) = now.await else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() { return },
+            () = tx.closed() => return,
+        }
+        changes.mark_unchanged();
+        let seen_now = seen.clone();
+        let new = open.folder.view(move |engine| new_ops(engine, seen_now));
+        let Ok((new, now)) = new.await else {
+            return;
+        };
+        seen = now;
+        for mut entry in new {
+            entry.folder = Some(open.genesis.name.clone());
+            if tx.send(entry).await.is_err() {
+                return;
+            }
+        }
     }
 }
 

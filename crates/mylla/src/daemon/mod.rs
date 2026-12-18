@@ -390,11 +390,13 @@ impl Daemon {
                 warn!(dir = %dir.display(), %error, "cannot open the folder");
             }
         }
-        if daemon.0.share_listen.is_some()
-            && let Err(error) = daemon.ensure_share_server().await
-        {
+        if let Err(error) = daemon.resume_shares().await {
             warn!(%error, "cannot start share gateway");
         }
+        let (revoker, cancel) = (daemon.clone(), daemon.0.cancel.clone());
+        daemon.0.tasks.spawn(async move {
+            cancel.run_until_cancelled(revoker.revoke_later()).await;
+        });
         if daemon.0.ui_port.is_some()
             && let Err(error) = daemon.ui_info().await
         {

@@ -6,10 +6,13 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
+use futures_util::{StreamExt, stream};
 use mylla_core::id::FolderId;
-use tracing::warn;
+use tokio::time::sleep;
+use tracing::{debug, info, warn};
 
 use super::{ApiError, Daemon, lock};
 use crate::{
@@ -17,14 +20,29 @@ use crate::{
         RevokeSendReply, SendReply, SendRequest, SendsReply, ShareSummary, Target, UiReply,
     },
     send::{
-        DEFAULT_EXPIRES_SECS, DEFAULT_PORT, ShareRecord, collect_blobs, crypto, export_static,
-        now_ms, safe_filename,
+        DEFAULT_EXPIRES_SECS, DEFAULT_PORT, SendError, ShareRecord, collect_blobs, crypto,
+        export_static, now_ms,
+        relay::MAX_TTL_SECS,
+        safe_filename,
         server::{FolderStoreLookup, ServerConfig, ShareServer},
         upload,
     },
     store::ContentStore,
     ui::{DEFAULT_PORT as UI_DEFAULT_PORT, UiServer},
 };
+
+/// How long until the relay is asked again to delete what was revoked while it could not be reached.
+const REVOKE_AGAIN: Duration = Duration::from_secs(30);
+
+/// Whether only this computer can open a link with this base.
+fn is_local(base_url: &str) -> bool {
+    let host = reqwest::Url::parse(base_url).ok();
+    let host = host.as_ref().and_then(|url| url.host_str());
+    host.is_some_and(|host| {
+        let address = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+        host == "localhost" || address.is_ok_and(|address| address.is_loopback())
+    })
+}
 
 impl Daemon {
     /// Starts the share HTTP gateway on demand (or returns its already-running base URL).
@@ -123,6 +141,15 @@ impl Daemon {
     /// on disk. If `share_relay` is configured, encrypts locally and pushes ciphertext to the
     /// remote relay (e.g. `https://mylla.myllra.io`) so the link works even offline.
     pub async fn send_file(&self, request: SendRequest) -> Result<SendReply, ApiError> {
+        if self.0.share_relay.is_some()
+            && let Some(secs) = request.expires_secs
+            && (secs == 0 || secs > MAX_TTL_SECS)
+        {
+            return Err(ApiError::invalid(
+                "the share relay keeps a link for at most 30 days; let it expire by then, such as \
+                 with --expires 30d",
+            ));
+        }
         let target = Target {
             folder: request.folder.clone(),
             path: request.path.clone(),
@@ -196,7 +223,10 @@ impl Daemon {
             expires_ms,
             max_downloads: request.max_downloads,
             downloads: 0,
+            started: Vec::new(),
             revoked: false,
+            revoke_pending: false,
+            gone: false,
             key: key_b64,
             relay: None,
         };
@@ -219,7 +249,11 @@ impl Daemon {
             let url =
                 upload::upload_to_relay(&*store, &record, relay_url, token, request.expires_secs)
                     .await
-                    .map_err(ApiError::internal)?;
+                    .map_err(|error| {
+                        ApiError::internal(format!(
+                            "the share relay {relay_url} did not take the file: {error}"
+                        ))
+                    })?;
             record.relay = Some(relay_url.trim_end_matches('/').to_owned());
             self.0
                 .shares
@@ -235,6 +269,7 @@ impl Daemon {
             record.url(&base_url)
         };
 
+        let local_only = record.relay.is_none() && is_local(&url);
         Ok(SendReply {
             id: record.id,
             name: record.name,
@@ -244,7 +279,58 @@ impl Daemon {
             expires_ms: record.expires_ms,
             max_downloads: record.max_downloads,
             exported_to,
+            local_only,
         })
+    }
+
+    /// Starts the share gateway if there are links that it has to answer, as after a restart.
+    pub(super) async fn resume_shares(&self) -> Result<(), ApiError> {
+        let now = now_ms();
+        let shares = self.0.shares.list();
+        if self.0.share_listen.is_some()
+            || shares.iter().any(|r| r.relay.is_none() && r.is_active(now))
+        {
+            self.ensure_share_server().await?;
+        }
+        Ok(())
+    }
+
+    /// The shares, after asking the relay how often those on it were downloaded.
+    pub async fn refresh_sends(&self) -> SendsReply {
+        let now = now_ms();
+        let token = self.0.share_upload_token.as_deref().unwrap_or_default();
+        let shares = self.0.shares.list().into_iter();
+        let asked: Vec<_> = shares
+            // Also those that were gone: a relay that was set up wrong for a while has them again.
+            .filter(|r| !r.revoked && !r.is_expired(now))
+            .filter_map(|r| Some((r.id, r.relay?)))
+            .collect();
+        let mut answers = stream::iter(asked)
+            .map(|(id, relay)| async move {
+                let downloads = upload::downloads_on_relay(&relay, token, &id).await;
+                (id, downloads)
+            })
+            .buffer_unordered(8);
+        let mut relay_error = None;
+        let mut said = Vec::new();
+        while let Some((id, downloads)) = answers.next().await {
+            match downloads {
+                Ok(downloads) => said.push((id, downloads)),
+                // The others would wait for the same relay.
+                Err(error) => {
+                    relay_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        drop(answers);
+        if let Err(error) = self.0.shares.relay_said(&said) {
+            warn!(%error, "cannot keep what the relay said about shares");
+        }
+        SendsReply {
+            relay_error,
+            ..self.list_sends()
+        }
     }
 
     pub fn list_sends(&self) -> SendsReply {
@@ -279,11 +365,16 @@ impl Daemon {
                     max_downloads: r.max_downloads,
                     downloads: r.downloads,
                     revoked: r.revoked,
-                    expired: r.is_expired(now) || r.is_exhausted(),
+                    // One that expired is gone from the relay all the same.
+                    revoke_pending: r.revoke_pending && !r.is_expired(now),
+                    expired: r.gone || r.is_expired(now) || r.is_exhausted(),
                 }
             })
             .collect();
-        SendsReply { shares }
+        SendsReply {
+            shares,
+            relay_error: None,
+        }
     }
 
     pub async fn revoke_send(&self, id: &str) -> Result<RevokeSendReply, ApiError> {
@@ -292,15 +383,45 @@ impl Daemon {
             .shares
             .revoke(id)
             .map_err(|_| ApiError::not_found(format!("no unique share matches {id}")))?;
-        if let (Some(relay), Some(token)) = (&rec.relay, self.0.share_upload_token.as_deref())
-            && let Err(error) = upload::delete_from_relay(relay, token, &rec.id).await
-        {
-            warn!(share = %rec.id, %error, "failed to delete revoked share from remote relay");
-        }
+        let pending = match self.revoke_on_relay(&rec).await {
+            Ok(()) => None,
+            Err(error) => {
+                warn!(share = %rec.id, %error, "the relay has not deleted a revoked share yet");
+                Some(error.to_string())
+            }
+        };
         Ok(RevokeSendReply {
             id: rec.id,
             name: rec.name,
-            revoked: rec.revoked,
+            revoked: pending.is_none(),
+            pending,
         })
+    }
+
+    /// Has the relay delete a revoked share, if it is on one.
+    async fn revoke_on_relay(&self, rec: &ShareRecord) -> Result<(), SendError> {
+        let Some(relay) = &rec.relay else {
+            return Ok(());
+        };
+        let token = self.0.share_upload_token.as_deref();
+        let token = token.ok_or_else(|| SendError::Http("share_upload_token is not set".into()))?;
+        upload::delete_from_relay(relay, token, &rec.id).await?;
+        self.0.shares.revoke_done(&rec.id)
+    }
+
+    /// Has the relay delete what was revoked while it could not be reached, for as long as the
+    /// daemon runs.
+    pub(super) async fn revoke_later(self) {
+        loop {
+            let now = now_ms();
+            let shares = self.0.shares.list().into_iter();
+            for rec in shares.filter(|r| r.revoke_pending && !r.is_expired(now)) {
+                match self.revoke_on_relay(&rec).await {
+                    Ok(()) => info!(share = %rec.id, "the relay has deleted a revoked share"),
+                    Err(error) => debug!(share = %rec.id, %error, "a revoked share is still there"),
+                }
+            }
+            sleep(REVOKE_AGAIN).await;
+        }
     }
 }

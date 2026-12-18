@@ -302,7 +302,7 @@ fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "watch",
-            "Waits for changes in a folder, up to `timeout` seconds (at most 25), and returns them.",
+            "Waits for changes in a folder, or in all without one, up to `timeout` seconds (at most 25), and returns them.",
             schema(
                 json!({"folder": folder, "timeout": {"type": "integer"}}),
                 &[],
@@ -316,7 +316,7 @@ fn tools() -> Vec<Tool> {
                     "folder": folder,
                     "path": path,
                     "note": {"type": "string", "description": "Optional encrypted note shown to the recipient."},
-                    "expires_secs": {"type": "integer", "description": "Lifetime in seconds (default 86400; 0 for no expiry)."},
+                    "expires_secs": {"type": "integer", "description": "Lifetime in seconds (default 86400; 0 for no expiry, but a share relay takes at most 30 days)."},
                     "max_downloads": {"type": "integer", "description": "Optional maximum number of downloads."},
                 }),
                 &["path"],
