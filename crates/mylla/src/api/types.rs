@@ -433,6 +433,9 @@ pub struct LogReply {
 pub struct LogEntry {
     /// `v1` is the oldest version of the file. Only for `log`.
     pub n: Option<String>,
+    /// The folder's name. Only for `watch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
     pub op: String,
     pub version: String,
     /// `put`, `delete`, `move`, `restore`, `merge` or `purge`. A purge has the version that it
@@ -716,7 +719,8 @@ pub struct SendRequest {
     /// Optional note shown after the recipient decrypts the manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// Lifetime in seconds (default 24 hours; 0 means no expiry).
+    /// Lifetime in seconds (default 24 hours; 0 means no expiry). A share relay takes at most 30
+    /// days, and not 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -739,6 +743,9 @@ pub struct SendReply {
     pub max_downloads: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exported_to: Option<String>,
+    /// Whether the link works on this computer only, since there is no share relay or public URL.
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -755,14 +762,23 @@ pub struct ShareSummary {
     pub expires_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_downloads: Option<u64>,
+    /// For a share on a relay, as the relay last said.
     pub downloads: u64,
     pub revoked: bool,
+    /// Whether it was revoked while the relay could not be reached. The link works until this
+    /// device has reached the relay.
+    #[serde(default)]
+    pub revoke_pending: bool,
+    /// Whether it expired or reached its download limit.
     pub expired: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendsReply {
     pub shares: Vec<ShareSummary>,
+    /// Why the relay did not say how often its shares were downloaded, if it did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -774,7 +790,12 @@ pub struct RevokeSendRequest {
 pub struct RevokeSendReply {
     pub id: String,
     pub name: String,
+    /// Whether the link no longer works.
     pub revoked: bool,
+    /// Why the relay has not deleted the share yet, if so. The link works until it has, and the
+    /// daemon keeps trying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

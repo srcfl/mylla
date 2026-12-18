@@ -14,7 +14,7 @@ use std::{
 use mylla_core::chunk::MAX_CHUNK;
 use serde::{Deserialize, Serialize};
 
-use super::{SendError, now_ms};
+use super::{SendError, Started, may_fetch, now_ms, start_download};
 
 /// Maximum encrypted blob size: 256 KiB chunk + 16-byte AES-GCM tag.
 pub const MAX_ENCRYPTED_BLOB: usize = MAX_CHUNK + 16;
@@ -22,7 +22,7 @@ pub const MAX_ENCRYPTED_BLOB: usize = MAX_CHUNK + 16;
 pub const MAX_ENCRYPTED_MANIFEST: usize = 64 * 1024;
 /// Default total relay disk budget (20 GiB).
 pub const DEFAULT_MAX_BYTES: u64 = 20 * 1024 * 1024 * 1024;
-/// Default maximum share lifetime accepted by a relay (30 days).
+/// The longest that a relay keeps a share (30 days). It refuses a longer one, and one without end.
 pub const MAX_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 
 const RELAY_DIR: &str = "relay";
@@ -38,6 +38,8 @@ pub struct RelayMeta {
     pub max_downloads: Option<u64>,
     #[serde(default)]
     pub downloads: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub started: Vec<Started>,
     #[serde(default)]
     pub total_bytes: u64,
     #[serde(default)]
@@ -51,6 +53,12 @@ impl RelayMeta {
 
     pub fn is_exhausted(&self) -> bool {
         self.max_downloads.is_some_and(|max| self.downloads >= max)
+    }
+
+    /// Whether the share can be deleted: nobody may open it, and no download goes on.
+    fn is_over(&self, now: i64) -> bool {
+        let is_fetched = self.started.iter().any(|download| now < download.until_ms);
+        self.is_expired(now) || (self.is_exhausted() && !is_fetched)
     }
 }
 
@@ -143,6 +151,7 @@ impl RelayStore {
             expires_ms: Some(now_ms().saturating_add(3600 * 1000)),
             max_downloads: None,
             downloads: 0,
+            started: Vec::new(),
             total_bytes: 0,
             finalized: false,
         });
@@ -166,6 +175,13 @@ impl RelayStore {
                 "encrypted manifest size out of bounds".into(),
             ));
         }
+        // The sender is told, rather than given a link that ends at another time than it says.
+        let ttl = expires_secs.unwrap_or(super::DEFAULT_EXPIRES_SECS);
+        if ttl == 0 || ttl > MAX_TTL_SECS {
+            return Err(SendError::Verify(
+                "this relay keeps a share for at most 30 days".into(),
+            ));
+        }
         let _g = lock(&self.mu);
         let dir = self.share_dir(id);
         fs::create_dir_all(&dir)?;
@@ -174,10 +190,6 @@ impl RelayStore {
         fs::rename(&tmp, dir.join("manifest"))?;
 
         let now = now_ms();
-        let ttl = expires_secs
-            .filter(|&s| s > 0)
-            .map(|s| s.min(MAX_TTL_SECS))
-            .unwrap_or(super::DEFAULT_EXPIRES_SECS);
         let expires_ms = Some(now.saturating_add((ttl as i64).saturating_mul(1000)));
 
         let mut meta = self.read_meta_unlocked(id).unwrap_or(RelayMeta {
@@ -186,6 +198,7 @@ impl RelayStore {
             expires_ms,
             max_downloads,
             downloads: 0,
+            started: Vec::new(),
             total_bytes: 0,
             finalized: false,
         });
@@ -197,38 +210,68 @@ impl RelayStore {
         Ok(meta)
     }
 
-    /// Whether a finalized, non-expired share with `id` exists on this relay.
-    pub fn has_active(&self, id: &str) -> bool {
+    /// What the relay knows about a finalized share.
+    pub fn meta(&self, id: &str) -> Option<RelayMeta> {
         let _g = lock(&self.mu);
-        self.read_meta_unlocked(id)
-            .is_some_and(|m| m.finalized && !m.is_expired(now_ms()))
+        self.read_meta_unlocked(id).filter(|m| m.finalized)
     }
 
-    /// Reads the encrypted manifest for a relayed share and increments its download counter.
-    pub fn take_manifest(&self, id: &str) -> Result<Vec<u8>, SendError> {
-        let _g = lock(&self.mu);
-        let mut meta = self.read_meta_unlocked(id).ok_or(SendError::NotFound)?;
-        if !meta.finalized {
-            return Err(SendError::NotFound);
-        }
-        if meta.is_expired(now_ms()) || meta.is_exhausted() {
-            return Err(SendError::Gone);
-        }
-        let bytes =
-            fs::read(self.share_dir(id).join("manifest")).map_err(|_| SendError::NotFound)?;
-        meta.downloads += 1;
-        self.write_meta_unlocked(&meta)?;
-        Ok(bytes)
-    }
-
-    /// Reads an encrypted blob for a relayed share (strictly isolated to `<home>/relay/<id>/blob/`).
-    pub fn get_blob(&self, id: &str, hash_hex: &str) -> Result<Vec<u8>, SendError> {
-        let _g = lock(&self.mu);
+    fn unexpired(&self, id: &str, now: i64) -> Result<RelayMeta, SendError> {
         let meta = self.read_meta_unlocked(id).ok_or(SendError::NotFound)?;
         if !meta.finalized {
             return Err(SendError::NotFound);
         }
-        if meta.is_expired(now_ms()) {
+        if meta.is_expired(now) {
+            return Err(SendError::Gone);
+        }
+        Ok(meta)
+    }
+
+    /// Reads the encrypted manifest of a relayed share. That does not count as a download.
+    pub fn manifest(&self, id: &str) -> Result<Vec<u8>, SendError> {
+        let _g = lock(&self.mu);
+        if self.unexpired(id, now_ms())?.is_exhausted() {
+            return Err(SendError::Gone);
+        }
+        fs::read(self.share_dir(id).join("manifest")).map_err(|_| SendError::NotFound)
+    }
+
+    /// Counts a download that starts, and returns its ticket if the share has a limit.
+    pub fn start_download(&self, id: &str) -> Result<Option<String>, SendError> {
+        let now = now_ms();
+        let _g = lock(&self.mu);
+        let mut meta = self.unexpired(id, now)?;
+        let ticket = start_download(
+            meta.max_downloads,
+            &mut meta.downloads,
+            &mut meta.started,
+            now,
+        )?;
+        self.write_meta_unlocked(&meta)?;
+        Ok(ticket)
+    }
+
+    /// The recipient has the whole file, so the ticket is of no more use.
+    pub fn end_download(&self, id: &str, ticket: &str) -> Result<(), SendError> {
+        let _g = lock(&self.mu);
+        let mut meta = self.unexpired(id, now_ms())?;
+        meta.started.retain(|download| download.ticket != ticket);
+        self.write_meta_unlocked(&meta)?;
+        Ok(())
+    }
+
+    /// Reads an encrypted blob for a relayed share (strictly isolated to `<home>/relay/<id>/blob/`).
+    /// On a share with a limit, only a download that started may.
+    pub fn get_blob(
+        &self,
+        id: &str,
+        hash_hex: &str,
+        ticket: Option<&str>,
+    ) -> Result<Vec<u8>, SendError> {
+        let now = now_ms();
+        let _g = lock(&self.mu);
+        let meta = self.unexpired(id, now)?;
+        if !may_fetch(meta.max_downloads, &meta.started, ticket, now) {
             return Err(SendError::Gone);
         }
         fs::read(self.share_dir(id).join("blob").join(hash_hex)).map_err(|_| SendError::NotFound)
@@ -245,7 +288,8 @@ impl RelayStore {
         Ok(true)
     }
 
-    /// Deletes all expired or exhausted share directories and returns how many were removed.
+    /// Deletes the shares that expired, or that reached their limit once no download of them goes
+    /// on, and returns how many.
     pub fn reap_expired(&self) -> usize {
         let _g = lock(&self.mu);
         let Ok(entries) = fs::read_dir(&self.root) else {
@@ -261,11 +305,58 @@ impl RelayStore {
             let expired = fs::read(path.join(META_FILE))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<RelayMeta>(&b).ok())
-                .is_none_or(|m| m.is_expired(now) || m.is_exhausted());
+                .is_none_or(|m| m.is_over(now));
             if expired && fs::remove_dir_all(&path).is_ok() {
                 removed += 1;
             }
         }
         removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef";
+
+    /// Someone who downloads a large file may take longer than the reaper waits.
+    #[test]
+    fn a_used_up_share_stays_until_its_download_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay = RelayStore::open(dir.path(), DEFAULT_MAX_BYTES);
+        relay
+            .finalize_manifest(ID, b"sealed", Some(60), Some(1))
+            .unwrap();
+        assert_eq!(relay.reap_expired(), 0);
+        let ticket = relay.start_download(ID).unwrap().unwrap();
+        assert!(matches!(relay.manifest(ID), Err(SendError::Gone)));
+        assert!(matches!(relay.start_download(ID), Err(SendError::Gone)));
+        assert_eq!(relay.reap_expired(), 0);
+        relay.end_download(ID, &ticket).unwrap();
+        assert_eq!(relay.reap_expired(), 1);
+        assert!(relay.meta(ID).is_none());
+    }
+
+    #[test]
+    fn a_download_that_never_ends_does_not_keep_a_share() {
+        let now = now_ms();
+        let mut meta = RelayMeta {
+            id: ID.into(),
+            created_ms: now,
+            expires_ms: None,
+            max_downloads: Some(1),
+            downloads: 1,
+            started: vec![Started {
+                ticket: "t".into(),
+                until_ms: now + 1,
+            }],
+            total_bytes: 0,
+            finalized: true,
+        };
+        assert!(!meta.is_over(now));
+        assert!(meta.is_over(now + 1));
+        meta.max_downloads = None;
+        assert!(!meta.is_over(now + 1));
     }
 }

@@ -227,10 +227,12 @@ enum Command {
         /// Encrypted note shown to the recipient after decryption.
         #[arg(long)]
         note: Option<String>,
-        /// How long the link stays active, such as 30m, 24h, or 0 for no expiry.
+        /// How long the link stays active, such as 30m or 7d; 24h without it. 0 is for no expiry. A
+        /// share relay keeps a link for at most 30 days, so it takes neither 0 nor longer.
         #[arg(long)]
         expires: Option<String>,
-        /// Optional maximum number of downloads before the link stops working.
+        /// Optional maximum number of downloads before the link stops working. Opening the page does
+        /// not count.
         #[arg(long)]
         max_downloads: Option<u64>,
         /// Export a self-contained static directory (`s/<id>/...`) for S3, R2, or nginx hosting.
@@ -435,8 +437,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     reply.url,
                     reply.root
                 );
-                if let Some(exp) = reply.expires_ms {
-                    text.push_str(&format!("Expires: {}\n", time(exp)));
+                let expires = reply.expires_ms.map_or("never".to_owned(), time);
+                text.push_str(&format!("Expires: {expires}\n"));
+                if let Some(max) = reply.max_downloads {
+                    text.push_str(&format!("Downloads: at most {max}\n"));
+                }
+                if reply.local_only {
+                    text.push_str(
+                        "\nNote: this link works on this computer only, while the daemon runs. For a \
+                         link that others can open, set share_relay in config.toml.\n",
+                    );
                 }
                 if let Some(dir) = &reply.exported_to {
                     text.push_str(&format!("Static bundle exported to: {}\n", shown(dir)));
@@ -447,13 +457,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Sends { revoke } => {
             if let Some(id) = revoke {
                 let reply = client()?.revoke_send(&id).await?;
-                return print.out(&reply, || {
-                    format!(
-                        "Revoked share {} ({}).\n",
-                        short(&reply.id),
-                        shown(&reply.name)
-                    )
-                });
+                let what = format!("{} ({})", short(&reply.id), shown(&reply.name));
+                if let Some(why) = &reply.pending {
+                    if print.json {
+                        print.out(&reply, String::new)?;
+                    }
+                    anyhow::bail!(
+                        "share {what} is not revoked yet: the relay has not deleted it, so the link \
+                         still works. The daemon keeps trying. ({})",
+                        shown(why)
+                    );
+                }
+                return print.out(&reply, || format!("Revoked share {what}.\n"));
             }
             let reply = client()?.sends().await?;
             print.out(&reply, || {
@@ -462,21 +477,36 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 let mut text = String::new();
                 for s in &reply.shares {
-                    let state = if s.revoked {
+                    let max = s.max_downloads;
+                    let state = if s.revoke_pending {
+                        "not revoked yet"
+                    } else if s.revoked {
                         "revoked"
+                    } else if max.is_some_and(|max| s.downloads >= max) {
+                        "used up"
                     } else if s.expired {
                         "expired"
                     } else {
                         "active"
                     };
                     text.push_str(&format!(
-                        "{}  {:7}  {:>9}  {} dl  {}\n  {}\n",
+                        "{}  {:7}  {:>9}  {}{} dl  {}\n",
                         short(&s.id),
                         state,
                         bytes(s.size),
                         s.downloads,
+                        max.map_or(String::new(), |max| format!("/{max}")),
                         shown(&s.name),
-                        s.url
+                    ));
+                    if state == "active" {
+                        let expires = s.expires_ms.map_or("never".to_owned(), time);
+                        text.push_str(&format!("  {}\n  expires: {expires}\n", s.url));
+                    }
+                }
+                if let Some(why) = &reply.relay_error {
+                    text.push_str(&format!(
+                        "\nThe share relay did not answer, so the number of downloads may be old: {}\n",
+                        shown(why)
                     ));
                 }
                 text
@@ -516,11 +546,20 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Mcp { session } => Mcp::new(client()?, session).run().await,
         Command::Share { dir, channel } => {
             let path = absolute(&dir)?.display().to_string();
+            let has_channel = channel.is_some();
             let reply = client()?.share(&ShareRequest { path, channel }).await?;
             print.out(&reply, || {
+                let name = shown(&reply.name);
+                if !has_channel {
+                    // A ticket alone lets nobody in (spec §4.6).
+                    return format!(
+                        "Shared {name}. To let another device in, run this here, and then what it \
+                         prints on that device:\n\n  mylla pair --folder {}\n",
+                        quoted(&reply.name)
+                    );
+                }
                 let mut text = format!(
-                    "Shared {}. Others join it with:\n\n  mylla join {}\n",
-                    shown(&reply.name),
+                    "Shared {name}. Others join it with:\n\n  mylla join {}\n",
                     reply.ticket
                 );
                 if reply.posted {
@@ -539,6 +578,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 _ => ticket,
             };
             let parsed: crate::ticket::Ticket = ticket.parse()?;
+            let has_channel = parsed.channel.is_some();
             let dir = match dir {
                 Some(dir) => dir,
                 None => new_dir_for(&parsed.genesis.name)?,
@@ -555,8 +595,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     || " (without a directory)".to_owned(),
                     |path| format!(" in {}", shown(path)),
                 );
+                // Where the folder has a channel, the members read this device's binding there.
+                let how = match has_channel {
+                    true => "",
+                    false => {
+                        " The folder has no channel, so a member has to run `mylla pair --folder` \
+                         and this device the command that it prints."
+                    }
+                };
                 format!(
-                    "Joined {}{place}. Its files come once a member has let this device in.\n",
+                    "Joined {}{place}. Its files come once a member has let this device in.{how}\n",
                     shown(&reply.name)
                 )
             })
@@ -1291,6 +1339,15 @@ fn short(id: &str) -> &str {
     &id[..id.len().min(12)]
 }
 
+/// A name as one word of a shell command.
+fn quoted(name: &str) -> String {
+    let is_plain = |c: char| c.is_alphanumeric() || "._-".contains(c);
+    match !name.starts_with('-') && name.chars().all(is_plain) {
+        true => name.to_owned(),
+        false => format!("'{}'", shown(name).replace('\'', r"'\''")),
+    }
+}
+
 fn name(handle: &str) -> String {
     match handle {
         "" => "?".into(),
@@ -1606,6 +1663,14 @@ mod tests {
     #[test]
     fn a_line_cannot_drive_the_terminal_but_keeps_its_tabs() {
         assert_eq!(content("a\tb\x1b[2J"), "a\tb\\u{1b}[2J");
+    }
+
+    #[test]
+    fn a_folder_name_is_one_word_of_a_command() {
+        assert_eq!(quoted("sauna-docs"), "sauna-docs");
+        assert_eq!(quoted("Möten 2026"), "'Möten 2026'");
+        assert_eq!(quoted("it's"), r"'it'\''s'");
+        assert_eq!(quoted("-x"), "'-x'");
     }
 
     #[test]

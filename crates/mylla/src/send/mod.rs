@@ -40,7 +40,54 @@ pub const CLIENT_HTML: &str = include_str!("client.html");
 pub const DEFAULT_PORT: u16 = 47914;
 /// Default share lifetime (24 hours).
 pub const DEFAULT_EXPIRES_SECS: u64 = 24 * 60 * 60;
+/// How long a download that started may go on, on a share with a download limit. Until then, or
+/// until the recipient says that it has the file, a share that reached its limit is kept.
+pub const DOWNLOAD_LASTS_MS: i64 = 24 * 60 * 60 * 1000;
+/// On a manifest: this server counts downloads, so `POST /s/<id>/download` before the blobs. Where
+/// a share is static files, nobody counts, and the header is not there.
+pub const COUNTS_HEADER: &str = "x-mylla-counts-downloads";
+/// The ticket of a download, on requests for blobs and when it ends.
+pub const TICKET_HEADER: &str = "x-mylla-ticket";
 const SHARES_FILE: &str = "shares.json";
+
+/// A download that started on a share with a download limit. Only who has its ticket may fetch the
+/// file's blobs, also once the limit is reached.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Started {
+    pub ticket: String,
+    pub until_ms: i64,
+}
+
+/// Counts a download, and returns its ticket if the share has a limit. Opening the page is not a
+/// download.
+fn start_download(
+    max: Option<u64>,
+    downloads: &mut u64,
+    started: &mut Vec<Started>,
+    now: i64,
+) -> Result<Option<String>, SendError> {
+    started.retain(|download| now < download.until_ms);
+    if max.is_some_and(|max| *downloads >= max) {
+        return Err(SendError::Gone);
+    }
+    *downloads += 1;
+    Ok(max.map(|_| {
+        let ticket = crypto::random_share_id();
+        started.push(Started {
+            ticket: ticket.clone(),
+            until_ms: now.saturating_add(DOWNLOAD_LASTS_MS),
+        });
+        ticket
+    }))
+}
+
+/// Whether a blob may be fetched with this ticket, or without one if the share has no limit.
+fn may_fetch(max: Option<u64>, started: &[Started], ticket: Option<&str>, now: i64) -> bool {
+    max.is_none()
+        || started
+            .iter()
+            .any(|download| now < download.until_ms && Some(&*download.ticket) == ticket)
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
@@ -79,10 +126,20 @@ pub struct ShareRecord {
     pub expires_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_downloads: Option<u64>,
+    /// For a share on a relay, as the relay last said.
     #[serde(default)]
     pub downloads: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub started: Vec<Started>,
     #[serde(default)]
     pub revoked: bool,
+    /// Whether the relay still has to delete the share, since it could not be reached when the
+    /// share was revoked. The link works until then.
+    #[serde(default)]
+    pub revoke_pending: bool,
+    /// Whether the relay said last that it does not have the share, as once its limit is reached.
+    #[serde(default)]
+    pub gone: bool,
     /// Base64url-encoded 32-byte AES-256-GCM key, stored locally in mode 0600 `shares.json` so
     /// the live gateway can encrypt blobs on the fly without duplicating files.
     pub key: String,
@@ -99,6 +156,16 @@ impl ShareRecord {
 
     pub fn is_exhausted(&self) -> bool {
         self.max_downloads.is_some_and(|max| self.downloads >= max)
+    }
+
+    /// Whether the link still works, as far as this device knows.
+    pub fn is_active(&self, now_ms: i64) -> bool {
+        !self.revoked && !self.gone && !self.is_expired(now_ms) && !self.is_exhausted()
+    }
+
+    /// Whether a blob may be fetched with this ticket.
+    pub fn may_fetch(&self, ticket: Option<&str>, now_ms: i64) -> bool {
+        may_fetch(self.max_downloads, &self.started, ticket, now_ms)
     }
 
     pub fn manifest(&self) -> Manifest {
@@ -225,6 +292,7 @@ impl ShareManager {
         lock(&self.records).get(id).cloned()
     }
 
+    /// Revokes a share. One on a relay is pending until [`Self::revoke_done`].
     pub fn revoke(&self, prefix: &str) -> Result<ShareRecord, SendError> {
         let mut records = lock(&self.records);
         let matches: Vec<String> = records
@@ -238,27 +306,75 @@ impl ShareManager {
         let id = &matches[0];
         let rec = records.get_mut(id).ok_or(SendError::NotFound)?;
         rec.revoked = true;
+        rec.revoke_pending = rec.relay.is_some();
         let out = rec.clone();
         self.save_locked(&records)?;
         lock(&self.allowed).remove(id);
         Ok(out)
     }
 
-    /// Checks that the share is active and increments its download count atomically.
-    pub fn record_download(&self, id: &str) -> Result<ShareRecord, SendError> {
+    /// The relay has deleted a revoked share.
+    pub fn revoke_done(&self, id: &str) -> Result<(), SendError> {
+        let mut records = lock(&self.records);
+        let rec = records.get_mut(id).ok_or(SendError::NotFound)?;
+        rec.revoke_pending = false;
+        self.save_locked(&records)
+    }
+
+    /// Keeps what the relay says about shares: how often each was downloaded, or `None` if it no
+    /// longer has it.
+    pub fn relay_said(&self, said: &[(String, Option<u64>)]) -> Result<(), SendError> {
+        let mut records = lock(&self.records);
+        let mut is_new = false;
+        for (id, downloads) in said {
+            let Some(rec) = records.get_mut(id) else {
+                continue;
+            };
+            let downloads_now = downloads.unwrap_or(rec.downloads);
+            is_new |= rec.downloads != downloads_now || rec.gone != downloads.is_none();
+            rec.downloads = downloads_now;
+            rec.gone = downloads.is_none();
+        }
+        match is_new {
+            true => self.save_locked(&records),
+            false => Ok(()),
+        }
+    }
+
+    /// The share, if someone may open it now.
+    pub fn view(&self, id: &str) -> Result<ShareRecord, SendError> {
+        let rec = self.get(id).ok_or(SendError::NotFound)?;
+        if rec.revoked {
+            return Err(SendError::NotFound);
+        }
+        if rec.is_expired(now_ms()) || rec.is_exhausted() {
+            return Err(SendError::Gone);
+        }
+        Ok(rec)
+    }
+
+    /// Counts a download that starts, and returns its ticket if the share has a limit.
+    pub fn start_download(&self, id: &str) -> Result<Option<String>, SendError> {
         let now = now_ms();
         let mut records = lock(&self.records);
         let rec = records.get_mut(id).ok_or(SendError::NotFound)?;
         if rec.revoked {
             return Err(SendError::NotFound);
         }
-        if rec.is_expired(now) || rec.is_exhausted() {
+        if rec.is_expired(now) {
             return Err(SendError::Gone);
         }
-        rec.downloads += 1;
-        let out = rec.clone();
+        let ticket = start_download(rec.max_downloads, &mut rec.downloads, &mut rec.started, now)?;
         self.save_locked(&records)?;
-        Ok(out)
+        Ok(ticket)
+    }
+
+    /// The recipient has the whole file, so the ticket is of no more use.
+    pub fn end_download(&self, id: &str, ticket: &str) -> Result<(), SendError> {
+        let mut records = lock(&self.records);
+        let rec = records.get_mut(id).ok_or(SendError::NotFound)?;
+        rec.started.retain(|download| download.ticket != ticket);
+        self.save_locked(&records)
     }
 
     /// Returns the cached blob allowlist for `record`, computing it once from `store` if needed.

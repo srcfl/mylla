@@ -305,11 +305,26 @@ async fn api_send(
     }
 }
 
-async fn api_sends(headers: HeaderMap, State(state): State<UiState>) -> Response {
+#[derive(Deserialize)]
+struct SendsQuery {
+    /// Whether to ask the relay how often its shares were downloaded.
+    #[serde(default)]
+    relay: bool,
+}
+
+async fn api_sends(
+    headers: HeaderMap,
+    State(state): State<UiState>,
+    Query(query): Query<SendsQuery>,
+) -> Response {
     if let Err(r) = check_auth(&headers, &state, None) {
         return r;
     }
-    Json(state.daemon.list_sends()).into_response()
+    Json(match query.relay {
+        true => state.daemon.refresh_sends().await,
+        false => state.daemon.list_sends(),
+    })
+    .into_response()
 }
 
 async fn api_send_revoke(

@@ -125,6 +125,10 @@
   let wasm = null;
   let aesKey = null;
   let manifest = null;
+  // Whether the server counts downloads, and the ticket of one that started: none yet, or empty if
+  // the share has no limit. A download that stopped half-way goes on with the same ticket.
+  let counts = false;
+  let ticket = null;
 
   function deriveNonce(label) {
     const aad = enc.encode(shareId + ':' + label);
@@ -183,6 +187,7 @@
         if (manResp.status === 404) throw new Error('Share not found or revoked.');
         throw new Error('Server returned HTTP ' + manResp.status);
       }
+      counts = manResp.headers.has('x-mylla-counts-downloads');
       const manCipher = new Uint8Array(await manResp.arrayBuffer());
       const manPlain = await decryptBlob('manifest', manCipher);
       manifest = JSON.parse(dec.decode(manPlain));
@@ -200,15 +205,32 @@
       setStatus('Manifest decrypted & ready. Click to download and verify.');
     } catch (e) {
       $('title').textContent = 'Unable to open share';
+      $('dl').style.display = 'none';
       setStatus(e.message || String(e), 'err');
     }
   }
 
   async function fetchAndDecrypt(hashHex) {
-    const resp = await fetch(baseUrl + '/blob/' + hashHex);
+    const resp = await fetch(baseUrl + '/blob/' + hashHex, { headers: ticket ? { 'x-mylla-ticket': ticket } : {} });
     if (!resp.ok) throw new Error('Failed to fetch blob ' + hashHex.slice(0, 12) + ' (HTTP ' + resp.status + ')');
     const ct = new Uint8Array(await resp.arrayBuffer());
     return decryptBlob(hashHex, ct);
+  }
+
+  // From here on it counts as a download. Opening the page does not.
+  async function start() {
+    if (!counts || ticket !== null) return;
+    const resp = await fetch(baseUrl + '/download', { method: 'POST' });
+    if (resp.status === 410) throw new Error('This share has expired or reached its download limit.');
+    if (resp.status === 404) throw new Error('Share not found or revoked.');
+    if (!resp.ok) throw new Error('Server returned HTTP ' + resp.status);
+    ticket = await resp.text();
+  }
+
+  // The file is here, so it does not matter whether the server hears of it.
+  function end() {
+    if (ticket) fetch(baseUrl + '/download', { method: 'DELETE', headers: { 'x-mylla-ticket': ticket } }).catch(() => {});
+    ticket = null;
   }
 
   async function download() {
@@ -257,6 +279,7 @@
     const t0 = performance.now();
 
     try {
+      await start();
       // Collect batches of chunks between tree nodes so we can fetch 6 chunks in parallel!
       const CONCURRENCY = 6;
       while (true) {
@@ -332,12 +355,13 @@
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 5000);
       }
+      end();
       $('bar').style.width = '100%';
       const secs = ((performance.now() - t0) / 1000).toFixed(2);
       setStatus(`Verified & saved ${fmtSize(doneBytes)} (${verifiedChunks} chunks) in ${secs}s. BLAKE3 root matched.`, 'ok');
     } catch (e) {
       if (writable) { try { await writable.abort(); } catch (_) {} }
-      setStatus('Verification failed: ' + (e.message || String(e)), 'err');
+      setStatus('Download failed: ' + (e.message || String(e)), 'err');
     } finally {
       wasm.dealloc(hashPtr, 32);
       wasm.walk_free(handle);

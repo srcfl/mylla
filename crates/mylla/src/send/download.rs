@@ -19,7 +19,7 @@ use mylla_core::{
 };
 
 use super::{
-    SendError,
+    COUNTS_HEADER, SendError, TICKET_HEADER,
     crypto::{self, Manifest},
     safe_filename,
 };
@@ -61,7 +61,9 @@ pub async fn receive(url: &str, out: Option<&Path>) -> Result<Received, SendErro
         .build()
         .map_err(|e| SendError::Http(e.to_string()))?;
 
-    let man_ct = fetch_bytes(&client, &format!("{base}/manifest")).await?;
+    let resp = get(&client, &format!("{base}/manifest"), None).await?;
+    let counts = resp.headers().contains_key(COUNTS_HEADER);
+    let man_ct = body(resp).await?;
     let man_plain = crypto::open(&key, &share_id, "manifest", &man_ct)?;
     let manifest: Manifest = serde_json::from_slice(&man_plain)
         .map_err(|e| SendError::Verify(format!("invalid manifest JSON: {e}")))?;
@@ -87,6 +89,12 @@ pub async fn receive(url: &str, out: Option<&Path>) -> Result<Received, SendErro
         Some(path) => path.to_owned(),
         None => PathBuf::from(safe_filename(&manifest.name)),
     };
+    // From here on it counts as a download.
+    let ticket = match counts {
+        true => start(&client, &base).await?,
+        false => None,
+    };
+    let ticket = ticket.as_deref();
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -125,7 +133,8 @@ pub async fn receive(url: &str, out: Option<&Path>) -> Result<Received, SendErro
                     let share_id = &share_id;
                     async move {
                         let hex = HEXLOWER.encode(&id.0);
-                        let ct = fetch_bytes(client, &format!("{base}/blob/{hex}")).await?;
+                        let url = format!("{base}/blob/{hex}");
+                        let ct = body(get(client, &url, ticket).await?).await?;
                         let plain = crypto::open(&key, share_id, &hex, &ct)?;
                         if Hash::of(&plain) != id {
                             return Err(SendError::Verify(format!("chunk hash mismatch for {id}")));
@@ -146,7 +155,8 @@ pub async fn receive(url: &str, out: Option<&Path>) -> Result<Received, SendErro
 
             if let Some(node_id) = pending_node {
                 let hex = HEXLOWER.encode(&node_id.0);
-                let ct = fetch_bytes(&client, &format!("{base}/blob/{hex}")).await?;
+                let url = format!("{base}/blob/{hex}");
+                let ct = body(get(&client, &url, ticket).await?).await?;
                 let plain = crypto::open(&key, &share_id, &hex, &ct)?;
                 walk.enter(Bytes::from(plain))
                     .map_err(|e| SendError::Verify(e.to_string()))?;
@@ -173,6 +183,15 @@ pub async fn receive(url: &str, out: Option<&Path>) -> Result<Received, SendErro
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    if let Some(ticket) = ticket {
+        // The file is here, so it does not matter whether the server hears of it.
+        let url = format!("{base}/download");
+        let _ = client
+            .delete(url)
+            .header(TICKET_HEADER, ticket)
+            .send()
+            .await;
+    }
 
     Ok(Received {
         path: dest,
@@ -183,22 +202,46 @@ pub async fn receive(url: &str, out: Option<&Path>) -> Result<Received, SendErro
     })
 }
 
-async fn fetch_bytes(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, SendError> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| SendError::Http(e.to_string()))?;
+/// Starts a download, and returns its ticket if the share has a limit.
+async fn start(client: &reqwest::Client, base: &str) -> Result<Option<String>, SendError> {
+    let url = format!("{base}/download");
+    let ticket = body(checked(client.post(&url).send().await, &url)?).await?;
+    let ticket = String::from_utf8(ticket)
+        .map_err(|_| SendError::Verify("the ticket of the download is not text".into()))?;
+    Ok(Some(ticket).filter(|ticket| !ticket.is_empty()))
+}
+
+async fn get(
+    client: &reqwest::Client,
+    url: &str,
+    ticket: Option<&str>,
+) -> Result<reqwest::Response, SendError> {
+    let request = client.get(url);
+    let request = match ticket {
+        Some(ticket) => request.header(TICKET_HEADER, ticket),
+        None => request,
+    };
+    checked(request.send().await, url)
+}
+
+fn checked(
+    resp: Result<reqwest::Response, reqwest::Error>,
+    url: &str,
+) -> Result<reqwest::Response, SendError> {
+    let resp = resp.map_err(|e| SendError::Http(e.to_string()))?;
     match resp.status() {
-        reqwest::StatusCode::OK => resp
-            .bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| SendError::Http(e.to_string())),
+        reqwest::StatusCode::OK => Ok(resp),
         reqwest::StatusCode::NOT_FOUND => Err(SendError::NotFound),
         reqwest::StatusCode::GONE => Err(SendError::Gone),
         other => Err(SendError::Http(format!("HTTP {other} from {url}"))),
     }
+}
+
+async fn body(resp: reqwest::Response) -> Result<Vec<u8>, SendError> {
+    let bytes = resp.bytes().await;
+    bytes
+        .map(|b| b.to_vec())
+        .map_err(|e| SendError::Http(e.to_string()))
 }
 
 fn parse_hash(hex: &str) -> Result<Hash, SendError> {
