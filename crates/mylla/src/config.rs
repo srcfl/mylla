@@ -70,8 +70,16 @@ pub struct Settings {
     /// Listen address for the `mylla send` HTTP share gateway, such as `0.0.0.0:47914`.
     pub share_listen: Option<SocketAddr>,
     /// Public base URL printed in `mylla send` links (for example behind a reverse proxy or
-    /// Tailscale Funnel), such as `https://share.example.com`.
+    /// Tailscale Funnel), such as `https://mylla.myllra.io`.
     pub share_public_url: Option<String>,
+    /// Central zero-knowledge share relay URL (e.g. `https://mylla.myllra.io`) that `mylla send`
+    /// uploads encrypted chunks to so links work even when this device is offline.
+    pub share_relay: Option<String>,
+    /// Shared bearer token authorizing uploads to `/v1/upload/...` (on both relay server and
+    /// uploading clients). Can also be set via `MYLLA_SHARE_UPLOAD_TOKEN`.
+    pub share_upload_token: Option<String>,
+    /// Maximum total GiB of relayed ciphertext kept on a share relay server (default 20 GiB).
+    pub share_max_gib: Option<u64>,
     /// Loopback port for the local Web UI (`mylla ui`). With 0, any free port.
     pub ui_port: Option<u16>,
 }

@@ -138,7 +138,7 @@ async fn send_receive_multi_chunk_enforces_d10_limits_revocation_and_static_expo
     );
 
     // 7. Revocation returns 404 NotFound.
-    let revoked = daemon.revoke_send(&reply.id[..8]).unwrap();
+    let revoked = daemon.revoke_send(&reply.id[..8]).await.unwrap();
     assert!(revoked.revoked);
     let after_revoke = http.get(&base).send().await.unwrap();
     assert_eq!(after_revoke.status(), reqwest::StatusCode::NOT_FOUND);
@@ -226,4 +226,153 @@ async fn local_web_ui_enforces_bearer_token_and_host_header() {
     assert_eq!(st.folders[0].name, shared.name);
 
     daemon.close().await;
+}
+
+#[tokio::test]
+async fn laptop_uploads_ciphertext_to_vps_relay_and_recipient_downloads_while_laptop_is_offline() {
+    let dir = TempDir::new().unwrap();
+    let vps_home = dir.path().join("vps");
+    let laptop_home = dir.path().join("laptop");
+    fs::create_dir_all(&vps_home).unwrap();
+    fs::create_dir_all(&laptop_home).unwrap();
+    for home in [&vps_home, &laptop_home] {
+        fs::write(
+            home.join("config.toml"),
+            "agent = \"tester\"\nperson = \"fredrik\"\nrelay = \"off\"\nlookup = \"off\"\nlisten = \"127.0.0.1:0\"\nmyllra = \"off\"\n",
+        )
+        .unwrap();
+    }
+
+    let upload_token = "super-secret-vps-token-123";
+    let vps = Daemon::start(
+        &vps_home,
+        Options {
+            seed: true,
+            share_listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            share_upload_token: Some(upload_token.into()),
+            ..Options::default()
+        },
+    )
+    .await
+    .unwrap();
+    let vps_addr = vps.share_server_addr().await.expect("VPS share server up");
+    let vps_url = format!("http://127.0.0.1:{}", vps_addr.port());
+
+    let http = reqwest::Client::new();
+    // Landing page & healthz work.
+    assert_eq!(
+        http.get(format!("{vps_url}/healthz"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+        "ok"
+    );
+    assert!(
+        http.get(&vps_url)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("Mylla")
+    );
+
+    // Unauthenticated upload to VPS is rejected with 401.
+    let unauth = http
+        .put(format!(
+            "{vps_url}/v1/upload/00000000000000000000000000000001/manifest"
+        ))
+        .body(vec![1, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Laptop daemon configured with share_relay -> VPS.
+    let laptop = Daemon::start(
+        &laptop_home,
+        Options {
+            share_relay: Some(vps_url.clone()),
+            share_upload_token: Some(upload_token.into()),
+            ..Options::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Create a 1.2 MiB multi-chunk file with recognizable filename and marker bytes.
+    let src_file = dir.path().join("confidential-budget-2026.bin");
+    let mut payload = vec![0u8; 1_200_000];
+    blake3::Hasher::new().finalize_xof().fill(&mut payload);
+    let marker = b"SUPER-SECRET-PLAINTEXT-MARKER-9999";
+    payload[500..500 + marker.len()].copy_from_slice(marker);
+    fs::write(&src_file, &payload).unwrap();
+
+    let sent = laptop
+        .send_file(SendRequest {
+            path: src_file.display().to_string(),
+            note: Some("Offline relay test".into()),
+            expires_secs: Some(3600),
+            max_downloads: Some(2),
+            ..SendRequest::default()
+        })
+        .await
+        .unwrap();
+    assert!(sent.url.starts_with(&vps_url), "got {}", sent.url);
+
+    // Verify ZERO-KNOWLEDGE on VPS disk: neither filename nor plaintext marker appears anywhere.
+    let relay_dir = vps_home.join("relay").join(&sent.id);
+    assert!(relay_dir.join("manifest").is_file());
+    let man_disk = fs::read(relay_dir.join("manifest")).unwrap();
+    assert!(
+        !man_disk
+            .windows(b"confidential-budget-2026.bin".len())
+            .any(|w| w == b"confidential-budget-2026.bin"),
+        "VPS must never see plaintext filename"
+    );
+    for entry in fs::read_dir(relay_dir.join("blob")).unwrap() {
+        let blob_bytes = fs::read(entry.unwrap().path()).unwrap();
+        assert!(
+            !blob_bytes.windows(marker.len()).any(|w| w == marker),
+            "VPS must never see plaintext file bytes"
+        );
+    }
+
+    // CLOSE THE LAPTOP COMPLETELY! The link must still work from the VPS alone.
+    laptop.close().await;
+    drop(laptop);
+
+    let out_file = dir.path().join("downloaded-while-laptop-offline.bin");
+    let got = download::receive(&sent.url, Some(&out_file)).await.unwrap();
+    assert_eq!(got.name, "confidential-budget-2026.bin");
+    assert_eq!(got.note.as_deref(), Some("Offline relay test"));
+    assert_eq!(fs::read(&out_file).unwrap(), payload);
+
+    // Restart laptop and revoke the share -> must wipe ciphertext off the VPS too!
+    let laptop2 = Daemon::start(
+        &laptop_home,
+        Options {
+            share_relay: Some(vps_url.clone()),
+            share_upload_token: Some(upload_token.into()),
+            ..Options::default()
+        },
+    )
+    .await
+    .unwrap();
+    laptop2.revoke_send(&sent.id).await.unwrap();
+    assert!(
+        !relay_dir.exists(),
+        "VPS relay directory must be deleted on revoke"
+    );
+    let after = download::receive(&sent.url, Some(&dir.path().join("gone.bin")))
+        .await
+        .unwrap_err();
+    assert!(matches!(after, SendError::NotFound), "got {after:?}");
+
+    laptop2.close().await;
+    vps.close().await;
 }

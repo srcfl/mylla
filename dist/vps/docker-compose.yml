@@ -1,0 +1,54 @@
+# Always-on Mylla seed + zero-knowledge share relay for https://mylla.myllra.io
+#
+# Quick start on a small VPS (Ubuntu/Debian with Docker):
+#   1. Point DNS A/AAAA record for `mylla.myllra.io` to the VPS IP.
+#   2. Create `.env` next to this file:
+#        MYLLA_DOMAIN=mylla.myllra.io
+#        MYLLA_SHARE_UPLOAD_TOKEN=<output of: openssl rand -hex 32>
+#   3. Run: docker compose up -d --build
+#
+# The VPS stores ONLY opaque AES-256-GCM ciphertext blobs for `mylla send` shares
+# (never keys, filenames, or plaintext) and automatically reaps expired shares every 5 min.
+
+services:
+  mylla-seed:
+    build:
+      context: ../..
+      dockerfile: dist/Dockerfile
+    restart: unless-stopped
+    environment:
+      MYLLA_HOME: /data
+      MYLLA_SHARE_URL: "https://${MYLLA_DOMAIN:-mylla.myllra.io}"
+      MYLLA_SHARE_UPLOAD_TOKEN: "${MYLLA_SHARE_UPLOAD_TOKEN:?set MYLLA_SHARE_UPLOAD_TOKEN in .env}"
+      MYLLA_LOG: "warn,mylla=info"
+    volumes:
+      - mylla-data:/data
+    # Optional: expose UDP port for direct QUIC sync connections to this seed node.
+    # ports:
+    #   - "47910:47910/udp"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:47914/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - mylla-seed
+    environment:
+      MYLLA_DOMAIN: "${MYLLA_DOMAIN:-mylla.myllra.io}"
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  mylla-data:
+  caddy-data:
+  caddy-config:

@@ -320,7 +320,7 @@ async fn api_send_revoke(
     if let Err(r) = check_auth(&headers, &state, None) {
         return r;
     }
-    match state.daemon.revoke_send(&req.id) {
+    match state.daemon.revoke_send(&req.id).await {
         Ok(r) => Json(r).into_response(),
         Err(e) => e.into_response(),
     }

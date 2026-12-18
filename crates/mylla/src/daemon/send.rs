@@ -9,6 +9,7 @@ use std::{
 };
 
 use mylla_core::id::FolderId;
+use tracing::warn;
 
 use super::{ApiError, Daemon, lock};
 use crate::{
@@ -18,7 +19,8 @@ use crate::{
     send::{
         DEFAULT_EXPIRES_SECS, DEFAULT_PORT, ShareRecord, collect_blobs, crypto, export_static,
         now_ms, safe_filename,
-        server::{FolderStoreLookup, ShareServer},
+        server::{FolderStoreLookup, ServerConfig, ShareServer},
+        upload,
     },
     store::ContentStore,
     ui::{DEFAULT_PORT as UI_DEFAULT_PORT, UiServer},
@@ -37,29 +39,26 @@ impl Daemon {
         }
         let lookup = self.folder_store_lookup();
         let stop = self.0.cancel.clone();
+        let make_cfg = |listen: SocketAddr| ServerConfig {
+            listen,
+            shares: Arc::clone(&self.0.shares),
+            relay: Arc::clone(&self.0.relay_store),
+            upload_token: self.0.share_upload_token.clone(),
+            folder_store: Arc::clone(&lookup),
+        };
         let server = match self.0.share_listen {
-            Some(addr) => ShareServer::start(addr, Arc::clone(&self.0.shares), lookup, stop)
+            Some(addr) => ShareServer::start(make_cfg(addr), stop)
                 .await
                 .map_err(ApiError::internal)?,
             None => {
                 let preferred = SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT));
-                match ShareServer::start(
-                    preferred,
-                    Arc::clone(&self.0.shares),
-                    Arc::clone(&lookup),
-                    stop.clone(),
-                )
-                .await
-                {
+                match ShareServer::start(make_cfg(preferred), stop.clone()).await {
                     Ok(server) => server,
-                    Err(_) => ShareServer::start(
-                        SocketAddr::from(([127, 0, 0, 1], 0)),
-                        Arc::clone(&self.0.shares),
-                        lookup,
-                        stop,
-                    )
-                    .await
-                    .map_err(ApiError::internal)?,
+                    Err(_) => {
+                        ShareServer::start(make_cfg(SocketAddr::from(([127, 0, 0, 1], 0))), stop)
+                            .await
+                            .map_err(ApiError::internal)?
+                    }
                 }
             }
         };
@@ -70,6 +69,16 @@ impl Daemon {
             .unwrap_or_else(|| server.base_url());
         *guard = Some(server);
         Ok(base)
+    }
+
+    /// Returns the running share gateway's bound address (useful in tests).
+    pub async fn share_server_addr(&self) -> Option<SocketAddr> {
+        self.0
+            .share_server
+            .lock()
+            .await
+            .as_ref()
+            .map(ShareServer::addr)
     }
 
     fn folder_store_lookup(&self) -> FolderStoreLookup {
@@ -111,9 +120,9 @@ impl Daemon {
     }
 
     /// Creates a zero-knowledge capability share for either a file in a Mylla folder or any file
-    /// on disk, optionally exporting a self-contained static directory.
+    /// on disk. If `share_relay` is configured, encrypts locally and pushes ciphertext to the
+    /// remote relay (e.g. `https://mylla.myllra.io`) so the link works even offline.
     pub async fn send_file(&self, request: SendRequest) -> Result<SendReply, ApiError> {
-        // First check whether `target` resolves to a file inside a shared Mylla folder.
         let target = Target {
             folder: request.folder.clone(),
             path: request.path.clone(),
@@ -139,7 +148,6 @@ impl Daemon {
             let name = safe_filename(rel.as_str());
             (name, content, Some(open.id()), open.folder.store().clone())
         } else {
-            // Fall back to a regular file on disk (outside any Mylla folder).
             if request.folder.is_some() {
                 return Err(ApiError::not_found(format!(
                     "file {} not found in folder",
@@ -178,7 +186,7 @@ impl Daemon {
                 Some(created_ms.saturating_add((DEFAULT_EXPIRES_SECS as i64).saturating_mul(1000)))
             }
         };
-        let record = ShareRecord {
+        let mut record = ShareRecord {
             id: id.clone(),
             name: name.clone(),
             content,
@@ -190,6 +198,7 @@ impl Daemon {
             downloads: 0,
             revoked: false,
             key: key_b64,
+            relay: None,
         };
 
         let exported_to = if let Some(export_dir) = request.export.as_deref() {
@@ -201,12 +210,30 @@ impl Daemon {
             None
         };
 
-        self.0
-            .shares
-            .insert(record.clone(), blobs)
-            .map_err(ApiError::internal)?;
-        let base_url = self.ensure_share_server().await?;
-        let url = record.url(&base_url);
+        let url = if let Some(relay_url) = self.0.share_relay.as_deref() {
+            let token = self.0.share_upload_token.as_deref().ok_or_else(|| {
+                ApiError::invalid(
+                    "share_relay is set, so share_upload_token (or MYLLA_SHARE_UPLOAD_TOKEN) is required",
+                )
+            })?;
+            let url =
+                upload::upload_to_relay(&*store, &record, relay_url, token, request.expires_secs)
+                    .await
+                    .map_err(ApiError::internal)?;
+            record.relay = Some(relay_url.trim_end_matches('/').to_owned());
+            self.0
+                .shares
+                .insert(record.clone(), blobs)
+                .map_err(ApiError::internal)?;
+            url
+        } else {
+            self.0
+                .shares
+                .insert(record.clone(), blobs)
+                .map_err(ApiError::internal)?;
+            let base_url = self.ensure_share_server().await?;
+            record.url(&base_url)
+        };
 
         Ok(SendReply {
             id: record.id,
@@ -221,7 +248,7 @@ impl Daemon {
     }
 
     pub fn list_sends(&self) -> SendsReply {
-        let base = self.0.share_public_url.clone().or_else(|| {
+        let local_base = self.0.share_public_url.clone().or_else(|| {
             self.0
                 .share_server
                 .try_lock()
@@ -235,9 +262,10 @@ impl Daemon {
             .list()
             .into_iter()
             .map(|r| {
-                let url = match &base {
-                    Some(b) => r.url(b),
-                    None => format!("/s/{}#{}", r.id, r.key),
+                let url = match (&r.relay, &local_base) {
+                    (Some(relay), _) => r.url(relay),
+                    (None, Some(b)) => r.url(b),
+                    (None, None) => format!("/s/{}#{}", r.id, r.key),
                 };
                 ShareSummary {
                     id: r.id.clone(),
@@ -258,12 +286,17 @@ impl Daemon {
         SendsReply { shares }
     }
 
-    pub fn revoke_send(&self, id: &str) -> Result<RevokeSendReply, ApiError> {
+    pub async fn revoke_send(&self, id: &str) -> Result<RevokeSendReply, ApiError> {
         let rec = self
             .0
             .shares
             .revoke(id)
             .map_err(|_| ApiError::not_found(format!("no unique share matches {id}")))?;
+        if let (Some(relay), Some(token)) = (&rec.relay, self.0.share_upload_token.as_deref())
+            && let Err(error) = upload::delete_from_relay(relay, token, &rec.id).await
+        {
+            warn!(share = %rec.id, %error, "failed to delete revoked share from remote relay");
+        }
         Ok(RevokeSendReply {
             id: rec.id,
             name: rec.name,

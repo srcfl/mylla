@@ -272,7 +272,7 @@ async fn revoke_send(
     State(daemon): State<Daemon>,
     Json(r): Json<types::RevokeSendRequest>,
 ) -> Reply<types::RevokeSendReply> {
-    Ok(Json(daemon.revoke_send(&r.id)?))
+    Ok(Json(daemon.revoke_send(&r.id).await?))
 }
 
 async fn ui_info(State(daemon): State<Daemon>) -> Reply<types::UiReply> {

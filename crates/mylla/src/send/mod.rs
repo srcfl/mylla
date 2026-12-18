@@ -9,7 +9,9 @@
 
 pub mod crypto;
 pub mod download;
+pub mod relay;
 pub mod server;
+pub mod upload;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,6 +60,8 @@ pub enum SendError {
     Verify(String),
     #[error("HTTP transfer failed: {0}")]
     Http(String),
+    #[error("relay storage quota exceeded")]
+    QuotaExceeded,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -82,6 +86,10 @@ pub struct ShareRecord {
     /// Base64url-encoded 32-byte AES-256-GCM key, stored locally in mode 0600 `shares.json` so
     /// the live gateway can encrypt blobs on the fly without duplicating files.
     pub key: String,
+    /// If uploaded to a remote zero-knowledge share relay (e.g. `https://mylla.myllra.io`), its
+    /// base URL so `mylla sends` shows the public link and `--revoke` deletes it remotely too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
 }
 
 impl ShareRecord {

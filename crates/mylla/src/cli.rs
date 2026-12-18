@@ -71,6 +71,12 @@ enum Command {
         /// Public base URL printed in `mylla send` links (behind a reverse proxy or tunnel).
         #[arg(long)]
         share_url: Option<String>,
+        /// Remote zero-knowledge share relay URL (e.g. `https://mylla.myllra.io`).
+        #[arg(long)]
+        share_relay: Option<String>,
+        /// Bearer token for `/v1/upload/...` (prefer `MYLLA_SHARE_UPLOAD_TOKEN` env var).
+        #[arg(long, env = "MYLLA_SHARE_UPLOAD_TOKEN")]
+        share_upload_token: Option<String>,
         /// Loopback port for the local Web UI (`mylla ui`).
         #[arg(long)]
         ui_port: Option<u16>,
@@ -371,8 +377,22 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             agent,
             share_listen,
             share_url,
+            share_relay,
+            share_upload_token,
             ui_port,
-        } => daemon(&home, seed, agent, share_listen, share_url, ui_port).await,
+        } => {
+            daemon(
+                &home,
+                seed,
+                agent,
+                share_listen,
+                share_url,
+                share_relay,
+                share_upload_token,
+                ui_port,
+            )
+            .await
+        }
         Command::Send {
             path,
             folder,
@@ -1048,12 +1068,15 @@ fn open_browser(url: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments, reason = "CLI daemon options")]
 async fn daemon(
     home: &Path,
     seed: bool,
     agent: Option<String>,
     share_listen: Option<std::net::SocketAddr>,
     share_url: Option<String>,
+    share_relay: Option<String>,
+    share_upload_token: Option<String>,
     ui_port: Option<u16>,
 ) -> anyhow::Result<()> {
     let filter =
@@ -1071,6 +1094,8 @@ async fn daemon(
         agent,
         share_listen,
         share_public_url: share_url,
+        share_relay,
+        share_upload_token,
         ui_port,
         ..Options::default()
     };

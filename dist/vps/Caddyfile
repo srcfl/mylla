@@ -1,0 +1,16 @@
+# Caddy reverse proxy for https://mylla.myllra.io
+# Automatically obtains and renews Let's Encrypt TLS certificates.
+# Browser WebCrypto requires HTTPS, and the #key fragment is never sent over HTTP.
+
+{$MYLLA_DOMAIN:mylla.myllra.io} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Frame-Options "DENY"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy mylla-seed:47914
+}
