@@ -9,9 +9,7 @@
 
 pub mod crypto;
 pub mod download;
-pub mod relay;
 pub mod server;
-pub mod upload;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,8 +38,8 @@ pub const CLIENT_HTML: &str = include_str!("client.html");
 pub const DEFAULT_PORT: u16 = 47914;
 /// Default share lifetime (24 hours).
 pub const DEFAULT_EXPIRES_SECS: u64 = 24 * 60 * 60;
-/// How long a download that started may go on, on a share with a download limit. Until then, or
-/// until the recipient says that it has the file, a share that reached its limit is kept.
+/// How long a download that started may go on, on a share with a download limit, if the recipient
+/// does not say that it has the file.
 pub const DOWNLOAD_LASTS_MS: i64 = 24 * 60 * 60 * 1000;
 /// On a manifest: this server counts downloads, so `POST /s/<id>/download` before the blobs. Where
 /// a share is static files, nobody counts, and the header is not there.
@@ -107,8 +105,6 @@ pub enum SendError {
     Verify(String),
     #[error("HTTP transfer failed: {0}")]
     Http(String),
-    #[error("relay storage quota exceeded")]
-    QuotaExceeded,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -126,27 +122,15 @@ pub struct ShareRecord {
     pub expires_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_downloads: Option<u64>,
-    /// For a share on a relay, as the relay last said.
     #[serde(default)]
     pub downloads: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub started: Vec<Started>,
     #[serde(default)]
     pub revoked: bool,
-    /// Whether the relay still has to delete the share, since it could not be reached when the
-    /// share was revoked. The link works until then.
-    #[serde(default)]
-    pub revoke_pending: bool,
-    /// Whether the relay said last that it does not have the share, as once its limit is reached.
-    #[serde(default)]
-    pub gone: bool,
     /// Base64url-encoded 32-byte AES-256-GCM key, stored locally in mode 0600 `shares.json` so
     /// the live gateway can encrypt blobs on the fly without duplicating files.
     pub key: String,
-    /// If uploaded to a remote zero-knowledge share relay (e.g. `https://mylla.myllra.io`), its
-    /// base URL so `mylla sends` shows the public link and `--revoke` deletes it remotely too.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay: Option<String>,
 }
 
 impl ShareRecord {
@@ -160,7 +144,7 @@ impl ShareRecord {
 
     /// Whether the link still works, as far as this device knows.
     pub fn is_active(&self, now_ms: i64) -> bool {
-        !self.revoked && !self.gone && !self.is_expired(now_ms) && !self.is_exhausted()
+        !self.revoked && !self.is_expired(now_ms) && !self.is_exhausted()
     }
 
     /// Whether a blob may be fetched with this ticket.
@@ -292,7 +276,6 @@ impl ShareManager {
         lock(&self.records).get(id).cloned()
     }
 
-    /// Revokes a share. One on a relay is pending until [`Self::revoke_done`].
     pub fn revoke(&self, prefix: &str) -> Result<ShareRecord, SendError> {
         let mut records = lock(&self.records);
         let matches: Vec<String> = records
@@ -306,39 +289,10 @@ impl ShareManager {
         let id = &matches[0];
         let rec = records.get_mut(id).ok_or(SendError::NotFound)?;
         rec.revoked = true;
-        rec.revoke_pending = rec.relay.is_some();
         let out = rec.clone();
         self.save_locked(&records)?;
         lock(&self.allowed).remove(id);
         Ok(out)
-    }
-
-    /// The relay has deleted a revoked share.
-    pub fn revoke_done(&self, id: &str) -> Result<(), SendError> {
-        let mut records = lock(&self.records);
-        let rec = records.get_mut(id).ok_or(SendError::NotFound)?;
-        rec.revoke_pending = false;
-        self.save_locked(&records)
-    }
-
-    /// Keeps what the relay says about shares: how often each was downloaded, or `None` if it no
-    /// longer has it.
-    pub fn relay_said(&self, said: &[(String, Option<u64>)]) -> Result<(), SendError> {
-        let mut records = lock(&self.records);
-        let mut is_new = false;
-        for (id, downloads) in said {
-            let Some(rec) = records.get_mut(id) else {
-                continue;
-            };
-            let downloads_now = downloads.unwrap_or(rec.downloads);
-            is_new |= rec.downloads != downloads_now || rec.gone != downloads.is_none();
-            rec.downloads = downloads_now;
-            rec.gone = downloads.is_none();
-        }
-        match is_new {
-            true => self.save_locked(&records),
-            false => Ok(()),
-        }
     }
 
     /// The share, if someone may open it now.
@@ -468,4 +422,20 @@ pub async fn export_static(
     }
 
     Ok(share_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ticket_is_good_for_a_while_only() {
+        let (mut downloads, mut started) = (0, Vec::new());
+        let mut start = |now| start_download(Some(1), &mut downloads, &mut started, now);
+        let ticket = start(0).unwrap();
+        assert!(matches!(start(1), Err(SendError::Gone)));
+        let may = |now| may_fetch(Some(1), &started, ticket.as_deref(), now);
+        assert!(may(DOWNLOAD_LASTS_MS - 1));
+        assert!(!may(DOWNLOAD_LASTS_MS));
+    }
 }

@@ -1,6 +1,6 @@
 # Open questions, defaults and deviations
 
-Updated 2026-12-17. The defaults that can be changed are in `crates/mylla/src/config.rs` or the config file. Where the table names another place, the default is a constant there.
+Updated 2026-12-18. The defaults that can be changed are in `crates/mylla/src/config.rs` or the config file. Where the table names another place, the default is a constant there.
 
 ## Decided by Fredrik (2026-12-14)
 
@@ -35,14 +35,20 @@ What v0.1.0 does differently from that scope: its power-loss test models a power
 | Q11: accept that the work for a file follows the size that its record claims? | Accepted for the first release. The work follows the claimed size, up to the free disk, and up to the whole disk for a version that does not fit: lookups, the bytes written to the folder, and the bytes that each run of `mylla git export` reads. Only a writer can cause it, and the owner can remove one that does. There is no limit on the size of a file |
 | §7: accept the metadata cost of an edit, and T7 at 10,000 files? | Accepted for the first release. A 1-byte edit in 100 MB costs 1.4 KB of metadata on average, and 2 KiB or more in about 3% of edits; nodes keep their size and the tree its format. The idle daemon grows by about 6 KB per file, so about 80 MB at 10,000 files, not measured yet (PLAN section 2) |
 
+## Decided by Fredrik (2026-12-18)
+
+| Question | Decision |
+|---|---|
+| May the server at `mylla.myllra.io` keep files? | Never, not even encrypted. It lets devices find each other and passes their traffic on. Whoever wants a file kept sees to it with a device of their own. The relay that kept encrypted files for `mylla send` is gone, and the server runs `iroh-relay` (`dist/vps`). So a link works only while the device that made it can be reached, and others cannot open one from a laptop behind a router. Planned next: pairing through the server, then links that a browser opens through the relay, straight from the device |
+
 ## Open, with the default we build on
 
 | # | Question | Default in v0 | If the answer changes |
 |---|---|---|---|
-| Q1 | Where does the always-on seed run? | Nowhere yet. A seed is the same daemon with `mylla daemon --seed`. It is a trusted member and stores plaintext, as the spec says | Start the daemon on the chosen machine |
+| Q1 | Where does the always-on seed run? | Nowhere yet, and not on the relay's server (decided 2026-12-18). A seed is the same daemon with `mylla daemon --seed`. It is a trusted member and stores plaintext, as the spec says | Start the daemon on the chosen machine |
 | Q2 | Which folder do we dogfood first? | A shared agent memory folder (story S2). Nothing real is shared yet | None in code |
 | Q3 | Name | "Mylla", a working name | The binary, the `mylla:` prefix, the protocol names and the state directory. Cheap now, expensive after the first real folder |
-| Q4 | Relays | n0's public relays, for development only. They see IP addresses, timing and volume, never content | `Config::relay`: `default`, `off` or the URL of our own `iroh-relay` |
+| Q4 | Relays | n0's public relays, for development only. They see IP addresses, timing and volume, never content. Our own runs at `https://mylla.myllra.io`, for devices that have its token, since its traffic costs money | `Config::relay`: `default`, `off` or the URL of our own `iroh-relay`, with `relay_token`. Making ours the default means opening it to everyone |
 
 ## New questions from planning and building
 

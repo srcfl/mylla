@@ -30,6 +30,8 @@ pub struct Settings {
     pub person: Option<String>,
     /// `default`, `off` or the URL of a relay.
     pub relay: Option<String>,
+    /// What the relay at that URL asks for, if it is not open to everyone (dist/vps/DEPLOY.md).
+    pub relay_token: Option<String>,
     /// `n0`, `off` or the URL of a pkarr server.
     pub lookup: Option<String>,
     /// Where to listen, such as `127.0.0.1:0`. All interfaces if not set.
@@ -70,16 +72,8 @@ pub struct Settings {
     /// Listen address for the `mylla send` HTTP share gateway, such as `0.0.0.0:47914`.
     pub share_listen: Option<SocketAddr>,
     /// Public base URL printed in `mylla send` links (for example behind a reverse proxy or
-    /// Tailscale Funnel), such as `https://mylla.myllra.io`.
+    /// Tailscale Funnel), such as `https://share.example.com`.
     pub share_public_url: Option<String>,
-    /// Central zero-knowledge share relay URL (e.g. `https://mylla.myllra.io`) that `mylla send`
-    /// uploads encrypted chunks to so links work even when this device is offline.
-    pub share_relay: Option<String>,
-    /// Shared bearer token authorizing uploads to `/v1/upload/...` (on both relay server and
-    /// uploading clients). Can also be set via `MYLLA_SHARE_UPLOAD_TOKEN`.
-    pub share_upload_token: Option<String>,
-    /// Maximum total GiB of relayed ciphertext kept on a share relay server (default 20 GiB).
-    pub share_max_gib: Option<u64>,
     /// Loopback port for the local Web UI (`mylla ui`). With 0, any free port.
     pub ui_port: Option<u16>,
 }
@@ -97,6 +91,8 @@ pub enum ConfigError {
     Invalid(PathBuf, String),
     #[error("{0} is not `default`, `off` or a URL")]
     Address(String),
+    #[error("relay_token is for a relay of your own, so `relay` has to be its URL")]
+    RelayToken,
     #[error("there is no home directory; set MYLLA_HOME")]
     NoHome,
     #[error(
@@ -136,8 +132,13 @@ impl Settings {
                 .parse()
                 .map_err(|_| ConfigError::Address(text.into()))?,
         };
+        let relay_token = parse(&self.relay_token).filter(|token| !token.is_empty());
+        if relay_token.is_some() && !matches!(relay, Relay::Url(_)) {
+            return Err(ConfigError::RelayToken);
+        }
         Ok(Config {
             relay,
+            relay_token: relay_token.map(Into::into),
             lookup,
             bind: self.listen,
         })
@@ -219,6 +220,8 @@ pub fn home(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, ConfigError
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub relay: Relay,
+    /// Only with [`Relay::Url`]. No other relay gets to see it.
+    pub relay_token: Option<String>,
     pub lookup: Lookup,
     /// Where to listen. Without it, on a free port of every network interface.
     pub bind: Option<SocketAddr>,
@@ -252,6 +255,7 @@ impl Config {
     pub fn local() -> Self {
         Self {
             relay: Relay::Off,
+            relay_token: None,
             lookup: Lookup::Off,
             bind: Some((Ipv4Addr::LOCALHOST, 0).into()),
         }
@@ -326,6 +330,27 @@ mod tests {
             ..Settings::default()
         };
         assert!(matches!(bad.network(), Err(ConfigError::Address(_))));
+    }
+
+    /// A token without a relay of one's own would do nothing, and nobody would know.
+    #[test]
+    fn a_relay_token_needs_the_url_of_the_relay() {
+        let network = |relay: Option<&str>, token: &str| {
+            let settings = Settings {
+                relay: relay.map(Into::into),
+                relay_token: Some(token.into()),
+                ..Settings::default()
+            };
+            settings.network()
+        };
+        for relay in [None, Some("default"), Some("off")] {
+            let refused = network(relay, "secret");
+            assert!(matches!(refused, Err(ConfigError::RelayToken)), "{relay:?}");
+        }
+        let url = Some("https://relay.example.com");
+        let token = |text| network(url, text).unwrap().relay_token;
+        assert_eq!(token(" secret\n").as_deref(), Some("secret"));
+        assert_eq!(token(" "), None);
     }
 
     /// A name below `localhost` would be the page's host, and a browser lets only `localhost`

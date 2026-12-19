@@ -53,11 +53,7 @@ use crate::{
     invite::{self, Invitation},
     myllra::{self, Identity, Local, Myllra},
     pair::rendezvous::Rendezvous,
-    send::{
-        ShareManager,
-        relay::{DEFAULT_MAX_BYTES, RelayStore},
-        server::ShareServer,
-    },
+    send::{ShareManager, server::ShareServer},
     store::IrohStore,
     sync::{Folder, Node},
     ticket::{Inviter, Ticket, is_channel},
@@ -112,10 +108,6 @@ pub struct Options {
     pub share_listen: Option<std::net::SocketAddr>,
     /// Public base URL printed in `mylla send` links. Overrides `share_public_url` in config.
     pub share_public_url: Option<String>,
-    /// Remote zero-knowledge share relay URL. Overrides `share_relay` in config.
-    pub share_relay: Option<String>,
-    /// Bearer token for `/v1/upload/...` (relay server & client). Overrides config & env.
-    pub share_upload_token: Option<String>,
     /// Loopback port for the local Web UI (`mylla ui`). Overrides `ui_port` in config.
     pub ui_port: Option<u16>,
 }
@@ -179,11 +171,8 @@ struct Inner {
     pairing_into: Mutex<BTreeSet<FolderId>>,
     reads: Mutex<Reads>,
     shares: Arc<ShareManager>,
-    relay_store: Arc<RelayStore>,
     share_listen: Option<std::net::SocketAddr>,
     share_public_url: Option<String>,
-    share_relay: Option<String>,
-    share_upload_token: Option<String>,
     share_server: tokio::sync::Mutex<Option<ShareServer>>,
     ui_port: Option<u16>,
     ui_server: tokio::sync::Mutex<Option<UiServer>>,
@@ -309,23 +298,11 @@ impl Daemon {
             ShareManager::open(&home)
                 .map_err(|e| StartError::Io(io::Error::other(e.to_string())))?,
         );
-        let max_relay_bytes = settings.share_max_gib.map_or(DEFAULT_MAX_BYTES, |gib| {
-            gib.saturating_mul(1024 * 1024 * 1024)
-        });
-        let relay_store = Arc::new(RelayStore::open(&home, max_relay_bytes));
         let share_listen = options.share_listen.or(settings.share_listen);
         let share_public_url = options
             .share_public_url
             .or_else(|| myllra::env_var("MYLLA_SHARE_URL"))
             .or_else(|| settings.share_public_url.clone());
-        let share_relay = options
-            .share_relay
-            .or_else(|| myllra::env_var("MYLLA_SHARE_RELAY"))
-            .or_else(|| settings.share_relay.clone());
-        let share_upload_token = options
-            .share_upload_token
-            .or_else(|| myllra::env_var("MYLLA_SHARE_UPLOAD_TOKEN"))
-            .or_else(|| settings.share_upload_token.clone());
         let ui_port = options.ui_port.or(settings.ui_port);
         let keys = keys::Keys::new(
             settings.passkey_rp_id()?,
@@ -354,11 +331,8 @@ impl Daemon {
             pairing_into: Mutex::default(),
             reads: Mutex::new(Reads::new(MAX_READS)),
             shares,
-            relay_store,
             share_listen,
             share_public_url,
-            share_relay,
-            share_upload_token,
             share_server: tokio::sync::Mutex::default(),
             ui_port,
             ui_server: tokio::sync::Mutex::default(),
@@ -393,10 +367,6 @@ impl Daemon {
         if let Err(error) = daemon.resume_shares().await {
             warn!(%error, "cannot start share gateway");
         }
-        let (revoker, cancel) = (daemon.clone(), daemon.0.cancel.clone());
-        daemon.0.tasks.spawn(async move {
-            cancel.run_until_cancelled(revoker.revoke_later()).await;
-        });
         if daemon.0.ui_port.is_some()
             && let Err(error) = daemon.ui_info().await
         {
@@ -954,6 +924,7 @@ impl Daemon {
             myllra: self.0.myllra.is_some(),
             seed: self.0.seed,
             presence: self.shown_presence(),
+            relay_problem: self.0.node.relay_problem(),
             folders,
         })
     }

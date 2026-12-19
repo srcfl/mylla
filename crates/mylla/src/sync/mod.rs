@@ -22,7 +22,7 @@ use std::{
 
 use bytes::Bytes;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId,
+    Endpoint, EndpointAddr, EndpointId, RelayUrl, Watcher,
     address_lookup::memory::MemoryLookup,
     endpoint::{ConnectOptions, Connection, RecvStream, SendStream},
 };
@@ -48,7 +48,7 @@ use self::{
 };
 pub use self::{folder::Folder, upkeep::Scrubbed};
 use crate::{
-    config::Config,
+    config::{Config, Relay},
     index::{Index, IndexError},
     store::{ContentStore, StoreError},
 };
@@ -99,6 +99,8 @@ struct Shared {
     endpoint: Endpoint,
     /// Addresses that we were told.
     known: MemoryLookup,
+    /// The relay of our own, if the config names one.
+    relay: Option<RelayUrl>,
     folders: Mutex<BTreeMap<FolderId, Folder>>,
     /// For the number of the next stream about a folder.
     links: AtomicU64,
@@ -120,6 +122,10 @@ impl Node {
         let shared = Arc::new(Shared {
             endpoint,
             known,
+            relay: match &config.relay {
+                Relay::Url(url) => Some(url.clone()),
+                Relay::Default | Relay::Off => None,
+            },
             folders: Mutex::default(),
             links: AtomicU64::new(0),
             context,
@@ -143,6 +149,25 @@ impl Node {
         self.0.known.add_endpoint_info(address);
         // Whoever was looking for it can stop waiting.
         self.0.context.changed.send_replace(());
+    }
+
+    /// Why this device cannot use the relay of our own, if so. Other devices may then not reach it.
+    pub fn relay_problem(&self) -> Option<String> {
+        let url = self.0.relay.as_ref()?;
+        let relays = self.0.endpoint.home_relay_status().get();
+        let Some(relay) = relays.iter().find(|relay| relay.url() == url) else {
+            return Some(format!("the relay {url} has not answered yet"));
+        };
+        if relay.is_connected() {
+            return None;
+        }
+        if relay.auth_denied_reason().is_some() {
+            return Some(format!(
+                "the relay {url} does not let this device in: check relay_token in config.toml"
+            ));
+        }
+        let error = relay.last_error()?;
+        Some(format!("cannot connect to the relay {url}: {error}"))
     }
 
     /// Devices that we have a connection to now.

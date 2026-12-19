@@ -265,14 +265,14 @@ async fn send_file(
 }
 
 async fn list_sends(State(daemon): State<Daemon>) -> Reply<types::SendsReply> {
-    Ok(Json(daemon.refresh_sends().await))
+    Ok(Json(daemon.list_sends()))
 }
 
 async fn revoke_send(
     State(daemon): State<Daemon>,
     Json(r): Json<types::RevokeSendRequest>,
 ) -> Reply<types::RevokeSendReply> {
-    Ok(Json(daemon.revoke_send(&r.id).await?))
+    Ok(Json(daemon.revoke_send(&r.id)?))
 }
 
 async fn ui_info(State(daemon): State<Daemon>) -> Reply<types::UiReply> {

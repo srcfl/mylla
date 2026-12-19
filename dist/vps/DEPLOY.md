@@ -1,65 +1,42 @@
-# Deploying `mylla.myllra.io` on a small VPS
+# Running your own relay, such as `mylla.myllra.io`
 
-This runs a single container with **`mylla daemon --seed`** behind **Caddy** (automatic Let's Encrypt HTTPS):
+A relay is where two devices meet that cannot reach each other directly, as when both are behind a router. It helps them to connect directly, and where that does not work, it passes their traffic on. This runs [`iroh-relay`](https://github.com/n0-computer/iroh/tree/main/iroh-relay) in one container on a small server.
 
-- **Always-on sync seed:** keeps your shared folders synced 24/7 even when laptops sleep.
-- **Zero-knowledge share relay (`https://mylla.myllra.io/s/<id>#<key>`):** accepts pre-encrypted 64 KiB AES-256-GCM chunks from `mylla send`, serves the 42 KiB WebAssembly BLAKE3 verifier to any browser, enforces a disk quota (default 20 GiB, configurable via `share_max_gib` in `/data/config.toml`), and automatically deletes expired shares every 5 minutes. The VPS **never** sees decryption keys, filenames, or plaintext.
+**The relay keeps no files, not even encrypted.** It can write nothing but its own certificate. It sees the addresses and ids of the devices, and when and how much they send, never what. To have your files available while your laptop is off, have another device of your own that is on, such as a seed (`mylla daemon --seed`).
 
-## 1. DNS
+## 1. DNS and ports
 
-Create an `A` (and optionally `AAAA`) DNS record under `myllra.io`:
+Point an `A` record (and `AAAA`, if the server has IPv6) for your domain, here `mylla.myllra.io`, to the server. It has to point there directly, not through a proxy such as Cloudflare's. Open these ports:
 
-```text
-mylla.myllra.io  ->  <YOUR_VPS_IP>
-```
+| Port | For |
+|---|---|
+| 443/tcp | The relay, and its Let's Encrypt certificate |
+| 80/tcp | A check that devices make to see whether they are behind a sign-in page, as in a hotel |
+| 7842/udp | Telling devices how others see their address, so that they can connect directly |
 
-Open ports `80/tcp`, `443/tcp`, and `443/udp` on the VPS firewall.
+## 2. Start
 
-## 2. Start on the VPS
+The server needs Docker with Compose. For another domain than `mylla.myllra.io`, change `hostname` and `contact` in `relay.toml` first.
 
 ```sh
 git clone https://github.com/srcfl/mylla.git
 cd mylla/dist/vps
-
-cat > .env <<EOF
-MYLLA_DOMAIN=mylla.myllra.io
-MYLLA_SHARE_UPLOAD_TOKEN=$(openssl rand -hex 32)
-EOF
-chmod 600 .env
-cat .env   # copy the token for your laptop config below
-
-docker compose up -d --build
+(umask 077; echo "MYLLA_RELAY_TOKEN=$(openssl rand -hex 32)" > .env)
+docker compose up -d
+curl -fsS https://mylla.myllra.io/healthz   # {"status":"ok",...}
 ```
 
-Verify it is live:
+Only devices with the token get to use the relay, since its traffic costs you money. `docker compose logs` is empty unless something went wrong. To see how much went through, run `curl -s http://127.0.0.1:9090/metrics | grep bytes` on the server.
 
-```sh
-curl -fsS https://mylla.myllra.io/healthz   # prints: ok
-```
+## 3. Your devices
 
-*(Optional: to also connect this seed node to your Myllra channels, put a `config.toml` with `myllra = "https://myllra.io"` inside the `mylla-data` volume and join folders with `docker compose exec mylla-seed mylla join <ticket>`.)*
-
-## 3. Configure your laptop / agents
-
-Add two lines to `~/.local/share/mylla/config.toml`:
+On each device, add the relay and the token from `.env` to `config.toml` in Mylla's home (`~/.local/share/mylla`), and start the daemon again:
 
 ```toml
-share_relay = "https://mylla.myllra.io"
-share_upload_token = "<same token as in VPS .env>"
+relay = "https://mylla.myllra.io"
+relay_token = "<the token>"
 ```
 
-Now, from any terminal or agent (via MCP `send`) or the local Web UI (`mylla ui --open`):
+`mylla status` says so if a device cannot use the relay, as with a wrong token. Keep the file to yourself (`chmod 600`). A device without the token cannot use the relay, so it reaches yours only where they can connect directly.
 
-```sh
-mylla send ~/Desktop/big-demo.mov --expires 7d --note "Demo recording"
-```
-
-Mylla encrypts locally, uploads only ciphertext to `mylla.myllra.io`, and prints:
-
-```text
-https://mylla.myllra.io/s/<id>#<key>
-```
-
-The relay keeps a link for at most 30 days, so it refuses `--expires 0` and anything longer.
-
-You can close your laptop immediately. Anyone can open that link in any browser (decrypted & BLAKE3-verified in WebAssembly) or download via `mylla receive <url>`. Revoking with `mylla sends --revoke <id>` deletes the ciphertext from `mylla.myllra.io`. If the relay cannot be reached, the command says that the link still works, and the laptop's daemon tries again every 30 s.
+To change the token, change it in `.env`, run `docker compose up -d`, and change it on your devices.
