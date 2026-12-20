@@ -38,7 +38,7 @@ use futures_util::{StreamExt, stream::BoxStream};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr, Watcher,
     address_lookup::{AddressLookup, EndpointData, UserData},
-    endpoint::{Connection, Incoming, RecvStream, SendStream, presets},
+    endpoint::{Connection, presets},
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use tokio::{
@@ -48,23 +48,19 @@ use tokio::{
 };
 use tracing::debug;
 
-use super::rendezvous::{MAX_MESSAGE, MeetError, Pipe, Rendezvous, Side};
+use super::{
+    quic::{ALPN, MAX_TRIES, PATIENCE, QuicPipe},
+    rendezvous::{MeetError, Pipe, Rendezvous, Side},
+};
 
-/// What the throwaway endpoints speak. It names no folder (decision D15).
-pub const ALPN: &[u8] = b"mylla-pair/1";
 /// The mDNS service. Other iroh programs announce `irohv1`, and do not answer here.
 const SERVICE: &str = "mylla-pair";
 /// How long the new device looks for a member with its number, if no other rendezvous is left.
 pub const LOOK: Duration = Duration::from_secs(5);
 /// How often the new device asks the network.
 const CADENCE: Duration = Duration::from_millis(250);
-/// How long one connection may take, to the member and from it to its first message.
-const PATIENCE: Duration = Duration::from_secs(10);
-/// The most connections that the member waits for at once, and the most announcers that the new
-/// device tries to connect to (decision D13).
-const MAX_TRIES: usize = 16;
-/// How long a side waits for what it sent last to arrive, before its endpoint closes.
-const LINGER: Duration = Duration::from_secs(5);
+/// Where the two sides met, as it is shown.
+const VIA: &str = "the local network";
 
 /// What the announcement says: the number of the code, and nothing else.
 fn tag(nameplate: u16) -> String {
@@ -277,9 +273,11 @@ impl Rendezvous for Lan {
             Side::Member => {
                 let endpoint = endpoint(side).await?;
                 match self.network.announce(&endpoint, &tag(nameplate)) {
-                    Ok(announcement) => {
-                        Ok(Box::new(LanPipe::new(endpoint, Some(announcement), None)))
-                    }
+                    Ok(announcement) => Ok(Box::new(QuicPipe::member(
+                        endpoint,
+                        VIA,
+                        Some(announcement),
+                    ))),
                     Err(error) => {
                         endpoint.close().await;
                         Err(error)
@@ -297,20 +295,10 @@ impl Lan {
     /// holds it up for [`PATIENCE`] at most.
     async fn find(&self, nameplate: u16) -> Result<Box<dyn Pipe>, MeetError> {
         let (endpoint, connection) = self.connect(nameplate).await?;
-        let error = match timeout(PATIENCE, connection.open_bi()).await {
-            Ok(Ok((to, from))) => {
-                let streams = Streams {
-                    connection,
-                    to,
-                    from,
-                };
-                return Ok(Box::new(LanPipe::new(endpoint, None, Some(streams))));
-            }
-            Ok(Err(error)) => failed(error),
-            Err(_) => failed("the member lets no stream be opened"),
-        };
-        endpoint.close().await;
-        Err(error)
+        match QuicPipe::new_device(endpoint, VIA, connection).await {
+            Ok(pipe) => Ok(Box::new(pipe)),
+            Err(error) => Err(error),
+        }
     }
 
     /// Connects to each announcement as it is found, at the same time, so that one that does not
@@ -368,150 +356,6 @@ async fn try_one(addr: EndpointAddr) -> Option<(Endpoint, Connection)> {
     }
     endpoint.close().await;
     None
-}
-
-struct Streams {
-    connection: Connection,
-    to: SendStream,
-    from: RecvStream,
-}
-
-/// One end of a pairing over QUIC. The member's has no streams until the first try comes.
-struct LanPipe {
-    endpoint: Endpoint,
-    announcement: Option<Announcement>,
-    streams: Option<Streams>,
-    /// Refuses whoever else connects, once the member has taken a try.
-    refusing: Option<AbortHandle>,
-}
-
-impl LanPipe {
-    fn new(
-        endpoint: Endpoint,
-        announcement: Option<Announcement>,
-        streams: Option<Streams>,
-    ) -> Self {
-        Self {
-            endpoint,
-            announcement,
-            streams,
-            refusing: None,
-        }
-    }
-
-    /// The member waits for the first connection that sends a whole message: that is the try.
-    /// Others that came at the same time, or come later, are refused, and the announcement
-    /// stops.
-    async fn first(&mut self) -> Result<Vec<u8>, MeetError> {
-        let mut waiting = JoinSet::new();
-        let (streams, message) = loop {
-            tokio::select! {
-                incoming = self.endpoint.accept() => {
-                    let Some(incoming) = incoming else {
-                        return Err(MeetError::Gone);
-                    };
-                    match waiting.len() < MAX_TRIES {
-                        true => drop(waiting.spawn(timeout(PATIENCE, first_message(incoming)))),
-                        false => incoming.refuse(),
-                    }
-                }
-                Some(done) = waiting.join_next() => match done {
-                    Ok(Ok(Ok(first))) => break first,
-                    Ok(Ok(Err(error))) => debug!(%error, "a try on the network failed"),
-                    _ => debug!("a try on the network did not say anything in time"),
-                },
-            }
-        };
-        waiting.abort_all();
-        self.announcement = None;
-        let endpoint = self.endpoint.clone();
-        let refusing = tokio::spawn(async move {
-            while let Some(incoming) = endpoint.accept().await {
-                incoming.refuse();
-            }
-        });
-        self.refusing = Some(refusing.abort_handle());
-        self.streams = Some(streams);
-        Ok(message)
-    }
-}
-
-async fn first_message(incoming: Incoming) -> Result<(Streams, Vec<u8>), MeetError> {
-    let connection = incoming.await.map_err(failed)?;
-    let (to, mut from) = connection.accept_bi().await.map_err(failed)?;
-    let message = read(&mut from).await?;
-    let streams = Streams {
-        connection,
-        to,
-        from,
-    };
-    Ok((streams, message))
-}
-
-async fn read(from: &mut RecvStream) -> Result<Vec<u8>, MeetError> {
-    let mut len = [0; 4];
-    from.read_exact(&mut len)
-        .await
-        .map_err(|_| MeetError::Gone)?;
-    let len = u32::from_be_bytes(len) as usize;
-    if len > MAX_MESSAGE {
-        return Err(MeetError::TooLong);
-    }
-    let mut message = vec![0; len];
-    from.read_exact(&mut message)
-        .await
-        .map_err(|_| MeetError::Gone)?;
-    Ok(message)
-}
-
-#[async_trait]
-impl Pipe for LanPipe {
-    async fn send(&mut self, message: Vec<u8>) -> Result<(), MeetError> {
-        if message.len() > MAX_MESSAGE {
-            return Err(MeetError::TooLong);
-        }
-        // The member speaks only once a try has come.
-        let streams = self.streams.as_mut().ok_or(MeetError::Nobody)?;
-        let len = (message.len() as u32).to_be_bytes();
-        let to = &mut streams.to;
-        to.write_all(&len).await.map_err(|_| MeetError::Gone)?;
-        to.write_all(&message).await.map_err(|_| MeetError::Gone)
-    }
-
-    async fn recv(&mut self) -> Result<Vec<u8>, MeetError> {
-        match &mut self.streams {
-            Some(streams) => read(&mut streams.from).await,
-            None => self.first().await,
-        }
-    }
-
-    fn via(&self) -> String {
-        "the local network".into()
-    }
-}
-
-/// The endpoint goes away with the pipe, and so does the announcement. What was sent last still
-/// gets there, such as the new device's word that it joined.
-impl Drop for LanPipe {
-    fn drop(&mut self) {
-        self.announcement = None;
-        if let Some(refusing) = self.refusing.take() {
-            refusing.abort();
-        }
-        let (endpoint, streams) = (self.endpoint.clone(), self.streams.take());
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        runtime.spawn(async move {
-            if let Some(mut streams) = streams
-                && streams.to.finish().is_ok()
-            {
-                let _ = timeout(LINGER, streams.to.stopped()).await;
-                drop(streams.connection);
-            }
-            endpoint.close().await;
-        });
-    }
 }
 
 #[cfg(test)]

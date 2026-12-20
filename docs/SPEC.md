@@ -170,7 +170,7 @@ BitTorrent has survived on hostile networks for about two decades because conten
 ### 4.7 Transport, relays and encryption
 
 - **iroh 1.0** (stable since June 2026): QUIC, connections dialed by public key, hole punching, and relay fallback. The relay sees only encrypted QUIC.
-- Relays: n0's public relays for v0 development. A **self-hosted `iroh-relay`** (a single binary that can run next to the Myllra server) for team use, so metadata stays in-house.
+- Relays: n0's public relays for v0 development. A **self-hosted relay** (`mylla-relay`, a single binary that can run next to the Myllra server) for team use, so metadata stays in-house. Devices on different networks also meet there to pair with a code.
 - **A server of ours never keeps files, not even encrypted** (decided on 2026-12-18). It lets devices find each other and passes on what they cannot send directly. Whoever wants a file available while a device is off keeps it on another device of their own, such as a seed.
 - In transit: TLS 1.3 inside QUIC, authenticated with the device keys. Myllra itself prefers hybrid post-quantum key exchange (`X25519MLKEM768`). Whether iroh's handshake offers that is an **open question** to check before v1, not a claim.
 - At rest: plaintext files on member machines, as with Dropbox. v0 treats the seed as a trusted member. v1 adds an **untrusted seed mode**: chunks encrypted with per-folder keys and convergent encryption keyed by folder, in the spirit of Syncthing's untrusted devices, so a rented VPS can seed without reading.

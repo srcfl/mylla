@@ -22,7 +22,7 @@ use std::{
 
 use bytes::Bytes;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayUrl, Watcher,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, Watcher,
     address_lookup::memory::MemoryLookup,
     endpoint::{ConnectOptions, Connection, RecvStream, SendStream},
 };
@@ -48,7 +48,7 @@ use self::{
 };
 pub use self::{folder::Folder, upkeep::Scrubbed};
 use crate::{
-    config::{Config, Relay},
+    config::{Config, Server},
     index::{Index, IndexError},
     store::{ContentStore, StoreError},
 };
@@ -99,8 +99,8 @@ struct Shared {
     endpoint: Endpoint,
     /// Addresses that we were told.
     known: MemoryLookup,
-    /// The relay of our own, if the config names one.
-    relay: Option<RelayUrl>,
+    /// The relay of our own, if there is one.
+    server: Mutex<Option<Server>>,
     folders: Mutex<BTreeMap<FolderId, Folder>>,
     /// For the number of the next stream about a folder.
     links: AtomicU64,
@@ -122,10 +122,7 @@ impl Node {
         let shared = Arc::new(Shared {
             endpoint,
             known,
-            relay: match &config.relay {
-                Relay::Url(url) => Some(url.clone()),
-                Relay::Default | Relay::Off => None,
-            },
+            server: Mutex::new(config.server()),
             folders: Mutex::default(),
             links: AtomicU64::new(0),
             context,
@@ -151,9 +148,32 @@ impl Node {
         self.0.context.changed.send_replace(());
     }
 
+    /// The relay of our own, if there is one.
+    pub fn server(&self) -> Option<Server> {
+        let server = self.0.server.lock();
+        server.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Uses a relay of our own from now on, instead of what it used. For the same relay with
+    /// another token, that takes a new start: the endpoint keeps the connection that it has.
+    pub async fn use_server(&self, server: Server) {
+        let endpoint = &self.0.endpoint;
+        let mut before = RelayMode::Default.relay_map().urls::<Vec<_>>();
+        before.extend(self.server().map(|server| server.url));
+        before.retain(|url| *url != server.url);
+        endpoint
+            .insert_relay(server.url.clone(), Arc::new(server.config()))
+            .await;
+        for url in before {
+            endpoint.remove_relay(&url).await;
+        }
+        let mut now = self.0.server.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = Some(server);
+    }
+
     /// Why this device cannot use the relay of our own, if so. Other devices may then not reach it.
     pub fn relay_problem(&self) -> Option<String> {
-        let url = self.0.relay.as_ref()?;
+        let url = &self.server()?.url;
         let relays = self.0.endpoint.home_relay_status().get();
         let Some(relay) = relays.iter().find(|relay| relay.url() == url) else {
             return Some(format!("the relay {url} has not answered yet"));
@@ -561,7 +581,7 @@ impl Drop for Session {
 
 #[cfg(test)]
 mod tests {
-    use std::{io, path::Path};
+    use std::{io, net::Ipv4Addr, path::Path};
 
     use mylla_core::{
         id::OpId,
@@ -572,7 +592,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::store::MemStore;
+    use crate::{config::Relay, store::MemStore};
 
     fn key(n: u8) -> DeviceKey {
         DeviceKey::from_bytes(&[n; 32])
@@ -631,6 +651,47 @@ mod tests {
             reference: None,
         };
         folder.write(write).await.unwrap()
+    }
+
+    /// A device that is given a relay while it runs goes over to it, and others are told.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_relay_that_comes_while_it_runs_is_used() {
+        const TOKEN: &str = "a token of at least 32 characters";
+        let at = (Ipv4Addr::LOCALHOST, 0).into();
+        let mut relays = Vec::new();
+        for _ in 0..2 {
+            let relay = mylla_relay::serve_plain(TOKEN, at).await.unwrap();
+            let url = format!("http://{}", relay.http_addr().unwrap());
+            let server = Server {
+                url: url.parse().unwrap(),
+                token: Some(TOKEN.into()),
+            };
+            relays.push((relay, server));
+        }
+        let [(_one, first), (_two, second)] = &relays[..] else {
+            unreachable!()
+        };
+        let config = Config {
+            relay: Relay::Url(first.url.clone()),
+            relay_token: first.token.clone(),
+            ..Config::local()
+        };
+        let node = Node::start(key(1), &config).await.unwrap();
+        let uses = async |server: &Server| {
+            let at_it = async {
+                while node.relay_problem().is_some()
+                    || node.address().relay_urls().next() != Some(&server.url)
+                {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            };
+            timeout(Duration::from_secs(20), at_it).await.unwrap();
+        };
+        uses(first).await;
+        node.use_server(second.clone()).await;
+        uses(second).await;
+        assert_eq!(node.server().as_ref(), Some(second));
+        node.close().await;
     }
 
     /// A device that was removed, and does not take it, cannot keep its connection open: it is let

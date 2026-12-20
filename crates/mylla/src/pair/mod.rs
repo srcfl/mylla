@@ -12,13 +12,17 @@
 //! and says whether it could: only then does the member take the invitation and pass it on.
 
 pub mod lan;
+mod quic;
+pub mod relay;
 pub mod rendezvous;
 pub mod words;
 
 use std::{collections::VecDeque, fmt, str::FromStr, time::Duration};
 
+use iroh::RelayUrl;
 use mylla_core::{
     id::DeviceId,
+    meet::NUMBERS,
     member::{MemberSet, Role},
     op::{DeviceKey, Genesis},
 };
@@ -30,7 +34,11 @@ use tokio::time::{Instant, timeout};
 use tracing::debug;
 
 use self::rendezvous::{MeetError, Pipe, Rendezvous, Side};
-use crate::{invite, myllra::record::is_handle};
+use crate::{
+    config::{Server, relay_name, relay_named},
+    invite,
+    myllra::record::is_handle,
+};
 
 /// How long a code can be used.
 pub const CODE_LASTS: Duration = Duration::from_secs(600);
@@ -80,7 +88,7 @@ pub struct Code {
 impl Code {
     /// A new code whose number is not in `taken`. `None` if all are.
     pub fn new(taken: impl Fn(u16) -> bool) -> Option<Self> {
-        let free: Vec<u16> = (10..100).filter(|n| !taken(*n)).collect();
+        let free: Vec<u16> = NUMBERS.filter(|n| !taken(*n)).collect();
         let nameplate = *free.get(random::<u32>() as usize % free.len().max(1))?;
         Some(Self {
             nameplate,
@@ -129,6 +137,41 @@ impl FromStr for Code {
         Ok(Self {
             nameplate,
             words: [word(a)?, word(b)?, word(c)?],
+        })
+    }
+}
+
+/// A code as it is shown and typed: with the relay where the member waits too, if it has one of its
+/// own, as in `42-otter-pencil-violin@mylla.myllra.io`. On the same network, the new device finds
+/// the member without it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub code: Code,
+    pub relay: Option<RelayUrl>,
+}
+
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.code)?;
+        match &self.relay {
+            Some(relay) => write!(f, "@{}", relay_name(relay)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl FromStr for Shown {
+    type Err = PairError;
+
+    fn from_str(text: &str) -> Result<Self, PairError> {
+        let (code, relay) = match text.split_once('@') {
+            Some((code, relay)) => (code, Some(relay.trim())),
+            None => (text, None),
+        };
+        let relay = relay.map(|relay| relay_named(relay).ok_or(PairError::NotACode));
+        Ok(Self {
+            code: code.parse()?,
+            relay: relay.transpose()?,
         })
     }
 }
@@ -211,13 +254,42 @@ impl Session {
     }
 
     pub async fn recv<T: DeserializeOwned>(&mut self) -> Result<T, PairError> {
+        postcard::from_bytes(&self.open().await?).map_err(|_| PairError::Damaged)
+    }
+
+    /// What the next message says, without its seal.
+    async fn open(&mut self) -> Result<Vec<u8>, PairError> {
         let mut bytes = self.pipe.recv().await?;
         let plain = self
             .receiving
             .open_in_place(nonce(self.received), Aad::empty(), &mut bytes)
-            .map_err(|_| PairError::Damaged)?;
+            .map_err(|_| PairError::Damaged)?
+            .len();
         self.received += 1;
-        postcard::from_bytes(plain).map_err(|_| PairError::Damaged)
+        bytes.truncate(plain);
+        Ok(bytes)
+    }
+
+    /// The member's answer, and with a welcome, the relay of its own that the new device may use
+    /// too. The relay follows the answer in the same message, where an earlier version, which does
+    /// not send it, has nothing, and one that does not know it stops reading.
+    pub async fn send_answer(
+        &mut self,
+        answer: &Answer,
+        relay: Option<&Server>,
+    ) -> Result<(), PairError> {
+        self.send(&(answer, relay)).await
+    }
+
+    pub async fn recv_answer(&mut self) -> Result<(Answer, Option<Server>), PairError> {
+        let plain = self.open().await?;
+        let damaged = |_| PairError::Damaged;
+        let (answer, rest) = postcard::take_from_bytes(&plain).map_err(damaged)?;
+        let relay = match rest.is_empty() {
+            true => None,
+            false => postcard::from_bytes(rest).map_err(damaged)?,
+        };
+        Ok((answer, relay))
     }
 
     /// Where the two sides met, as it is shown.
@@ -494,6 +566,59 @@ mod tests {
         ] {
             assert!(bad.parse::<Code>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_code_can_say_at_which_relay_the_member_waits() {
+        let code = Code::new(|_| false).unwrap();
+        let relay: RelayUrl = "https://mylla.myllra.io".parse().unwrap();
+        let shown = Shown {
+            code,
+            relay: Some(relay),
+        };
+        let text = shown.to_string();
+        assert_eq!(text, format!("{code}@mylla.myllra.io"));
+        for typed in [
+            text.clone(),
+            text.replace('-', " "),
+            format!(" {code} @ mylla.myllra.io\n"),
+        ] {
+            assert_eq!(typed.parse::<Shown>().unwrap(), shown, "{typed}");
+        }
+        let alone: Shown = code.to_string().parse().unwrap();
+        assert_eq!((alone.code, alone.relay), (code, None));
+        for bad in [
+            format!("{code}@"),
+            format!("{code}@a b"),
+            "@mylla.myllra.io".into(),
+        ] {
+            assert!(bad.parse::<Shown>().is_err(), "{bad}");
+        }
+    }
+
+    /// The relay follows the answer, where a version that does not know it does not look, and one
+    /// that does finds nothing from a version that does not send it.
+    #[tokio::test]
+    async fn the_relay_comes_with_the_answer_and_older_versions_get_by_without() {
+        let code = Code::new(|_| false).unwrap();
+        let (member, new, _) = pair(code, code).await;
+        let (mut member, mut new) = (member.unwrap(), new.unwrap());
+        let answer = Answer::Refused("no".into());
+        let relay = Server {
+            url: "https://mylla.myllra.io".parse().unwrap(),
+            token: Some("secret".into()),
+        };
+        member.send_answer(&answer, Some(&relay)).await.unwrap();
+        assert_eq!(
+            new.recv_answer().await.unwrap(),
+            (answer.clone(), Some(relay.clone()))
+        );
+        member.send_answer(&answer, None).await.unwrap();
+        assert_eq!(new.recv_answer().await.unwrap(), (answer.clone(), None));
+        member.send(&answer).await.unwrap();
+        assert_eq!(new.recv_answer().await.unwrap(), (answer.clone(), None));
+        member.send_answer(&answer, Some(&relay)).await.unwrap();
+        assert_eq!(new.recv::<Answer>().await.unwrap(), answer);
     }
 
     #[test]

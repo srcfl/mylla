@@ -1,25 +1,24 @@
 # The server of Mylla: an iroh relay, for https://mylla.myllra.io. See DEPLOY.md.
 #
-# Devices that cannot reach each other directly meet here. The relay passes their encrypted traffic
-# on, and keeps no file, encrypted or not: it can write nothing but its own certificate.
+# Devices that cannot reach each other directly meet here, and so do two that pair with a code. The
+# relay passes their encrypted traffic on, and keeps no file, encrypted or not: it can write nothing
+# but its own certificate.
 
 name: mylla-relay
 
 services:
   relay:
-    image: n0computer/iroh-relay:v1.7.0@sha256:078355bb51c14833cdf023563767df6e76d72d08f19c47e983c27608b4f229c0
-    command: ["--config-path", "/relay.toml"]
+    image: mylla-relay
+    build:
+      context: ../..
+      dockerfile: dist/vps/Dockerfile
+    # How much went through is for this machine only: curl http://127.0.0.1:9090/metrics
+    command: ["--hostname", "mylla.myllra.io", "--metrics", "127.0.0.1:9090"]
     environment:
-      IROH_RELAY_ACCESS_TOKEN: "${MYLLA_RELAY_TOKEN:?set MYLLA_RELAY_TOKEN in .env}"
+      MYLLA_RELAY_TOKEN: "${MYLLA_RELAY_TOKEN:?set MYLLA_RELAY_TOKEN in .env}"
     # The relay tells devices which address they come from, so nothing may stand in between.
     network_mode: host
     volumes:
-      - type: bind
-        source: ./relay.toml
-        target: /relay.toml
-        read_only: true
-        bind:
-          create_host_path: false
       - certs:/certs
     read_only: true
     cap_drop: [ALL]
@@ -32,7 +31,6 @@ services:
         max-size: 1m
         max-file: "1"
         compress: "false"
-    stop_signal: SIGINT
     restart: unless-stopped
 
 volumes:

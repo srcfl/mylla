@@ -46,6 +46,8 @@ webauthn-rs.workspace = true
 [dev-dependencies]
 # The simulation's helpers, which `fs::in_memory` shares, make large files from a ChaCha8 seed.
 rand = { workspace = true, features = ["chacha"] }
+# The server, in the same process.
+mylla-relay.workspace = true
 redb.workspace = true
 webauthn-authenticator-rs.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
