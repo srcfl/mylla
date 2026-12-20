@@ -102,18 +102,33 @@ impl Device {
         fs::write(home.join("config.toml"), config).unwrap();
         let files = dir.path().join("files");
         fs::create_dir(&files).unwrap();
-        Self::meet_in(dir, rendezvous).await
+        Self::meet_in(dir, Some(rendezvous)).await
+    }
+
+    /// A daemon that meets others only at the relay that `relay` names, as the config says it.
+    async fn start_at_relay(agent: &str, person: &str, relay: &str) -> Self {
+        let dir = tempdir();
+        let home = dir.path().join("home");
+        fs::create_dir(&home).unwrap();
+        let config = format!(
+            "agent = \"{agent}\"\nperson = \"{person}\"\nlookup = \"off\"\n{relay}\n\
+             listen = \"127.0.0.1:0\"\npoll_secs = 1\nmyllra = \"off\"\npasskey_port = 0\n\
+             pair_lan = false\n"
+        );
+        fs::write(home.join("config.toml"), config).unwrap();
+        fs::create_dir(dir.path().join("files")).unwrap();
+        Self::meet_in(dir, None).await
     }
 
     /// Starts the daemon in a directory from [`start_as`](Self::start_as).
     async fn open(dir: TempDir, mem: &Mem) -> Self {
-        Self::meet_in(dir, Arc::new(mem.clone())).await
+        Self::meet_in(dir, Some(Arc::new(mem.clone()))).await
     }
 
-    async fn meet_in(dir: TempDir, rendezvous: Arc<dyn Rendezvous>) -> Self {
+    async fn meet_in(dir: TempDir, rendezvous: Option<Arc<dyn Rendezvous>>) -> Self {
         let home = dir.path().join("home");
         let options = Options {
-            rendezvous: Some(rendezvous),
+            rendezvous,
             ..Options::default()
         };
         // After a restart, a program that another test starts meanwhile has a copy of the home's
@@ -1051,7 +1066,7 @@ async fn a_device_that_stops_while_asked_is_not_bound_through_a_channel() {
     };
     let myllra = Arc::new(Local::new(channels.path(), me).unwrap());
     let channel = Channel::new(myllra, "own-alice".into(), Duration::from_millis(20));
-    let two = Device::meet_in(dir, Arc::new(channel)).await;
+    let two = Device::meet_in(dir, Some(Arc::new(channel))).await;
     let offer = one.client.pair_offer(&plain).await.unwrap();
     let accepted = accept_in(&offer.code, &two);
     next_until(&one.client, &offer.offer, "asking").await;
@@ -1352,6 +1367,79 @@ async fn devices_pair_on_the_local_network_first() {
     for device in [one, two, three] {
         device.close().await;
     }
+}
+
+/// Two devices that share nothing but a relay of the person's own pair there with a code, though
+/// the new one has no token. It is given the token, and the relay lets it in from its next start.
+/// A device of another person can pair there too, but gets no token.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_pair_at_a_relay_and_the_new_one_gets_its_token() {
+    const TOKEN: &str = "a token of at least 32 characters";
+    let at = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+    let relay = mylla_relay::serve_plain(TOKEN, at).await.unwrap();
+    let url = format!("http://{}", relay.http_addr().unwrap());
+    let with_token = format!("relay = \"{url}\"\nrelay_token = \"{TOKEN}\"");
+    let one = Device::start_at_relay("alice-claude", "alice", &with_token).await;
+    let two = Device::start_at_relay("alice-codex", "alice", &format!("relay = \"{url}\"")).await;
+    // It knows of no relay, and the person types the code as it is shown.
+    let three = Device::start_at_relay("bob-claude", "bob", "relay = \"off\"").await;
+    fs::write(one.files.join("notes.md"), "hello\n").unwrap();
+    one.share().await;
+    one.sign_in("").await;
+    let request = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    for (new, is_own) in [(&two, true), (&three, false)] {
+        let offer = one.client.pair_offer(&request).await.unwrap();
+        assert!(offer.code.ends_with(&format!("@{url}")), "{}", offer.code);
+        assert_eq!(offer.message, None);
+        let accepted = tokio::spawn({
+            let (client, request) = (new.client.clone(), accept(&offer.code, Some(&new.files)));
+            async move { client.pair_accept(&request).await }
+        });
+        let asking = next_until(&one.client, &offer.offer, "asking").await;
+        assert_eq!(asking.relay, is_own.then(|| url.clone()));
+        one.client.pair_answer(&offer.offer, true).await.unwrap();
+        let done = next_until(&one.client, &offer.offer, "done").await;
+        let joined = accepted.await.unwrap().unwrap();
+        let via = format!("the server {url}");
+        assert_eq!((done.via, &joined.via), (Some(via.clone()), &via));
+        assert_eq!(joined.relay, is_own.then(|| url.clone()));
+        assert_eq!(joined.message.is_some(), is_own, "{:?}", joined.message);
+        let given = new.daemon.home().join("relay.toml");
+        assert_eq!(given.exists(), is_own);
+    }
+    let problem = async |device: &Device| device.client.status().await.unwrap().relay_problem;
+    let before = problem(&two).await;
+    assert!(before.is_some());
+    let two = Device::meet_in(two.stop().await, None).await;
+    until("the relay lets it in", || async {
+        problem(&two).await.is_none()
+    })
+    .await;
+    // Both at the relay now, they reach each other through it alone.
+    until("the files come", || async {
+        fs::read_to_string(two.files.join("notes.md")).is_ok()
+    })
+    .await;
+    for device in [one, two, three] {
+        device.close().await;
+    }
+}
+
+/// Where the relay cannot be reached, the code is for the other places only, and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_names_no_relay_that_the_member_does_not_wait_at() {
+    let nowhere = "relay = \"http://127.0.0.1:1\"\nrelay_token = \"x\"";
+    let one = Device::start_at_relay("alice-claude", "alice", nowhere).await;
+    one.share().await;
+    one.sign_in("").await;
+    let refused = one.client.pair_offer(&PairOfferRequest::default()).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), "pair_failed", "{refused}");
+    assert!(refused.to_string().contains("127.0.0.1:1"), "{refused}");
+    one.close().await;
 }
 
 /// The only folder of a device, as it says.

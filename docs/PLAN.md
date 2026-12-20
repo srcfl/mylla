@@ -114,7 +114,7 @@ Not used: `iroh-gossip` (a folder has 2 to 10 peers, so direct push is enough), 
 
 ## 4. Layout
 
-A workspace with two crates. The split is there so that the build enforces D1: `mylla-core` depends on no async runtime, network or database crate, and Clippy bans the parts of `std` that would break D1.
+A workspace with three crates. `mylla-relay` is the server, which devices do not need to have. The split of the other two is there so that the build enforces D1: `mylla-core` depends on no async runtime, network or database crate, and Clippy bans the parts of `std` that would break D1.
 
 ~~~
 Cargo.toml                 workspace, lints, pins
@@ -130,6 +130,7 @@ crates/mylla-core/         pure: no tokio, iroh, rusqlite, std::fs, std::net, cl
   src/fork.rs              which versions to merge now, and the result as an op
   src/merge.rs             three-way merge, insert rule, blame, diff
   src/proto.rs             ALPN, messages, limits
+  src/meet.rs              the keys of the two sides that pair at a relay
   src/engine.rs            Event -> Effect
   tests/common/            devices, writes, contents and an op store for the tests
   tests/files.rs           files on a directory in memory (tests/common/dir.rs)
@@ -146,7 +147,8 @@ crates/mylla/              library + the `mylla` binary
                            (oauth.rs)
   src/invite.rs            invitations: a member's signed word that a device may join
   src/removal.rs           removals: the owner's signed word that a device is out
-  src/pair/                PAKE session and codes (mod.rs), word list, rendezvous, lan.rs (mDNS)
+  src/pair/                PAKE session and codes (mod.rs), word list, rendezvous, lan.rs (mDNS),
+                           relay.rs (over the internet), quic.rs (what those two share)
   src/myllra/              Myllra trait; http.rs, local.rs (channels in files, also the mock);
                            record.rs (bindings), summary.rs
   src/api/                 unix socket HTTP with SSE (mod.rs), types.rs, client.rs, mcp.rs
@@ -163,7 +165,8 @@ crates/mylla/              library + the `mylla` binary
   src/time.rs              times as people read and write them, in UTC
   src/config.rs            the defaults that can be set; OPEN-QUESTIONS.md says where the others are
   tests/                   two-daemon, API, CLI and pairing tests; crash.rs, kill -9 (T4)
-dist/                      a launchd agent and a systemd user unit for the daemon
+crates/mylla-relay/        the server: an iroh relay that keeps nothing; door.rs says who gets in
+dist/                      a launchd agent and a systemd user unit for the daemon; vps/, the server
 scripts/                   for CI and releases: smoke.sh (two daemons from a built binary),
                            launchd.sh, musl-setup.sh, package.sh
 docs/releases/             the notes of each release, by tag
@@ -178,6 +181,8 @@ State directory: `~/.local/share/mylla/`, mode 0700, unless `--home`, `MYLLA_HOM
 config.toml       optional: agent, person, relay, relay_token, lookup, listen, myllra, poll_secs,
                   summary_secs, passkey_port, passkey_rp_id, passkey_link_secs, pair_channel,
                   pair_code_secs, pair_lan, retention_days
+relay.toml        0600, the relay and its token, from the device that this one paired with;
+                  config.toml comes first
 device.key        0600, one Ed25519 key per daemon and agent pair
 daemon.lock       0600, locked while a daemon runs
 api.sock          0600
@@ -612,9 +617,11 @@ pub trait Rendezvous: Send + Sync {
 }
 ~~~
 
-Implementations: `mem` (tests), `lan` (mDNS from a throwaway endpoint, so the device id is not announced) and `myllra` (messages in the person's own channel, when both sides have a Myllra key). `auto` tries `lan`, then `myllra`. If neither works, the CLI offers the ticket.
+Implementations: `mem` (tests), `lan` (mDNS from a throwaway endpoint, so the device id is not announced) and `myllra` (messages in the person's own channel, when both sides have a Myllra key). `relay`, at a relay of our own, came on 2026-12-20. `auto` tries `lan`, then `relay`, then `myllra`. If none works, the CLI offers the ticket.
 
-**As built.** `pair/lan.rs`: the member binds an endpoint with a new key, no relay and the ALPN `mylla-pair/1`, and announces it by mDNS under the service `mylla-pair` with `v=1 n=<number>` as its data, and nothing else (OPEN-QUESTIONS Q8). The first connection that sends a whole message is the try: the announcement stops, and whoever else connects is refused. The new device connects to every announcement with its number at once (at most 16), each from a throwaway endpoint of its own, and takes the first connection; one that announced a key it does not have fails the QUIC handshake, at no try, and spoils no other. Messages are framed as on sync streams, at most 256 KiB. `Either` in `pair/rendezvous.rs` is `auto`: the member waits at every place it has and takes the first try at any of them; the new device goes to them in order, the network for 3 s and then the channel, also after a try that failed at the first. Each step of the new device's side of the PAKE waits 20 s at most, so that someone who announces its number and then says nothing holds it up no longer. `Session::via` says where they met, and `status` of the offer and the answer of `pair/accept` show it. The announcement and the lookup are behind a trait (`Network`): tests use one in memory between real endpoints, since multicast does not come back on every machine, and one test uses mDNS where it does.
+**As built.** `pair/lan.rs`: the member binds an endpoint with a new key, no relay and the ALPN `mylla-pair/1`, and announces it by mDNS under the service `mylla-pair` with `v=1 n=<number>` as its data, and nothing else (OPEN-QUESTIONS Q8). The first connection that sends a whole message is the try: the announcement stops, and whoever else connects is refused. The new device connects to every announcement with its number at once (at most 16), each from a throwaway endpoint of its own, and takes the first connection; one that announced a key it does not have fails the QUIC handshake, at no try, and spoils no other. Messages are framed as on sync streams, at most 256 KiB. `Either` in `pair/rendezvous.rs` is `auto`: the member waits at every place it has and takes the first try at any of them; the new device goes to them in order, the network for 3 s, the relay and then the channel, also after a try that failed at one of them. Each step of the new device's side of the PAKE waits 20 s at most, so that someone who announces its number and then says nothing holds it up no longer. `Session::via` says where they met, and `status` of the offer and the answer of `pair/accept` show it. The announcement and the lookup are behind a trait (`Network`): tests use one in memory between real endpoints, since multicast does not come back on every machine, and one test uses mDNS where it does.
+
+`pair/relay.rs`: both sides bind a throwaway endpoint that uses the relay only, with the key that the number gives their side (`mylla_core::meet`), so the new device can connect to the member without asking anyone where it is. `crates/mylla-relay` is the `iroh-relay` library with a door of its own (`door.rs`): the token opens it for everything, and the key of a new device opens it without a token while the member with that number is connected. A second device with the same key is told that the number is taken, and one that comes when no member waits, that nobody does, so neither has to wait for an answer that will not come. Any other iroh relay works too, where both sides can use it. After the answer, in the same message, the member sends its relay and token to a device of the same person (`Session::send_answer`); a version that does not know of it stops reading before it.
 
 ### 6.2 Passkeys
 

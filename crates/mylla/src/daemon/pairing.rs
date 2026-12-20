@@ -11,6 +11,7 @@ use std::{
 
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
+use futures_util::future::join;
 use mylla_core::{
     id::FolderId,
     member::{Member, Role},
@@ -22,7 +23,7 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::{
     ApiError, Daemon, Open,
@@ -32,15 +33,17 @@ use super::{
 };
 use crate::{
     api::types::{PairAcceptReply, PairOfferReply, PairState},
+    config::{Server, relay_name},
     identity::cert::{DeviceCert, VERSION as CERT_VERSION, fingerprint},
     invite::Invitation,
     myllra::record::is_handle,
     pair::{
         ANSWER, ANSWER_WAY, Answer, Code, Hello, JOINED, Join, Joined, Joining, Limiter, PairError,
-        REPLY, Session, as_member_at, as_new,
+        REPLY, Session, Shown, as_member_at, as_new,
         lan::{self, Lan},
         machine_name,
-        rendezvous::{Channel, Either, Pipe, Rendezvous, Side},
+        relay::AtRelay,
+        rendezvous::{Channel, Either, MeetError, Pipe, Rendezvous, Side, first_of},
     },
     ticket::Ticket,
 };
@@ -49,6 +52,9 @@ use crate::{
 const PAIR_POLL: Duration = Duration::from_millis(250);
 /// How long the new device looks on the local network before it goes to the channel.
 const LAN_LOOK: Duration = Duration::from_secs(3);
+/// How many more numbers the member tries while other devices of ours wait with the same one at the
+/// relay.
+const RELAY_TRIES: usize = 5;
 /// How long a call waits for the next step of a pairing.
 const NEXT: Duration = Duration::from_secs(25);
 /// The most pairings that a daemon keeps at once, also those that ended a moment ago (decision
@@ -173,8 +179,8 @@ struct Reserved {
 
 impl Reserved {
     /// The pairing runs, and takes the offer out when it ends.
-    fn keep(mut self) {
-        self.id = None;
+    fn keep(mut self) -> String {
+        self.id.take().expect("held until it is kept")
     }
 }
 
@@ -220,12 +226,11 @@ impl Daemon {
         &self.0.pairing
     }
 
-    /// Where two devices meet: what the tests gave, or else the local network and the person's
-    /// channel in Myllra, in that order (PLAN 6.1). The member waits at both, and the new device
-    /// looks on the network first, so two devices that could meet at either meet there.
-    fn rendezvous(&self) -> Result<Arc<dyn Rendezvous>, ApiError> {
+    /// Where two devices meet besides `relay`, a relay of our own: what the tests gave, or else
+    /// the local network and the person's channel in Myllra, in that order (PLAN 6.1).
+    fn places(&self, relay: Option<&AtRelay>) -> Result<Vec<Arc<dyn Rendezvous>>, ApiError> {
         if let Some(rendezvous) = &self.0.rendezvous {
-            return Ok(rendezvous.clone());
+            return Ok(vec![rendezvous.clone()]);
         }
         let mut places: Vec<Arc<dyn Rendezvous>> = Vec::new();
         let channel = self
@@ -234,23 +239,54 @@ impl Daemon {
             .clone()
             .zip(self.0.settings.pair_channel(&self.me().person));
         if self.0.settings.pair_lan() {
-            // Not long, if a channel comes after it: the member waits there too.
-            let look = match channel {
-                Some(_) => LAN_LOOK,
-                None => lan::LOOK,
+            // Not long, if another place comes after it: the member waits there too.
+            let look = match channel.is_some() || relay.is_some() {
+                true => LAN_LOOK,
+                false => lan::LOOK,
             };
             places.push(Arc::new(Lan::new(look)));
         }
         if let Some((myllra, channel)) = channel {
             places.push(Arc::new(Channel::new(myllra, channel, PAIR_POLL)));
         }
-        match places.len() {
-            0 => Err(ApiError::invalid(
-                "pairing with a code needs the local network (`pair_lan`) or a Myllra channel to \
-                 meet in; give the other device a ticket instead (`mylla share`)",
+        match places.is_empty() && relay.is_none() {
+            true => Err(ApiError::invalid(
+                "pairing with a code needs the local network (`pair_lan`), a relay of your own or \
+                 a Myllra channel to meet in; give the other device a ticket instead (`mylla \
+                 share`)",
             )),
-            1 => Ok(places.remove(0)),
-            _ => Ok(Arc::new(Either(places))),
+            false => Ok(places),
+        }
+    }
+
+    /// The member waits at all places at once, also at the relay of our own: a new device finds
+    /// it at any of them, and looks on the network first. Says why it does not wait at the relay,
+    /// if so. At a relay, the numbers of all our devices are one list, so another may have this
+    /// number ([`MeetError::Taken`]); then the code needs another.
+    async fn wait_at(
+        places: &[Arc<dyn Rendezvous>],
+        relay: Option<&AtRelay>,
+        number: u16,
+    ) -> Result<(Box<dyn Pipe>, Option<MeetError>), MeetError> {
+        let near = Either(places.to_vec());
+        let at_relay = async {
+            match relay {
+                Some(relay) => Some(relay.meet(number, Side::Member).await),
+                None => None,
+            }
+        };
+        let (near, far) = join(near.meet(number, Side::Member), at_relay).await;
+        match (near, far) {
+            (_, Some(Err(MeetError::Taken))) => Err(MeetError::Taken),
+            (Ok(near), Some(Ok(far))) => {
+                Ok((first_of(vec![near, far]).ok_or(MeetError::Nobody)?, None))
+            }
+            (Ok(near), Some(Err(error))) => Ok((near, Some(error))),
+            (Ok(near), None) => Ok((near, None)),
+            (Err(_), Some(Ok(far))) => Ok((far, None)),
+            (Err(error), None) => Err(error),
+            // Why the relay could not be used says more than that there was no other place.
+            (Err(MeetError::Nobody), Some(Err(error))) | (Err(error), Some(Err(_))) => Err(error),
         }
     }
 
@@ -262,7 +298,8 @@ impl Daemon {
         no_passkey: bool,
     ) -> Result<PairOfferReply, ApiError> {
         self.need_presence("inviting a device")?;
-        let rendezvous = self.rendezvous()?;
+        let relay = self.0.node.server().map(AtRelay);
+        let places = self.places(relay.as_ref())?;
         let open = self.folder_named(folder)?;
         let me = self.device();
         let (is_writer, is_named) = open
@@ -303,40 +340,19 @@ impl Daemon {
                 ),
             ));
         }
-        let code = {
-            let offers = lock(&self.pairing().offers);
-            let free = offers.len() < MAX_OFFERS;
-            let code = Code::new(|n| offers.values().any(|offer| offer.nameplate == n));
-            code.filter(|_| free).ok_or_else(|| {
-                ApiError::new(
-                    "busy",
-                    "too many pairings at once; let one end, or try again in a minute",
-                )
-            })?
-        };
-        let id = HEXLOWER.encode(&random::<[u8; 8]>());
-        let (state, _) = watch::channel(PairState {
-            state: "waiting".into(),
-            ..PairState::default()
-        });
-        let (answer, answered) = oneshot::channel();
-        let offer = Arc::new(Offer {
-            nameplate: code.nameplate,
-            state,
-            answer: Mutex::new(Some(answer)),
-        });
-        lock(&self.pairing().offers).insert(id.clone(), offer.clone());
-        let reserved = Reserved {
-            daemon: self.clone(),
-            id: Some(id.clone()),
-        };
         // The member waits at the places before the code is shown: a new device that comes at
         // once would not be heard in a channel, where the member reads only after its first post.
-        let pipe = rendezvous
-            .meet(code.nameplate, Side::Member)
-            .await
-            .map_err(PairError::from)?;
-        reserved.keep();
+        let mut tries = 0..RELAY_TRIES;
+        let (code, id, offer, answered, pipe, no_relay) = loop {
+            let (code, offer, answered, reserved) = self.reserve()?;
+            match Self::wait_at(&places, relay.as_ref(), code.nameplate).await {
+                Ok((pipe, no_relay)) => {
+                    break (code, reserved.keep(), offer, answered, pipe, no_relay);
+                }
+                Err(MeetError::Taken) if tries.next().is_some() => {}
+                Err(error) => return Err(PairError::from(error).into()),
+            }
+        };
         let role = match reader {
             true => Role::Reader(None),
             false => Role::Writer,
@@ -364,13 +380,54 @@ impl Daemon {
                 .await;
             lock(&daemon.pairing().offers).remove(&offer_id);
         });
+        if let Some(error) = &no_relay {
+            debug!(%error, "the member does not wait at the relay");
+        }
+        let shown = Shown {
+            code,
+            relay: relay
+                .filter(|_| no_relay.is_none())
+                .map(|relay| relay.0.url),
+        };
         Ok(PairOfferReply {
             offer: id,
-            code: code.to_string(),
+            code: shown.to_string(),
+            message: no_relay.map(|error| error.to_string()),
             expires_ms: now_ms() + self.0.settings.pair_code_lasts().as_millis() as i64,
             folder: folder.to_string(),
             name,
         })
+    }
+
+    /// A new code, with a number of its own, and its offer in the list.
+    #[allow(clippy::type_complexity)]
+    fn reserve(&self) -> Result<(Code, Arc<Offer>, oneshot::Receiver<bool>, Reserved), ApiError> {
+        let mut offers = lock(&self.pairing().offers);
+        let free = offers.len() < MAX_OFFERS;
+        let code = Code::new(|n| offers.values().any(|offer| offer.nameplate == n));
+        let code = code.filter(|_| free).ok_or_else(|| {
+            ApiError::new(
+                "busy",
+                "too many pairings at once; let one end, or try again in a minute",
+            )
+        })?;
+        let id = HEXLOWER.encode(&random::<[u8; 8]>());
+        let (state, _) = watch::channel(PairState {
+            state: "waiting".into(),
+            ..PairState::default()
+        });
+        let (answer, answered) = oneshot::channel();
+        let offer = Arc::new(Offer {
+            nameplate: code.nameplate,
+            state,
+            answer: Mutex::new(Some(answer)),
+        });
+        offers.insert(id.clone(), offer.clone());
+        let reserved = Reserved {
+            daemon: self.clone(),
+            id: Some(id),
+        };
+        Ok((code, offer, answered, reserved))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -460,9 +517,14 @@ impl Daemon {
             let _ = refuse(&mut session, "the member cannot invite").await;
             return Err(cannot(why));
         }
+        // A device of the person's own may use the relay too. One of another person has to be given
+        // the token by hand: its traffic there would cost this person money.
+        let relay = self.0.node.server();
+        let relay = relay.filter(|_| hello.person == self.me().person);
         let shown = crate::text::shown;
         step(&offer.state, |state| {
             state.state = "asking".into();
+            state.relay = relay.as_ref().map(|relay| relay_name(&relay.url));
             state.device = Some(hello.device.to_string());
             state.agent = Some(shown(&hello.agent).into_owned());
             state.person = Some(shown(&hello.person).into_owned());
@@ -500,7 +562,7 @@ impl Daemon {
             members,
         };
         // If this fails, the device never had the invitation.
-        session.send(&welcome).await?;
+        session.send_answer(&welcome, relay.as_ref()).await?;
         // Only a device that has joined is bound. If it does not say, it may have: then it needs
         // to be let in, and if it has not, it can pair again as the same. Not as a reader: its
         // claim for that role may be old, from a pairing that it left before it could say, and
@@ -645,7 +707,7 @@ impl Daemon {
         parent: Option<&Path>,
         existing: bool,
     ) -> Result<PairAcceptReply, ApiError> {
-        let code: Code = code.parse()?;
+        let Shown { code, relay } = code.parse()?;
         let me = self.me();
         if !is_handle(&me.agent) || !is_handle(&me.person) {
             return Err(ApiError::invalid(
@@ -661,8 +723,24 @@ impl Daemon {
         if let Some(path) = path {
             self.check_new_place(path, existing)?;
         }
-        let rendezvous = self.rendezvous()?;
-        let mut session = as_new(&*rendezvous, &code).await?;
+        // The relay that the person typed, or else the one that this device uses.
+        let ours = self.0.node.server();
+        let relay = match (relay, ours) {
+            (Some(url), Some(ours)) if url == ours.url => Some(ours),
+            (Some(url), _) => Some(Server { url, token: None }),
+            (None, ours) => ours,
+        };
+        let relay = relay.map(AtRelay);
+        let mut places = self.places(relay.as_ref())?;
+        // Before a channel, which is slower.
+        if let Some(relay) = relay.clone() {
+            places.insert(places.len().min(1), Arc::new(relay));
+        }
+        let places = match places.len() {
+            1 => places.remove(0),
+            _ => Arc::new(Either(places)),
+        };
+        let mut session = as_new(&*places, &code).await?;
         let via = session.via();
         let joining: Joining = timeout(REPLY, session.recv())
             .await
@@ -702,10 +780,11 @@ impl Daemon {
         let mut owed = Owed::new(self, session);
         owed.session().send(&Join::Hello(hello)).await?;
         let answer = select! {
-            answer = timeout(ANSWER + ANSWER_WAY, owed.session().recv::<Answer>()) => answer,
+            answer = timeout(ANSWER + ANSWER_WAY, owed.session().recv_answer()) => answer,
             () = self.0.cancel.cancelled() => return Err(stopped()),
         };
-        let (ticket, invitation, members) = match answer.map_err(|_| PairError::NoAnswer)?? {
+        let (answer, given) = answer.map_err(|_| PairError::NoAnswer)??;
+        let (ticket, invitation, members) = match answer {
             Answer::Welcome {
                 ticket,
                 invitation,
@@ -738,12 +817,19 @@ impl Daemon {
         // From here on, the join goes through and the member hears how it went, also if the caller
         // goes away meanwhile: the member binds this device only once it hears that it has joined.
         let invited = Some((members, opened.clone(), Bytes::from(invitation)));
+        // Only the relay that the person typed, or that this device uses already: the member says
+        // which one it is, and the relay sees when and with whom this device talks.
+        let given = given.filter(|given| relay.is_some_and(|relay| relay.0.url == given.url));
         let daemon = self.clone();
         let joined = self.0.tasks.spawn(async move {
             let _pairing = pairing;
+            let mut message = None;
             let joined = match daemon.0.cancel.is_cancelled() {
                 true => Err(stopped()),
                 false => {
+                    if let Some(given) = given {
+                        message = daemon.take_relay(given).await;
+                    }
                     let joining = daemon.join_with(ticket, place.as_deref(), existing, invited);
                     joining.await
                 }
@@ -753,9 +839,9 @@ impl Daemon {
                 Err(error) => Joined::No(error.message.clone()),
             };
             owed.say(said).await;
-            joined
+            joined.map(|joined| (joined, message))
         });
-        let joined = joined.await.map_err(ApiError::internal)??;
+        let (joined, message) = joined.await.map_err(ApiError::internal)??;
         debug!(%folder, "joined with a code");
         Ok(PairAcceptReply {
             folder: joined.folder,
@@ -764,7 +850,36 @@ impl Daemon {
             by: opened.by.to_string(),
             attested: checked.is_some(),
             via,
+            relay: self.0.node.server().map(|relay| relay_name(&relay.url)),
+            message,
         })
+    }
+
+    /// Uses the relay that a device of the same person gave this one, and keeps it for the next
+    /// start, unless the config says something else. Gives back what the person has to do, if
+    /// anything.
+    async fn take_relay(&self, given: Server) -> Option<String> {
+        let has_no_token = match self.0.node.server() {
+            None if self.0.settings.relay.is_none() => false,
+            Some(ours) if ours.url == given.url && ours.token.is_none() => true,
+            _ => return None,
+        };
+        let kept = given.save(self.home());
+        info!(relay = %given.url, "uses the relay of the device that invited it");
+        let name = relay_name(&given.url);
+        self.0.node.use_server(given).await;
+        match kept {
+            Err(error) => {
+                warn!(%error, "cannot keep the relay that this device was given");
+                Some(format!(
+                    "cannot keep the token of the server {name} for the next start: {error}"
+                ))
+            }
+            // The endpoint goes on to ask with what it had when it first asked.
+            Ok(()) => has_no_token.then(|| {
+                format!("stop the daemon and start it again, so that the server {name} lets it in")
+            }),
+        }
     }
 
     /// Notes that this device pairs into a folder, until the guard is dropped. Refused if it has

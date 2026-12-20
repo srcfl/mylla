@@ -190,7 +190,9 @@ enum Command {
     /// may invite devices.
     Login,
     /// Pairs a device with a short code. On a member: `mylla pair --folder <name>` shows a code.
-    /// On the new device: `mylla pair <code> [dir]` (`-` reads the code from standard input).
+    /// On the new device: `mylla pair <code> [dir]` (`-` reads the code from standard input). A
+    /// code that ends in `@<server>` works from anywhere, others where the two devices share a
+    /// network or a Myllra.
     Pair {
         code: Option<String>,
         /// Where the files go on the new device. Without it, as for a join: a new directory with
@@ -969,6 +971,13 @@ async fn offer(
         offer.code,
         time(offer.expires_ms)
     );
+    if let Some(message) = &offer.message {
+        eprintln!(
+            "Note: {}. The code works on the same network all the same, and through Myllra where \
+             both devices have it.",
+            shown(message)
+        );
+    }
     let mut step = 0;
     let mut shown_url = false;
     loop {
@@ -985,6 +994,9 @@ async fn offer(
                 );
                 let via = state.via.as_deref().map(shown).unwrap_or_default();
                 eprintln!("{who} wants to join {}. Met on {via}.", shown(&offer.name));
+                if let Some(relay) = &state.relay {
+                    eprintln!("It then also gets to use your server {}.", shown(relay));
+                }
                 let yes = yes || confirm("Let it join?")?;
                 // What comes next, the loop asks for.
                 client.pair_answer(&offer.offer, yes).await?;
@@ -1044,8 +1056,14 @@ async fn accept(
             true => ", vouched for by a passkey",
             false => "",
         };
+        let mut server = reply.relay.as_deref().map_or_else(String::new, |relay| {
+            format!("This device uses the server {}.\n", shown(relay))
+        });
+        if let Some(message) = &reply.message {
+            server.push_str(&format!("Note: {}.\n", shown(message)));
+        }
         format!(
-            "Met the other device on {}.\nJoined {}{place}, invited by device {}{vouched}.\n",
+            "Met the other device on {}.\nJoined {}{place}, invited by device {}{vouched}.\n{server}",
             shown(&reply.via),
             shown(&reply.name),
             short(&reply.by)

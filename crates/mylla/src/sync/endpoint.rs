@@ -1,7 +1,7 @@
 //! The iroh endpoint: the key of this device, and how it is found and reached.
 
 use iroh::{
-    Endpoint, RelayConfig, RelayMode, SecretKey,
+    Endpoint, RelayMode, SecretKey,
     address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver, memory::MemoryLookup},
     endpoint::{PortmapperConfig, QuicTransportConfig, VarInt, presets},
 };
@@ -65,16 +65,11 @@ pub(super) async fn bind(
 }
 
 fn relay_mode(config: &Config) -> RelayMode {
-    let relay: RelayConfig = match &config.relay {
-        Relay::Default => return RelayMode::Default,
-        Relay::Off => return RelayMode::Disabled,
-        Relay::Url(url) => url.clone().into(),
-    };
-    let relay = match &config.relay_token {
-        Some(token) => relay.with_auth_token(token),
-        None => relay,
-    };
-    RelayMode::Custom(relay.into())
+    match (config.server(), &config.relay) {
+        (Some(server), _) => RelayMode::Custom(server.config().into()),
+        (None, Relay::Off) => RelayMode::Disabled,
+        (None, _) => RelayMode::Default,
+    }
 }
 
 #[cfg(test)]

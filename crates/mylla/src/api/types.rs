@@ -596,8 +596,13 @@ pub struct PairOfferRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairOfferReply {
     pub offer: String,
-    /// The code for the other device. Once.
+    /// The code for the other device. Once. With the relay of the person's own where the two can
+    /// meet, as in `42-otter-pencil-violin@mylla.myllra.io`, if this device waits there.
     pub code: String,
+    /// Why this device does not wait at its relay, if so: the code then works only where the two
+    /// meet without it.
+    #[serde(default)]
+    pub message: Option<String>,
     pub expires_ms: i64,
     pub folder: String,
     pub name: String,
@@ -634,10 +639,13 @@ pub struct PairState {
     pub message: Option<String>,
     #[serde(default)]
     pub attested: bool,
-    /// Where the other device was met, once it has tried the code: `the local network` or `the
-    /// Myllra channel <name>`.
+    /// Where the other device was met, once it has tried the code: `the local network`, `the
+    /// server <relay>` or `the Myllra channel <name>`.
     #[serde(default)]
     pub via: Option<String>,
+    /// The relay of the person's own that the other device may use too, if it is let in.
+    #[serde(default)]
+    pub relay: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,9 +671,16 @@ pub struct PairAcceptReply {
     pub by: String,
     /// Whether a passkey of the person vouched for this device.
     pub attested: bool,
-    /// Where the two devices met: `the local network` or `the Myllra channel <name>`.
+    /// Where the two devices met: `the local network`, `the server <relay>` or `the Myllra channel
+    /// <name>`.
     #[serde(default)]
     pub via: String,
+    /// The relay of the person's own that this device uses, such as one that it was given now.
+    #[serde(default)]
+    pub relay: Option<String>,
+    /// What the person has to do before that works, if anything.
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 /// `mylla git export`: the history of a folder as commits on a branch of a Git repository.

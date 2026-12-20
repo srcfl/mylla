@@ -38,6 +38,10 @@ pub enum MeetError {
     Myllra(#[from] MyllraError),
     #[error("cannot pair on the local network: {0}")]
     Lan(String),
+    #[error("cannot pair through the server: {0}")]
+    Relay(String),
+    #[error("the connection to the other side failed: {0}")]
+    Connection(String),
 }
 
 /// Which side of a pairing.
@@ -408,11 +412,7 @@ impl Rendezvous for Either {
                 }
             }
         }
-        match pipes.len() {
-            0 => Err(error.unwrap_or(MeetError::Nobody)),
-            1 => Ok(pipes.remove(0)),
-            _ => Ok(Box::new(FirstOf::new(pipes))),
-        }
+        first_of(pipes).ok_or(error.unwrap_or(MeetError::Nobody))
     }
 
     async fn meet_new(
@@ -421,6 +421,15 @@ impl Rendezvous for Either {
         nameplate: u16,
     ) -> Option<Result<Box<dyn Pipe>, MeetError>> {
         Some(self.0.get(at)?.meet(nameplate, Side::New).await)
+    }
+}
+
+/// The member's side at all of these places. `None` if there are none.
+pub fn first_of(mut pipes: Vec<Box<dyn Pipe>>) -> Option<Box<dyn Pipe>> {
+    match pipes.len() {
+        0 => None,
+        1 => pipes.pop(),
+        _ => Some(Box::new(FirstOf::new(pipes))),
     }
 }
 

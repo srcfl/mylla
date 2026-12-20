@@ -10,6 +10,7 @@ pub mod files;
 pub mod fork;
 pub mod history;
 pub mod id;
+pub mod meet;
 pub mod member;
 pub mod merge;
 pub mod op;

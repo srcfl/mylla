@@ -11,8 +11,7 @@ FROM rust:1.100-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
-COPY crates/mylla-core crates/mylla-core
-COPY crates/mylla crates/mylla
+COPY crates crates
 RUN cargo build --release --locked --bin mylla
 
 FROM alpine:3.21

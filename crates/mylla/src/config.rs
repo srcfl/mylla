@@ -2,18 +2,21 @@
 //! (docs/OPEN-QUESTIONS.md).
 
 use std::{
-    fs, io,
+    fmt, fs, io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
     time::Duration,
 };
 
-use iroh::{RelayUrl, RelayUrlParseError};
-use serde::Deserialize;
+use iroh::{RelayConfig, RelayUrl, RelayUrlParseError};
+use serde::{Deserialize, Serialize};
 
 /// The name of the config file in the home directory of a daemon.
 pub const FILE: &str = "config.toml";
+/// The relay that another device of the person gave this one when they paired. What `config.toml`
+/// says about the relay comes first.
+pub const GIVEN: &str = "relay.toml";
 /// How often a daemon reads the channels of its folders.
 const POLL: Duration = Duration::from_secs(5);
 /// The shortest time between two summaries of one folder in its channel (spec §5.3).
@@ -103,16 +106,19 @@ pub enum ConfigError {
 }
 
 impl Settings {
-    /// Reads `config.toml` in `home`, if there is one.
+    /// Reads `config.toml` in `home`, if there is one, and the relay that this device was given.
     pub fn load(home: &Path) -> Result<Self, ConfigError> {
-        let path = home.join(FILE);
-        match fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str(&text).map_err(|error| ConfigError::Invalid(path, error.to_string()))
+        let mut settings: Self = read(home.join(FILE))?.unwrap_or_default();
+        if let Some(given) = read::<Server>(home.join(GIVEN))? {
+            let named = settings.relay.as_deref().map(|relay| relay.trim().parse());
+            match named {
+                None => settings.relay = Some(given.url.to_string()),
+                Some(Ok(Relay::Url(url))) if url == given.url => {}
+                Some(_) => return Ok(settings),
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(ConfigError::Io(path, error)),
+            settings.relay_token = settings.relay_token.or(given.token);
         }
+        Ok(settings)
     }
 
     /// How to reach other devices.
@@ -217,6 +223,71 @@ pub fn home(var: impl Fn(&str) -> Option<String>) -> Result<PathBuf, ConfigError
     Ok(Path::new(&home).join(".local/share/mylla"))
 }
 
+fn read<T: serde::de::DeserializeOwned>(path: PathBuf) -> Result<Option<T>, ConfigError> {
+    match fs::read_to_string(&path) {
+        Ok(text) => toml::from_str(&text)
+            .map(Some)
+            .map_err(|error| ConfigError::Invalid(path, error.to_string())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ConfigError::Io(path, error)),
+    }
+}
+
+/// A relay of our own, and what it asks for (dist/vps/DEPLOY.md).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Server {
+    #[serde(rename = "relay")]
+    pub url: RelayUrl,
+    #[serde(rename = "relay_token")]
+    pub token: Option<String>,
+}
+
+/// The token stays out of logs.
+impl fmt::Debug for Server {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Server({})", self.url)
+    }
+}
+
+impl Server {
+    /// For an endpoint that uses this relay and no other.
+    pub fn config(&self) -> RelayConfig {
+        let relay: RelayConfig = self.url.clone().into();
+        match &self.token {
+            Some(token) => relay.with_auth_token(token),
+            None => relay,
+        }
+    }
+
+    /// Keeps it in `home` for the next start, for this user's eyes only.
+    pub fn save(&self, home: &Path) -> io::Result<()> {
+        let text = toml::to_string(self).map_err(io::Error::other)?;
+        // The file is made with mode 0600.
+        let mut file = tempfile::NamedTempFile::new_in(home)?;
+        io::Write::write_all(&mut file, text.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(home.join(GIVEN))?;
+        Ok(())
+    }
+}
+
+/// A relay as a person reads and types it: without `https://`, which is what it is if it does not
+/// say so.
+pub fn relay_name(url: &RelayUrl) -> String {
+    let text = url.as_str().trim_end_matches('/');
+    text.strip_prefix("https://").unwrap_or(text).to_owned()
+}
+
+/// Reads [`relay_name`] back.
+pub fn relay_named(name: &str) -> Option<RelayUrl> {
+    let url = match name.contains("://") {
+        true => name.to_owned(),
+        false => format!("https://{name}"),
+    };
+    let url: RelayUrl = url.parse().ok()?;
+    (matches!(url.scheme(), "https" | "http") && url.host().is_some()).then_some(url)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
     pub relay: Relay,
@@ -251,6 +322,17 @@ pub enum Lookup {
 }
 
 impl Config {
+    /// The relay of our own, if the config names one.
+    pub fn server(&self) -> Option<Server> {
+        match &self.relay {
+            Relay::Url(url) => Some(Server {
+                url: url.clone(),
+                token: self.relay_token.clone(),
+            }),
+            Relay::Default | Relay::Off => None,
+        }
+    }
+
     /// Stays on this machine, for tests. The devices have to be told each other's address.
     pub fn local() -> Self {
         Self {
@@ -389,6 +471,54 @@ mod tests {
         let mine = [("HOME", "/h"), ("MYLLA_HOME", "/m")];
         assert_eq!(get(&mine).unwrap(), Path::new("/m"));
         assert!(matches!(get(&[]), Err(ConfigError::NoHome)));
+    }
+
+    #[test]
+    fn a_relay_is_named_as_a_person_types_it() {
+        for (url, name) in [
+            ("https://mylla.myllra.io", "mylla.myllra.io"),
+            ("https://mylla.myllra.io:8443/", "mylla.myllra.io:8443"),
+            ("http://127.0.0.1:3340", "http://127.0.0.1:3340"),
+        ] {
+            let url: RelayUrl = url.parse().unwrap();
+            assert_eq!(relay_name(&url), name);
+            assert_eq!(relay_named(name), Some(url));
+        }
+        for bad in ["", "a b", "file:///etc", "mailto://x"] {
+            assert_eq!(relay_named(bad), None, "{bad}");
+        }
+    }
+
+    /// The relay that this device was given counts where `config.toml` says nothing else, and a
+    /// token only with its own relay.
+    #[test]
+    fn what_the_config_says_comes_before_the_relay_that_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let given = Server {
+            url: "https://relay.example.com".parse().unwrap(),
+            token: Some("given".into()),
+        };
+        given.save(dir.path()).unwrap();
+        let mode = fs::metadata(dir.path().join(GIVEN)).unwrap().permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
+        let server = |config: &str| {
+            fs::write(dir.path().join(FILE), config).unwrap();
+            let settings = Settings::load(dir.path()).unwrap();
+            settings.network().unwrap().server()
+        };
+        assert_eq!(server(""), Some(given.clone()));
+        assert_eq!(server("relay = \"https://relay.example.com\""), Some(given));
+        assert_eq!(server("relay = \"off\""), None);
+        assert_eq!(server("relay = \"default\""), None);
+        let token = |config| server(config).unwrap().token;
+        assert_eq!(token("relay = \"https://other.example.com\""), None);
+        assert_eq!(
+            token("relay = \"https://relay.example.com\"\nrelay_token = \"mine\""),
+            Some("mine".into())
+        );
     }
 
     #[test]

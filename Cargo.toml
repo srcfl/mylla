@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/mylla-core", "crates/mylla"]
+members = ["crates/mylla-core", "crates/mylla", "crates/mylla-relay"]
 exclude = ["crates/mylla-wasm"]
 resolver = "3"
 
@@ -17,6 +17,7 @@ unsafe_code = "forbid"
 # Pinned to the versions that docs/PLAN.md §3 picked. Take a new crate's version from there.
 [workspace.dependencies]
 mylla-core = { path = "crates/mylla-core" }
+mylla-relay = { path = "crates/mylla-relay" }
 
 anyhow = "=1.0.105"
 async-trait = "=0.1.92"
@@ -30,11 +31,16 @@ data-encoding = "=2.11.1"
 ed25519-dalek = "=3.0.0"
 fastcdc = "=5.0.0"
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+http = "=1.6.0"
 ignore = "=0.4.35"
 iroh = "=1.7.0"
 iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
 # Pairing on the local network: a throwaway endpoint, found by mDNS (PLAN 6.1).
 iroh-mdns-address-lookup = "=0.6.1"
+# The server (crates/mylla-relay). The same version as the one in iroh.
+iroh-base = "=1.7.0"
+iroh-relay = "=1.7.0"
+rustls = { version = "=0.23.49", default-features = false }
 notify = "=9.0.0"
 postcard = { version = "=1.2.0", features = ["use-std"] }
 proptest = "=1.12.0"
