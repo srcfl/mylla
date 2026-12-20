@@ -221,18 +221,39 @@ fn new_dir_in(parent: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// Where two devices meet besides a relay of our own.
+#[derive(Default)]
+struct Places {
+    /// The local network, or what the tests gave.
+    near: Option<Arc<dyn Rendezvous>>,
+    /// The person's channel in Myllra.
+    channel: Option<Arc<dyn Rendezvous>>,
+}
+
+impl Places {
+    /// In the order in which a new device tries them (PLAN 6.1). The channel comes last: it is
+    /// slow, and nothing there says that nobody waits.
+    fn in_order(self, relay: Option<AtRelay>) -> Vec<Arc<dyn Rendezvous>> {
+        let relay = relay.map(|relay| Arc::new(relay) as _);
+        [self.near, relay, self.channel]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
+
 impl Daemon {
     fn pairing(&self) -> &Pairing {
         &self.0.pairing
     }
 
-    /// Where two devices meet besides `relay`, a relay of our own: what the tests gave, or else
-    /// the local network and the person's channel in Myllra, in that order (PLAN 6.1).
-    fn places(&self, relay: Option<&AtRelay>) -> Result<Vec<Arc<dyn Rendezvous>>, ApiError> {
+    /// Where two devices meet besides `relay`, a relay of our own.
+    fn places(&self, relay: Option<&AtRelay>) -> Result<Places, ApiError> {
+        let mut places = Places::default();
         if let Some(rendezvous) = &self.0.rendezvous {
-            return Ok(vec![rendezvous.clone()]);
+            places.near = Some(rendezvous.clone());
+            return Ok(places);
         }
-        let mut places: Vec<Arc<dyn Rendezvous>> = Vec::new();
         let channel = self
             .0
             .myllra
@@ -244,12 +265,12 @@ impl Daemon {
                 true => LAN_LOOK,
                 false => lan::LOOK,
             };
-            places.push(Arc::new(Lan::new(look)));
+            places.near = Some(Arc::new(Lan::new(look)));
         }
         if let Some((myllra, channel)) = channel {
-            places.push(Arc::new(Channel::new(myllra, channel, PAIR_POLL)));
+            places.channel = Some(Arc::new(Channel::new(myllra, channel, PAIR_POLL)));
         }
-        match places.is_empty() && relay.is_none() {
+        match places.near.is_none() && places.channel.is_none() && relay.is_none() {
             true => Err(ApiError::invalid(
                 "pairing with a code needs the local network (`pair_lan`), a relay of your own or \
                  a Myllra channel to meet in; give the other device a ticket instead (`mylla \
@@ -299,7 +320,7 @@ impl Daemon {
     ) -> Result<PairOfferReply, ApiError> {
         self.need_presence("inviting a device")?;
         let relay = self.0.node.server().map(AtRelay);
-        let places = self.places(relay.as_ref())?;
+        let places = self.places(relay.as_ref())?.in_order(None);
         let open = self.folder_named(folder)?;
         let me = self.device();
         let (is_writer, is_named) = open
@@ -731,16 +752,8 @@ impl Daemon {
             (None, ours) => ours,
         };
         let relay = relay.map(AtRelay);
-        let mut places = self.places(relay.as_ref())?;
-        // Before a channel, which is slower.
-        if let Some(relay) = relay.clone() {
-            places.insert(places.len().min(1), Arc::new(relay));
-        }
-        let places = match places.len() {
-            1 => places.remove(0),
-            _ => Arc::new(Either(places)),
-        };
-        let mut session = as_new(&*places, &code).await?;
+        let places = self.places(relay.as_ref())?.in_order(relay.clone());
+        let mut session = as_new(&Either(places), &code).await?;
         let via = session.via();
         let joining: Joining = timeout(REPLY, session.recv())
             .await

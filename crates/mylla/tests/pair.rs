@@ -126,11 +126,15 @@ impl Device {
     }
 
     async fn meet_in(dir: TempDir, rendezvous: Option<Arc<dyn Rendezvous>>) -> Self {
-        let home = dir.path().join("home");
         let options = Options {
             rendezvous,
             ..Options::default()
         };
+        Self::open_with(dir, options).await
+    }
+
+    async fn open_with(dir: TempDir, options: Options) -> Self {
+        let home = dir.path().join("home");
         // After a restart, a program that another test starts meanwhile has a copy of the home's
         // lock until it runs.
         let mut tries = 0..100;
@@ -1424,6 +1428,50 @@ async fn devices_pair_at_a_relay_and_the_new_one_gets_its_token() {
     })
     .await;
     for device in [one, two, three] {
+        device.close().await;
+    }
+}
+
+/// A new device goes to the relay before its Myllra channel, also where it does not look on the
+/// local network: in a channel, it would wait long for a member that is not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_device_goes_to_the_relay_before_its_channel() {
+    const TOKEN: &str = "a token of at least 32 characters";
+    let at = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+    let relay = mylla_relay::serve_plain(TOKEN, at).await.unwrap();
+    let url = format!("http://{}", relay.http_addr().unwrap());
+    let with_token = format!("relay = \"{url}\"\nrelay_token = \"{TOKEN}\"");
+    let one = Device::start_at_relay("alice-claude", "alice", &with_token).await;
+    let two = Device::start_at_relay("bob-claude", "bob", "relay = \"off\"").await;
+    let channels = tempdir();
+    let me = Identity {
+        agent: "bob-claude".into(),
+        person: "bob".into(),
+    };
+    let myllra = Arc::new(Local::new(channels.path(), me).unwrap());
+    let options = Options {
+        myllra: Some(myllra.clone()),
+        ..Options::default()
+    };
+    let two = Device::open_with(two.stop().await, options).await;
+    one.share().await;
+    one.sign_in("").await;
+    let request = PairOfferRequest {
+        no_passkey: true,
+        ..PairOfferRequest::default()
+    };
+    let offer = one.client.pair_offer(&request).await.unwrap();
+    let accepted = tokio::spawn({
+        let (client, request) = (two.client.clone(), accept(&offer.code, Some(&two.files)));
+        async move { client.pair_accept(&request).await }
+    });
+    next_until(&one.client, &offer.offer, "asking").await;
+    one.client.pair_answer(&offer.offer, true).await.unwrap();
+    let joined = accepted.await.unwrap().unwrap();
+    assert_eq!(joined.via, format!("the server {url}"));
+    let posts = myllra.read("own-bob", None).await.unwrap();
+    assert!(posts.is_empty(), "{posts:?}");
+    for device in [one, two] {
         device.close().await;
     }
 }
